@@ -72,3 +72,51 @@ func TestExampleConfig(t *testing.T) {
 		t.Fatalf("example drifted from defaults: %+v", cfg)
 	}
 }
+
+func TestNotifyConfigParse(t *testing.T) {
+	validPath := filepath.Join(t.TempDir(), "valid.yaml")
+	validYAML := `
+capture:
+  interface: eth1
+notify:
+  dedup_window: 30s
+  rate_limit: 5
+  filter:
+    min_severity: medium
+    sources: [rule, suricata]
+  channels:
+    - name: local-wh
+      type: webhook
+      url: http://127.0.0.1:25001/alerts
+    - name: local-syslog
+      type: syslog
+      address: 127.0.0.1:25002
+      network: udp
+`
+	if err := os.WriteFile(validPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseArgs([]string{"-config", validPath})
+	if err != nil {
+		t.Fatalf("valid notify config failed: %v", err)
+	}
+	if len(cfg.Notify.Channels) != 2 || cfg.Notify.DedupWindow != 30*time.Second || cfg.Notify.RateLimit != 5 {
+		t.Fatalf("unexpected notify config: %+v", cfg.Notify)
+	}
+
+	invalidPath := filepath.Join(t.TempDir(), "invalid.yaml")
+	invalidYAML := `
+capture:
+  interface: eth1
+notify:
+  channels:
+    - name: broken
+      type: feishu
+`
+	if err := os.WriteFile(invalidPath, []byte(invalidYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseArgs([]string{"-config", invalidPath}); err == nil {
+		t.Fatalf("expected validation error for feishu channel without url")
+	}
+}

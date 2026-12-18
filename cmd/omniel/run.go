@@ -18,6 +18,7 @@ import (
 	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/notify"
 	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 	"github.com/yaklang/omniel/web"
@@ -33,13 +34,15 @@ const (
 
 // node holds everything opened at startup; close releases whatever is set.
 type node struct {
-	cfg    Config
-	pcaps  *pcapstore.Store
-	ch     *clickhouse.Sink
-	events eventFanout
-	store  *api.ClickHouseStore
-	ln     net.Listener
-	engine *capture.Engine
+	cfg      Config
+	pcaps    *pcapstore.Store
+	ch       *clickhouse.Sink
+	alerts   detect.AlertSink
+	notifier *notify.Dispatcher
+	events   eventFanout
+	store    *api.ClickHouseStore
+	ln       net.Listener
+	engine   *capture.Engine
 }
 
 func run(ctx context.Context, cfg Config) error {
@@ -102,9 +105,17 @@ func (n *node) open(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("clickhouse %v (clickhouse.addr): %w", ch.Addr, err)
 	}
+	n.alerts = n.ch
+	if len(cfg.Notify.Channels) > 0 {
+		n.notifier, err = notify.New(cfg.Notify)
+		if err != nil {
+			return fmt.Errorf("notify: %w", err)
+		}
+		n.alerts = notify.TeeSink(n.ch, n.notifier)
+	}
 	n.events = eventFanout{n.ch}
 	if cfg.Detect.Rules {
-		n.events = append(n.events, detect.NewEngine(n.ch, detect.BuiltinRules()))
+		n.events = append(n.events, detect.NewEngine(n.alerts, detect.BuiltinRules()))
 	}
 	n.store, err = api.NewClickHouseStore(api.ClickHouseConfig{
 		Endpoint: ch.HTTP,
@@ -221,7 +232,7 @@ func (n *node) serve(ctx context.Context) error {
 
 // followEve restarts the reader after errors; alerts are delivered at least once.
 func (n *node) followEve(ctx context.Context) {
-	r := &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: n.ch}
+	r := &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: n.alerts}
 	for {
 		err := r.Run(ctx)
 		if ctx.Err() != nil {
@@ -272,6 +283,11 @@ func (n *node) close() error {
 		errs = append(errs, n.events.Close())
 		st := n.ch.Stats()
 		slog.Info("clickhouse closed", "rows", st.Rows, "dropped", st.DroppedRows, "failed", st.FailedRows)
+	}
+	if n.notifier != nil {
+		errs = append(errs, n.notifier.Close())
+		st := n.notifier.Stats()
+		slog.Info("notifier closed", "sent", st.Sent, "failed", st.Failed, "deduped", st.Deduped, "rate_limited", st.RateLimited, "dropped", st.Dropped)
 	}
 	if n.pcaps != nil {
 		errs = append(errs, n.pcaps.Close())

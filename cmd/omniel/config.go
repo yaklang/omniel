@@ -13,6 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/notify"
 )
 
 // Config is the YAML configuration file. See deploy/omniel.example.yaml.
@@ -21,6 +22,7 @@ type Config struct {
 	PCAP       PCAPConfig       `yaml:"pcap"`
 	ClickHouse ClickHouseConfig `yaml:"clickhouse"`
 	Detect     DetectConfig     `yaml:"detect"`
+	Notify     notify.Config    `yaml:"notify"`
 	API        APIConfig        `yaml:"api"`
 	Log        LogConfig        `yaml:"log"`
 }
@@ -98,6 +100,7 @@ func defaultConfig() Config {
 			TTLDays:  30,
 		},
 		Detect: DetectConfig{Rules: true, Checkpoint: "/var/lib/omniel/eve.pos"},
+		Notify: notify.DefaultConfig(),
 		API:    APIConfig{Listen: "127.0.0.1:8080"},
 		Log:    LogConfig{Level: "info", Format: "text"},
 	}
@@ -136,6 +139,9 @@ func (c *Config) validate() error {
 	check(len(c.ClickHouse.Addr) > 0, "clickhouse.addr is required")
 	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
 	check(c.API.Listen != "", "api.listen is required")
+	if err := c.Notify.Validate(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 

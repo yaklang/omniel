@@ -65,3 +65,40 @@ api:
 log:
   level: info                  # debug, info, warn, error
   format: text                 # text or json
+
+notify:
+  # Alert notification routing and noise reduction. Disabled when channels is empty.
+  dedup_window: 60s            # aggregate same (signature, src_ip, dst_ip) within window; 0 disables
+  rate_limit: 10               # global outbound notifications/sec; 0 disables
+  rate_burst: 0                # token bucket burst; 0 defaults to ceil(rate_limit)
+  queue_size: 4096             # async queue capacity; full drops and increments counter
+  retry_max: 3                 # bounded retries on transient delivery failures
+  retry_backoff: 500ms         # initial exponential backoff between retries
+  timeout: 5s                  # per-attempt delivery timeout
+  filter:
+    min_severity: ""           # high, medium, low, or empty for all
+    sources: []                # e.g. [rule, suricata]; empty allows all
+    signatures: []             # regex allowlist; empty allows all
+    exclude_signatures: []     # regex denylist
+    signature_ids: []          # exact SID allowlist; empty allows all
+  channels: []
+  # Example channels (uncomment and configure as needed):
+  # channels:
+  #   - name: secops-feishu
+  #     type: feishu
+  #     url: https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_ME
+  #     secret: ""             # optional signing secret from Feishu bot settings
+  #     filter:
+  #       min_severity: medium
+  #   - name: soar-webhook
+  #     type: webhook
+  #     url: https://soar.internal/api/v1/omniel-alerts
+  #     headers:
+  #       Authorization: "Bearer REPLACE_ME"
+  #   - name: siem-syslog
+  #     type: syslog
+  #     address: 127.0.0.1:514
+  #     network: udp           # udp or tcp
+  #     facility: 16           # 0..23 (16 = local0)
+  #     app_name: omniel
+  #     framing: newline       # tcp only: newline or octet
