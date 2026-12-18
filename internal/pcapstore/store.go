@@ -1,0 +1,294 @@
+// Package pcapstore retains captured frames in a bounded ring of nanosecond PCAPs.
+package pcapstore
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcapgo"
+)
+
+const (
+	fileHeader   = 24
+	recordHeader = 16
+	snaplen      = 256 << 10
+	batchSize    = 128 << 10
+)
+
+var le = binary.LittleEndian
+
+type Config struct {
+	Dir           string        // dedicated to a single Store
+	Cores         int           // valid core IDs are [0, Cores)
+	BlockDuration time.Duration // UTC-aligned capture time windows
+	BlockBytes    int64         // maximum combined PCAP and index bytes, up to 4 GiB - 1
+	MaxBytes      int64         // rounded down to whole blocks, shared by all cores
+}
+
+type Store struct {
+	cfg      Config
+	cores    []*writer
+	closed   atomic.Bool
+	mu       sync.Mutex // ring membership only
+	blocks   []*block   // oldest creation first
+	seq      uint64
+	closeErr error
+}
+
+type block struct {
+	path       string
+	link       layers.LinkType
+	start, end int64        // inclusive
+	mu         sync.RWMutex // seal, retire or snapshot a block
+	active     *writer
+	retired    atomic.Bool
+}
+
+// A batch publishes the index of the flushed prefix and the in-memory
+// tail together. The sole writer appends beyond used, then advances it.
+type batch struct {
+	index []uint64
+	buf   []byte
+	used  atomic.Uint32
+}
+
+type writer struct {
+	*block
+	file      *os.File
+	remaining int64
+	offset    uint32
+	current   atomic.Pointer[batch]
+	readers   atomic.Int32
+	spare     []byte
+}
+
+// Open restores sealed indexes and rebuilds missing ones from the PCAPs.
+func Open(cfg Config) (*Store, error) {
+	if cfg.Dir == "" || cfg.Cores <= 0 || cfg.BlockDuration <= 0 ||
+		cfg.BlockBytes < fileHeader+indexHeader+recordHeader+entrySize ||
+		cfg.BlockBytes > math.MaxUint32 || cfg.MaxBytes/cfg.BlockBytes < int64(cfg.Cores) {
+		return nil, errors.New("pcapstore: invalid config (need at least one block per core)")
+	}
+	if err := os.MkdirAll(cfg.Dir, 0700); err != nil {
+		return nil, err
+	}
+	s := &Store{cfg: cfg, cores: make([]*writer, cfg.Cores)}
+	files, err := os.ReadDir(cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		var seq uint64
+		if _, err := fmt.Sscanf(f.Name(), "omniel-%020d.pcap", &seq); err != nil || f.Name() != blockName(seq) || !f.Type().IsRegular() {
+			continue
+		}
+		b, err := restore(filepath.Join(cfg.Dir, f.Name()), cfg.BlockBytes)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f.Name(), err)
+		}
+		s.seq = seq
+		s.blocks = append(s.blocks, b)
+	}
+	if err := s.trim(0); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func blockName(n uint64) string { return fmt.Sprintf("omniel-%020d.pcap", n) }
+
+// WritePacket is serial per core, as required by pipeline.PacketSink.
+// Appends and batch flushes use no mutex. Only block rotation coordinates cores.
+func (s *Store) WritePacket(core int, ci gopacket.CaptureInfo, link layers.LinkType, data []byte) error {
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
+	if core < 0 || core >= len(s.cores) || ci.CaptureLength != len(data) || len(data) > snaplen ||
+		ci.Length < len(data) || ci.Length > math.MaxUint32 || uint64(ci.Timestamp.Unix()) > math.MaxUint32 {
+		return errors.New("pcapstore: invalid core, capture length or timestamp")
+	}
+	n := recordHeader + len(data)
+	cost := int64(n + entrySize)
+	if cost > s.cfg.BlockBytes-fileHeader-indexHeader {
+		return errors.New("pcapstore: packet exceeds block capacity")
+	}
+	ts := ci.Timestamp.UnixNano()
+	for {
+		w := s.cores[core]
+		if w != nil && !w.retired.Load() && w.remaining >= cost && w.link == link && ts >= w.start && ts <= w.end {
+			err := w.append(ci, data)
+			if !w.retired.Load() {
+				return err
+			}
+		}
+		if w != nil {
+			s.cores[core] = nil
+			if err := w.seal(); err != nil {
+				return err
+			}
+		}
+		var err error
+		s.cores[core], err = s.create(ts, link, w)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (w *writer) append(ci gopacket.CaptureInfo, data []byte) error {
+	n := recordHeader + len(data)
+	b := w.current.Load()
+	pos := int(b.used.Load())
+	if pos+n > len(b.buf) {
+		if err := w.flush(n); err != nil {
+			return err
+		}
+		b = w.current.Load()
+		pos = 0
+	}
+	rec := b.buf[pos : pos+n]
+	le.PutUint32(rec, uint32(ci.Timestamp.Unix()))
+	le.PutUint32(rec[4:], uint32(ci.Timestamp.Nanosecond()))
+	le.PutUint32(rec[8:], uint32(len(data)))
+	le.PutUint32(rec[12:], uint32(ci.Length))
+	copy(rec[recordHeader:], data)
+	w.remaining -= int64(n + entrySize)
+	b.used.Store(uint32(pos + n))
+	return nil
+}
+
+func (s *Store) create(ts int64, link layers.LinkType, w *writer) (*writer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.trim(1); err != nil {
+		return nil, err
+	}
+	s.seq++
+	start := ts - ts%int64(s.cfg.BlockDuration)
+	b := &block{path: filepath.Join(s.cfg.Dir, blockName(s.seq)), link: link, start: start, end: start + int64(s.cfg.BlockDuration) - 1}
+	f, err := os.OpenFile(b.path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = pcapgo.NewWriterNanos(f).WriteFileHeader(snaplen, link); err != nil {
+		f.Close()
+		os.Remove(b.path)
+		return nil, err
+	}
+	// seal/remove has detached the previous block from this core. Reuse
+	// its buffers and index allocation across rotations.
+	if w == nil {
+		w = &writer{}
+		w.current.Store(&batch{
+			buf:   make([]byte, min(batchSize, s.cfg.BlockBytes)),
+			index: make([]uint64, 0, min(1<<16, s.cfg.BlockBytes/512)),
+		})
+	}
+	pending := w.current.Load()
+	pending.index = pending.index[:0]
+	pending.used.Store(0)
+	w.block, w.file = b, f
+	w.remaining, w.offset = s.cfg.BlockBytes-fileHeader-indexHeader, fileHeader
+	b.active = w
+	s.blocks = append(s.blocks, b)
+	return w, nil
+}
+
+// An idle core cannot pin an old block indefinitely.
+func (s *Store) trim(extra int) error {
+	for int64(len(s.blocks)+extra) > s.cfg.MaxBytes/s.cfg.BlockBytes {
+		b := s.blocks[0]
+		if err := b.remove(); err != nil {
+			return err
+		}
+		s.blocks[0] = nil
+		s.blocks = s.blocks[1:]
+	}
+	return nil
+}
+
+func (b *block) remove() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.retired.Store(true)
+	if b.active != nil {
+		err := b.active.file.Close()
+		b.active = nil
+		if err != nil {
+			return err
+		}
+	}
+	for _, path := range []string{b.path + ".idx", b.path} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *writer) flush(next int) error {
+	b := w.current.Load()
+	data := b.buf[:b.used.Load()]
+	if _, err := w.file.WriteAt(data, int64(w.offset)); err != nil {
+		return err
+	}
+	entries := b.index
+	for len(data) > 0 {
+		n := recordHeader + int(le.Uint32(data[8:]))
+		entries = addEntry(entries, w.link, data[recordHeader:n], w.offset)
+		w.offset += uint32(n)
+		data = data[n:]
+	}
+	if next == 0 {
+		b.index = entries // seal holds the exclusive block lock
+		return nil
+	}
+	if next > len(w.spare) {
+		w.spare = make([]byte, max(batchSize, next))
+	}
+	w.current.Store(&batch{buf: w.spare, index: entries})
+	// After publication new readers can only see the new batch. Reuse
+	// the old buffer unless a reader may still be copying its tail.
+	w.spare = nil
+	if w.readers.Load() == 0 {
+		w.spare = b.buf
+	}
+	return nil
+}
+
+func (w *writer) seal() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.retired.Load() {
+		return nil
+	}
+	w.active = nil
+	if err := errors.Join(w.flush(0), w.file.Close()); err != nil {
+		return err
+	}
+	return w.save(w.current.Load().index)
+}
+
+// Close seals all cores after capture has stopped. Export remains available.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed.Swap(true) {
+		for i, w := range s.cores {
+			if w != nil {
+				s.closeErr = errors.Join(s.closeErr, w.seal())
+				s.cores[i] = nil
+			}
+		}
+	}
+	return s.closeErr
+}

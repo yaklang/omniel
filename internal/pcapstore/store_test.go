@@ -1,0 +1,229 @@
+package pcapstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/netip"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcapgo"
+	"github.com/yaklang/omniel/internal/pipeline"
+)
+
+var _ pipeline.PacketSink = (*Store)(nil)
+
+var flow = Tuple{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("10.0.0.1"), 1234, 80, 6}
+
+const flowID = "1:mgRgpIZSu0KHDp/QrtcWZpkJpMU="
+const eth = layers.LinkTypeEthernet
+
+func frame(size int, rev bool) []byte {
+	d := make([]byte, size)
+	d[12], d[14], d[22], d[23], d[46] = 8, 0x45, 64, 6, 0x50
+	binary.BigEndian.PutUint16(d[16:], uint16(size-14))
+	a, b, p, q := flow.SrcIP, flow.DstIP, flow.SrcPort, flow.DstPort
+	if rev {
+		a, b, p, q = b, a, q, p
+	}
+	copy(d[26:], a.AsSlice())
+	copy(d[30:], b.AsSlice())
+	binary.BigEndian.PutUint16(d[34:], p)
+	binary.BigEndian.PutUint16(d[36:], q)
+	return d
+}
+
+func info(ts int64, n int) gopacket.CaptureInfo {
+	return gopacket.CaptureInfo{Timestamp: time.Unix(0, ts), CaptureLength: n, Length: n + 4}
+}
+
+func must(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openStore(t testing.TB, cfg Config) *Store {
+	t.Helper()
+	s, err := Open(cfg)
+	must(t, err)
+	t.Cleanup(func() { must(t, s.Close()) })
+	return s
+}
+
+func exported(t *testing.T, s *Store, q Query, want ...int64) {
+	t.Helper()
+	var buf bytes.Buffer
+	must(t, s.Export(context.Background(), &buf, q))
+	r, err := pcapgo.NewReader(&buf)
+	must(t, err)
+	if r.LinkType() != eth {
+		t.Fatal(r.LinkType())
+	}
+	var got []int64
+	for {
+		d, ci, err := r.ReadPacketData()
+		if err == io.EOF {
+			break
+		}
+		must(t, err)
+		if ci.Length != len(d)+4 || (!bytes.Equal(d, frame(len(d), false)) && !bytes.Equal(d, frame(len(d), true))) {
+			t.Fatalf("unexpected capture %+v %x", ci, d)
+		}
+		got = append(got, ci.Timestamp.UnixNano())
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestExport(t *testing.T) {
+	cfg := Config{t.TempDir(), 2, time.Second, 216, 216 * 8} // two 64-byte frames per block
+	s := openStore(t, cfg)
+	const sec = 1_000_000_000
+	for i, ts := range []int64{5, 2, 3, 4, 1, sec, sec + 1} {
+		d := frame(64, i%2 != 0)
+		if ts == 4 {
+			d[35]++
+		}
+		must(t, s.WritePacket(i%2, info(ts, len(d)), eth, d))
+		clear(d) // capture buffer immediately reused
+	}
+	exported(t, s, Query{CommunityID: flowID}, 1, 2, 3, 5, sec, sec+1)
+	exported(t, s, Query{Tuple: &flow, StartNs: 2, EndNs: sec}, 2, 3, 5, sec)
+	exported(t, s, Query{Tuple: &flow, StartNs: 4, EndNs: 4})
+	must(t, s.Close())
+	if len(s.blocks) != 5 {
+		t.Fatalf("got %d blocks", len(s.blocks))
+	}
+	exported(t, openStore(t, cfg), Query{CommunityID: flowID}, 1, 2, 3, 5, sec, sec+1)
+}
+
+func TestRing(t *testing.T) {
+	cfg := Config{t.TempDir(), 2, time.Second, 128, 256}
+	s := openStore(t, cfg)
+	d := frame(64, false)
+	for i, core := range []int{1, 0, 0, 1, 0} {
+		must(t, s.WritePacket(core, info(int64(i+1), len(d)), eth, d))
+	}
+	must(t, s.Close())
+	exported(t, s, Query{Tuple: &flow}, 4, 5)
+	files, err := os.ReadDir(cfg.Dir)
+	must(t, err)
+	var size int64
+	for _, f := range files {
+		fi, err := f.Info()
+		must(t, err)
+		size += fi.Size()
+	}
+	if len(files) != 4 || size != cfg.MaxBytes {
+		t.Fatalf("%d files, %d bytes", len(files), size)
+	}
+	s = openStore(t, cfg)
+	must(t, s.WritePacket(0, info(6, len(d)), eth, d))
+	exported(t, s, Query{Tuple: &flow}, 5, 6)
+}
+
+func TestRecovery(t *testing.T) {
+	cfg := Config{t.TempDir(), 1, time.Second, 1024, 2048}
+	s := openStore(t, cfg)
+	for _, d := range [][]byte{frame(64, false), {1, 2, 3}} {
+		must(t, s.WritePacket(0, info(1, len(d)), eth, d))
+	}
+	must(t, s.Close())
+	path := s.blocks[0].path
+	must(t, os.Remove(path+".idx"))
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	must(t, err)
+	_, err = f.Write([]byte{1, 2, 3})
+	must(t, err)
+	must(t, f.Close())
+	exported(t, openStore(t, cfg), Query{Tuple: &flow}, 1)
+	f, err = os.Open(path)
+	must(t, err)
+	defer f.Close()
+	r, err := pcapgo.NewReader(f)
+	must(t, err)
+	for _, want := range [][]byte{frame(64, false), {1, 2, 3}} {
+		d, _, err := r.ReadPacketData()
+		must(t, err)
+		if !bytes.Equal(d, want) {
+			t.Fatalf("got %x", d)
+		}
+	}
+	if _, _, err = r.ReadPacketData(); err != io.EOF {
+		t.Fatal(err)
+	}
+}
+
+func TestIndexedExport(t *testing.T) {
+	s := openStore(t, Config{t.TempDir(), 1, time.Second, 1 << 20, 1 << 20})
+	d := frame(600, false)
+	for i := 0; i < 1500; i++ {
+		d[35] = byte(flow.SrcPort) + byte(i%3)
+		must(t, s.WritePacket(0, info(int64(i+1), len(d)), eth, d))
+	}
+	q := Query{CommunityID: flowID, StartNs: 1300, EndNs: 1306}
+	exported(t, s, q, 1300, 1303, 1306)
+	must(t, s.Close())
+	exported(t, s, q, 1300, 1303, 1306)
+}
+
+func TestConcurrent(t *testing.T) {
+	s := openStore(t, Config{t.TempDir(), 4, time.Second, 180 << 10, 8 * 180 << 10})
+	var wg sync.WaitGroup
+	ready := make(chan struct{}, 4)
+	for core := 0; core < 4; core++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d := frame(600, false)
+			for i := 1; i <= 1600; i++ {
+				if i == 200 {
+					ready <- struct{}{}
+				}
+				if err := s.WritePacket(core, info(int64(i), len(d)), eth, d); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	<-ready
+	for i := 0; i < 5; i++ {
+		err := s.Export(context.Background(), io.Discard, Query{Tuple: &flow})
+		if err != nil && !errors.Is(err, ErrEvicted) {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+	must(t, s.Close())
+}
+
+func TestErrors(t *testing.T) {
+	s := openStore(t, Config{t.TempDir(), 1, time.Second, 1024, 4096})
+	for _, q := range []Query{{}, {CommunityID: "1:bad"}, {Tuple: &flow, CommunityID: flowID}, {Tuple: &flow, StartNs: 3, EndNs: 2}} {
+		if err := s.Export(context.Background(), io.Discard, q); err != ErrInvalidQuery {
+			t.Fatal(err)
+		}
+	}
+	d := frame(64, false)
+	must(t, s.WritePacket(0, info(1, len(d)), eth, d))
+	must(t, s.WritePacket(0, info(2, len(d)-14), layers.LinkTypeRaw, d[14:]))
+	if err := s.Export(context.Background(), io.Discard, Query{Tuple: &flow}); err != ErrMixedLinks {
+		t.Fatal(err)
+	}
+	must(t, s.Close())
+	if err := s.WritePacket(0, info(3, len(d)), eth, d); err != os.ErrClosed {
+		t.Fatal(err)
+	}
+}
