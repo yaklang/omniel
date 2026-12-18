@@ -84,6 +84,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
       </div>
 
       {err && <div className="error-banner">加载概览失败：{err}</div>}
+      {data?.error && <div className="error-banner">历史数据查询失败，仅显示实时统计：{data.error}</div>}
 
       {data && (
         <>
@@ -122,14 +123,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               <div className="kpi-label">活跃流 / 窗口告警</div>
               <div className="kpi-value mono">{formatNumber(data.metrics.active_flows)}</div>
               <div className="kpi-sub">
-                <span className="badge badge-critical">
-                  严重 {data.metrics.alerts_by_severity.critical ?? 0}
-                </span>
                 <span className="badge badge-high">
                   高危 {data.metrics.alerts_by_severity.high ?? 0}
                 </span>
                 <span className="badge badge-medium">
                   中危 {data.metrics.alerts_by_severity.medium ?? 0}
+                </span>
+                <span className="badge badge-low">
+                  低危 {data.metrics.alerts_by_severity.low ?? 0}
                 </span>
               </div>
             </div>
