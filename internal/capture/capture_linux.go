@@ -29,6 +29,7 @@ type Config struct {
 	Blocks       int           // ring blocks per core, default 64
 	BlockTimeout time.Duration // retire partially filled blocks, default 10ms
 	Promisc      bool
+	BPF          string // tcpdump filter expression, empty captures everything
 	Options
 }
 
@@ -50,8 +51,12 @@ func Open(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	filter, err := compileBPF(link, cfg.BPF)
+	if err != nil {
+		return nil, err
+	}
 	e := &Engine{}
-	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc}
+	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc, filter: filter}
 	for core := 0; core < cfg.Cores; core++ {
 		w, err := NewWorker(core, cfg.Options)
 		if err != nil {
