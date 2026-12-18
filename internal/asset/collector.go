@@ -28,6 +28,7 @@ type Host struct {
 	Hostnames  []string   `ch:"hostnames"`
 	OSHints    []string   `ch:"os_hints"`
 	ICS        []string   `ch:"ics"`
+	Identity   []string   `ch:"identity"` // see identity.go
 	VLANs      []uint16   `ch:"vlans"`
 	Flows      uint64     `ch:"flows"`
 	PacketsOut uint64     `ch:"packets_out"`
@@ -75,13 +76,13 @@ type Collector struct {
 	dhcp   map[[6]byte]dhcpClient // cleared by Drain
 }
 
-type dhcpClient struct{ name, vendor string }
+type dhcpClient struct{ name, vendor, fqdn, prl string }
 
 func (c *Collector) dhcpPending(mac [6]byte, v dhcpClient) {
-	if v.name == "" && v.vendor == "" {
+	if v == (dhcpClient{}) {
 		return
 	}
-	v.name, v.vendor = strings.Clone(v.name), strings.Clone(v.vendor)
+	v.name, v.vendor, v.fqdn, v.prl = strings.Clone(v.name), strings.Clone(v.vendor), strings.Clone(v.fqdn), strings.Clone(v.prl)
 	c.dhcpMu.Lock()
 	if _, ok := c.dhcp[mac]; ok || len(c.dhcp) < c.cfg.MaxHosts {
 		c.dhcp[mac] = v
@@ -267,6 +268,7 @@ func (h *Host) merge(o *Host) {
 	h.Hostnames = addAll(h.Hostnames, o.Hostnames)
 	h.OSHints = addAll(h.OSHints, o.OSHints)
 	h.ICS = addAll(h.ICS, o.ICS)
+	h.Identity = addAll(h.Identity, o.Identity)
 	for _, v := range o.VLANs {
 		h.VLANs = addVLAN(h.VLANs, v)
 	}

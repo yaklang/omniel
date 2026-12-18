@@ -29,6 +29,39 @@ export interface Asset {
   bytes_out: number;
   bytes_in: number;
   services: AssetService[];
+  os_source: string;
+  domains: string[];
+  device: Record<string, string>;
+  claims: AssetClaim[];
+}
+
+// A conclusion and the protocol field it rests on (internal/asset Claim).
+export interface AssetClaim {
+  attribute: string;
+  value: string;
+  source: string;
+  evidence: string;
+}
+
+const CLAIM_LABELS: Record<string, string> = {
+  os: '操作系统',
+  hostname: '主机名',
+  domain: '域',
+  dhcp_fingerprint: 'DHCP 指纹',
+  vendor: '厂商',
+  model: '型号',
+  firmware: '固件',
+  software: '应用软件',
+  serial: '序列号',
+  device_name: '设备名',
+  device_type: '设备类型',
+  device_id: '设备实例',
+  product_code: '产品代码',
+  location: '位置',
+};
+
+function deviceLabel(d: Record<string, string>): string {
+  return [d.vendor, d.model, d.firmware].filter(Boolean).join(' · ');
 }
 
 interface AssetPage {
@@ -131,7 +164,7 @@ export const AssetsPage: React.FC = () => {
         <div>
           <h1 className="page-title">资产清单</h1>
           <p className="page-sub">
-            从流量被动识别的主机：MAC、主机名、操作系统线索、开放服务与工控设备角色
+            从流量被动识别的主机：MAC、主机名、操作系统线索、开放服务、工控设备角色与身份
           </p>
         </div>
       </div>
@@ -153,7 +186,7 @@ export const AssetsPage: React.FC = () => {
         />
         <input
           className="input input-lg"
-          placeholder="搜索 IP、主机名或 MAC"
+          placeholder="搜索 IP、主机名、MAC 或设备信息"
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
@@ -223,7 +256,7 @@ export const AssetsPage: React.FC = () => {
                         {a.macs.join(', ')}
                       </div>
                     </td>
-                    <td>{a.os || <span className="text-muted">—</span>}</td>
+                    <td title={a.os_source}>{a.os || <span className="text-muted">—</span>}</td>
                     <td>
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                         {a.services.slice(0, 6).map((s) => (
@@ -237,6 +270,9 @@ export const AssetsPage: React.FC = () => {
                       </div>
                     </td>
                     <td>
+                      {deviceLabel(a.device) && (
+                        <div style={{ fontSize: 12, marginBottom: 2 }}>{deviceLabel(a.device)}</div>
+                      )}
                       {a.ics.length > 0 ? (
                         <span className="badge badge-proto" title={a.ics.join('\n')}>
                           {a.ics[0]}
@@ -320,7 +356,14 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
       <div className="meta-cell">
         <span className="meta-k">操作系统</span>
         <span className="meta-v">{a.os || '—'}</span>
+        {a.os_source && <span className="mono text-muted" style={{ fontSize: 11 }}>依据 {a.os_source}</span>}
       </div>
+      {a.domains.length > 0 && (
+        <div className="meta-cell">
+          <span className="meta-k">域</span>
+          <span className="meta-v mono">{a.domains.join(', ')}</span>
+        </div>
+      )}
       <div className="meta-cell">
         <span className="meta-k">会话 / 发送 / 接收</span>
         <span className="meta-v mono">
@@ -342,6 +385,31 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
             {x}
           </span>
         ))}
+      </div>
+    )}
+
+    {a.claims.length > 0 && (
+      <div className="table-wrap" style={{ marginTop: 12 }}>
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>身份结论</th>
+              <th>值</th>
+              <th>来源（协议 字段）</th>
+              <th>观测值</th>
+            </tr>
+          </thead>
+          <tbody>
+            {a.claims.map((c) => (
+              <tr key={`${c.attribute}|${c.source}|${c.value}`}>
+                <td>{CLAIM_LABELS[c.attribute] || c.attribute}</td>
+                <td className="mono">{c.value}</td>
+                <td className="mono text-dim">{c.source}</td>
+                <td className="mono text-dim">{c.evidence}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     )}
 

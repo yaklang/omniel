@@ -72,6 +72,8 @@ var extractors = map[string]func(*msg){
 	"iec104":   iec104,
 	"s7comm":   s7comm,
 	"bacnet":   bacnet,
+	"enip":     enip,
+	"ldap":     ldap,
 }
 
 // ARP binds the sender's address to its MAC; probes from 0.0.0.0 do not.
@@ -89,8 +91,9 @@ func arp(m *msg) {
 
 // DHCP names a client by its own address, or by the address the server
 // acknowledges. Clients without an address yet (DISCOVER, REQUEST) leave
-// their name and vendor class pending under their MAC for the ACK, which
-// may arrive on another core.
+// their name, vendor class, FQDN and parameter request list pending under
+// their MAC for the ACK, which may arrive on another core. The request list
+// is the client's DHCP fingerprint.
 func dhcp(m *msg) {
 	m.fields(func(f map[string]any) {
 		typ, _ := num(f["Message Type"])
@@ -99,7 +102,8 @@ func dhcp(m *msg) {
 			return
 		}
 		mac := [6]byte(chaddr)
-		client := dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"]))}
+		client := dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
+			fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
 		ip := dhcpAddr(f["Client IP"])
 		switch {
 		case typ == 5 && !ip.IsValid():
@@ -116,6 +120,9 @@ func dhcp(m *msg) {
 		}
 		h.MACs = add(h.MACs, net.HardwareAddr(chaddr).String())
 		h.Hostnames = add(h.Hostnames, client.name)
+		h.Hostnames = add(h.Hostnames, client.fqdn)
+		h.fact("dhcp", "Client FQDN", client.fqdn)
+		h.fact("dhcp", "Parameter Request List", client.prl)
 		if client.vendor != "" {
 			h.OSHints = add(h.OSHints, "dhcp vendor: "+client.vendor)
 		}
@@ -248,17 +255,9 @@ func kerberos(m *msg) {
 	m.name(ip, principal)
 }
 
-// NTLMSSP in SMB names the client workstation; SMB1 session setups carry
-// the sender's native OS.
+// SMB carries NTLMSSP; SMB1 session setups carry the sender's native OS.
 func smb(m *msg) {
-	if auth, ok := m.e.Session["Authentication"].(map[string]any); ok {
-		if mech, ok := auth["Mechanism"].(map[string]any); ok {
-			auth = mech
-		}
-		if str(auth["Protocol"]) == "NTLMSSP" {
-			m.name(m.src, str(auth["Workstation"]))
-		}
-	}
+	ntlm(m, m.e.Session["Authentication"])
 	if m.e.Protocol != "smb" {
 		return
 	}
@@ -274,7 +273,9 @@ func smb(m *msg) {
 
 // HTTP: the response Server header is the server's software; the request
 // User-Agent platform (its first parenthesized part) is a client OS hint.
+// NTLM authentication headers carry NTLMSSP.
 func httpMessage(m *msg) {
+	ntlm(m, m.e.Session["Authentication"])
 	m.e.VisitFields(func(f map[string]any) error {
 		msg := get(f, "Message")
 		if req, ok := get(msg, "HTTP Request").(map[string]any); ok {
@@ -315,13 +316,17 @@ func mysql(m *msg) {
 	}
 }
 
-// Modbus responses come from the device serving the unit.
+// Modbus responses come from the device serving the unit; Read Device
+// Identification responses name the device.
 func modbus(m *msg) {
 	if str(m.e.Session["Role"]) != "response" {
 		return
 	}
 	if unit, ok := num(m.e.Session["Unit ID"]); ok {
 		m.ics(m.src, "modbus unit "+strconv.FormatUint(unit, 10))
+	}
+	if fc, _ := num(m.e.Session["Function Code"]); fc == 43 {
+		device(m)
 	}
 }
 
@@ -355,8 +360,11 @@ func iec104(m *msg) {
 }
 
 // S7 connection requests address the PLC by rack and slot in the called
-// TSAP (COTP parameter 0xc2).
+// TSAP (COTP parameter 0xc2); Read SZL responses identify the PLC.
 func s7comm(m *msg) {
+	if str(m.e.Session["Userdata Type"]) == "response" && str(m.e.Session["Userdata Service"]) == "Read SZL" {
+		device(m)
+	}
 	if str(m.e.Session["Packet Name"]) != "Connection Request" {
 		return
 	}
@@ -369,10 +377,16 @@ func s7comm(m *msg) {
 	}
 }
 
-// BACnet devices announce themselves with I-Am.
+// BACnet devices announce themselves with I-Am and answer ReadProperty
+// for their device object.
 func bacnet(m *msg) {
-	if str(m.e.Session["Service"]) == "I-Am" {
+	s := m.e.Session
+	if str(s["Service"]) == "I-Am" {
 		m.ics(m.src, "bacnet device")
+		device(m)
+	}
+	if typ, _ := num(s["Object Type"]); typ == 8 && str(s["APDU Type"]) == "ComplexACK" {
+		device(m)
 	}
 }
 

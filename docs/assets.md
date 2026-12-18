@@ -14,15 +14,38 @@ shark events carry no VLAN and TCP flow records report 0.
 | Attribute | Source |
 | --- | --- |
 | MAC | ARP sender; DHCP client hardware address of an address the client owns or the server acknowledges |
-| Host names | DHCP option 12; NBNS registrations and answers for the sender (workstation/server names, no groups); NetBIOS datagram source name; mDNS/LLMNR A/AAAA and PTR records the host announces for itself; Kerberos machine accounts (`NAME$`); NTLMSSP workstation in SMB |
-| OS hints | DHCP vendor class; SMB1 native OS; HTTP User-Agent platform; server banners naming an OS; mDNS `_device-info` model; initial TTL of SYN packets. `os` in the API is the first hint naming an OS family, TTL last |
+| Host names | DHCP option 12 and 81 (client FQDN); NTLM CHALLENGE target info (NetBIOS and DNS computer name of the server); NBNS registrations and answers for the sender (workstation/server names, no groups); NetBIOS datagram source name; mDNS/LLMNR A/AAAA and PTR records the host announces for itself; Kerberos machine accounts (`NAME$`); NTLMSSP workstation in SMB |
+| OS hints | DHCP vendor class; SMB1 native OS; HTTP User-Agent platform; server banners naming an OS; mDNS `_device-info` model; initial TTL of SYN packets |
+| Identity facts | Fields a host reported about itself, kept as `<protocol> <field>: <value>` with shark's field name (table below). Conclusions are drawn from them when reading |
 | Services | Responder port of a flow it accepted (TCP SYN-ACK; mid-stream TCP with a known protocol, lower port as server) or answered (UDP on a port below 1024 or with a known protocol), with shark's application protocol and software: HTTP `Server`, SSH server identification, FTP 220 greeting, MySQL server version |
 | ICS | `<protocol> server` / `<protocol> client` for industrial application protocols; Modbus unit IDs; DNP3 outstation/master link addresses; IEC 104 common address; S7 rack/slot from the COTP called TSAP; BACnet I-Am senders |
 | Counters | First/last seen (capture time), flows, packets and bytes sent and received |
 
-DHCP option 55/81 (fingerprints, FQDN), NTLM OS version, BACnet device
-instances, Modbus device identification, S7 SZL module data and EtherNet/IP
-ListIdentity are not projected by shark yet, so they are not used.
+### Identity facts and claims
+
+| Protocol | Fields | Sent by |
+| --- | --- | --- |
+| `dhcp` | `Parameter Request List` (option 55, the DHCP fingerprint), `Client FQDN` (option 81) | the client, attributed like its host name |
+| `ntlm` | `Version` | the sender of a CHALLENGE or AUTHENTICATE, in SMB, SMB2, HTTP and LDAP |
+| `ntlm` | `NetBIOS Computer Name`, `DNS Computer Name`, `NetBIOS Domain Name`, `DNS Domain Name` | the server, from its CHALLENGE only: the client's AUTHENTICATE echoes the server's target info. A domain equal to the computer name (no domain) is skipped |
+| `bacnet` | `Device Instance`, `Vendor ID` (I-Am); `Object Name`, `Model Name`, `Firmware Revision`, `Application Software Version`, `Location` (ReadProperty answers for the device object) | the device |
+| `modbus` | `Vendor Name`, `Product Code`, `Major Minor Revision`, `Product Name`, `Model Name`, `User Application Name` (Read Device Identification) | the device |
+| `s7comm` | `Manufacturer ID`, `Order Number`, `Module Type Name`, `Firmware Version`, `PLC Name`, `Module Name`, `Serial Number`, `Plant Identification`, `Location` (Read SZL answers) | the PLC |
+| `enip` | `Vendor ID`, `Device Type`, `Product Code`, `Product Name`, `Revision`, `Serial Number` (ListIdentity) | the device |
+
+`Claims` (`claimRules` in `identity.go`) turns each fact into claims:
+`attribute`, `value`, the `source` (protocol and field) and the `evidence`
+(the value observed). Vendor IDs (BACnet, CIP, S7's PROFIBUS manufacturer
+ID), CIP device types, NTLM versions (Windows releases) and DHCP
+fingerprints (OS) are looked up in the tables in `internal/asset/data`,
+whose README names their sources and licenses. Lookups happen when reading,
+so a table update relabels stored assets. The DHCP fingerprint table only
+holds lists observed together with other OS evidence for the same host.
+
+`os` in the API is the strongest OS evidence: the Windows release of an
+NTLM version, SMB native OS, a known DHCP fingerprint, other hints naming
+an OS family (banners, DHCP vendor class, mDNS model), User-Agent
+platforms, then TTL. `os_source` names the hint or fact it rests on.
 
 ## Storage
 
@@ -34,15 +57,22 @@ insert is a delta that ClickHouse merges with what it holds; reads use
 `FINAL`. Memory is bounded by one flush interval of activity and by
 `assets.max_hosts_per_core`; further keys are dropped until the next flush.
 `clickhouse.ttl_days` expires assets not seen for that long. The package
-creates its tables itself; they are not part of `schema.Tables`.
+creates its tables itself; they are not part of `schema.Tables` or the
+versioned migrations. Columns added later are added to existing tables by
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` at startup (`identity`, from
+the identity facts on).
 
 ## API
 
 - `GET /api/v1/assets?net=10.0.0.0/8&service=502|modbus&ics=1&q=desktop&page=1&page_size=25`
   lists assets seen most recently first. `net` takes a CIDR or an address,
   `service` a port or an application protocol, `q` matches an address, host
-  name or MAC.
+  name, MAC or identity fact.
 - `GET /api/v1/assets/detail?ip=10.0.0.2` returns one asset with all its
   services.
+
+Each asset carries `os` and `os_source`, `domains`, `device` (the first
+claim per device attribute: `vendor`, `model`, `firmware`, `serial`,
+`device_name`, `device_type`, `device_id`, `location`, ...) and `claims`.
 
 The web UI shows them under 资产清单.

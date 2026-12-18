@@ -50,6 +50,8 @@ const (
 	oddSNI       = "odd.e2e.test"
 	oddPort      = 4444
 	dhcpHostname = "E2E-WS01"
+	dhcpFQDN     = "E2E-WS01.corp.example"
+	plcVendor    = "Acme Automation"
 	// longLabel makes the DNS tunnel rule fire (labels over 50 bytes).
 	longLabel = "aGVsbG8tdGhpcy1pcy1hLXZlcnktbG9uZy1sYWJlbC1mb3ItdHVubmVsaW5n"
 )
@@ -177,6 +179,10 @@ func buildSample() (*sample, error) {
 		{false, []byte{0, 1, 0, 0, 0, 7, 1, 3, 4, 0, 0x2a, 0, 0x2b}},
 		{true, []byte{0, 2, 0, 0, 0, 6, 1, 6, 0, 0x10, 0, 0xff}},
 		{false, []byte{0, 2, 0, 0, 0, 6, 1, 6, 0, 0x10, 0, 0xff}},
+		// Read Device Identification (FC 43 / MEI 14), basic objects.
+		{true, []byte{0, 3, 0, 0, 0, 5, 1, 0x2b, 0x0e, 1, 0}},
+		{false, concat([]byte{0, 3, 0, 0, 0, byte(26 + len(plcVendor)), 1, 0x2b, 0x0e, 1, 1, 0, 0, 3, 0, byte(len(plcVendor))}, []byte(plcVendor),
+			[]byte{1, 8}, []byte("PLC-9000"), []byte{2, 4}, []byte("V2.1"))},
 	})
 
 	// IEC 60870-5-104: STARTDT, then a general interrogation.
@@ -217,8 +223,8 @@ func (s *sample) arp(srv netip.Addr) {
 	}
 }
 
-// dhcp emits the workstation's REQUEST (host name, vendor class) and the
-// server's broadcast ACK.
+// dhcp emits the workstation's REQUEST (host name, vendor class, client
+// FQDN, a Windows 10 parameter request list) and the server's broadcast ACK.
 func (s *sample) dhcp(srv netip.Addr) {
 	bcast := netip.MustParseAddr("255.255.255.255")
 	msg := func(op layers.DHCPOp, typ layers.DHCPMsgType, opts ...layers.DHCPOption) *layers.DHCPv4 {
@@ -233,7 +239,9 @@ func (s *sample) dhcp(srv netip.Addr) {
 	req := msg(layers.DHCPOpRequest, layers.DHCPMsgTypeRequest,
 		layers.NewDHCPOption(layers.DHCPOptRequestIP, workstation.AsSlice()),
 		layers.NewDHCPOption(layers.DHCPOptHostname, []byte(dhcpHostname)),
-		layers.NewDHCPOption(layers.DHCPOptClassID, []byte("MSFT 5.0")))
+		layers.NewDHCPOption(layers.DHCPOptClassID, []byte("MSFT 5.0")),
+		layers.NewDHCPOption(layers.DHCPOptParamsRequest, []byte{1, 3, 6, 15, 31, 33, 43, 44, 46, 47, 119, 121, 249, 252}),
+		layers.NewDHCPOption(81, append([]byte{0, 0, 0}, dhcpFQDN...)))
 	ack := msg(layers.DHCPOpReply, layers.DHCPMsgTypeAck,
 		layers.NewDHCPOption(layers.DHCPOptServerID, srv.AsSlice()),
 		layers.NewDHCPOption(layers.DHCPOptLeaseTime, []byte{0, 1, 0x51, 0x80}),

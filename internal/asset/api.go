@@ -27,6 +27,12 @@ type AssetJSON struct {
 	BytesOut    uint64        `json:"bytes_out"`
 	BytesIn     uint64        `json:"bytes_in"`
 	Services    []ServiceJSON `json:"services"`
+	OSSource    string        `json:"os_source"` // the hint or identity fact OS rests on
+	Domains     []string      `json:"domains"`
+	// Device holds the first claim of each device attribute: vendor,
+	// model, firmware, serial, device_name, device_type, ...
+	Device map[string]string `json:"device"`
+	Claims []Claim           `json:"claims"` // what identity facts say, with their sources
 }
 
 type ServiceJSON struct {
@@ -127,9 +133,14 @@ func (s *Store) withServices(r *http.Request, hosts []Host) ([]AssetJSON, error)
 	for i, h := range hosts {
 		hints := addAll(nil, h.OSHints)
 		slices.Sort(hints)
+		slices.Sort(h.Identity)
+		claims := Claims(h.Identity)
+		os, osSource := GuessOS(hints, claims)
+		domains, device := summarize(claims)
 		out[i] = AssetJSON{
 			IP: h.IP.String(), Hostnames: nonNil(addAll(nil, h.Hostnames)), MACs: nonNil(h.MACs),
-			OS: GuessOS(hints), OSHints: nonNil(hints), ICS: nonNil(h.ICS), VLANs: nonNil(h.VLANs),
+			OS: os, OSHints: nonNil(hints), OSSource: osSource, Domains: nonNil(domains), Device: device, Claims: nonNil(claims),
+			ICS: nonNil(h.ICS), VLANs: nonNil(h.VLANs),
 			FirstSeenNs: h.FirstSeen.UnixNano(), LastSeenNs: h.LastSeen.UnixNano(), Flows: h.Flows,
 			PacketsOut: h.PacketsOut, PacketsIn: h.PacketsIn, BytesOut: h.BytesOut, BytesIn: h.BytesIn,
 			Services: nonNil(byIP[h.IP]),
@@ -137,6 +148,24 @@ func (s *Store) withServices(r *http.Request, hosts []Host) ([]AssetJSON, error)
 		slices.Sort(out[i].ICS)
 	}
 	return out, nil
+}
+
+// summarize collects the domains of claims and the first claim of each
+// device attribute.
+func summarize(claims []Claim) (domains []string, device map[string]string) {
+	device = map[string]string{}
+	for _, c := range claims {
+		switch c.Attribute {
+		case "domain":
+			domains = add(domains, c.Value)
+		case "os", "hostname", "dhcp_fingerprint":
+		default:
+			if device[c.Attribute] == "" {
+				device[c.Attribute] = c.Value
+			}
+		}
+	}
+	return domains, device
 }
 
 func nonNil[T any](s []T) []T {

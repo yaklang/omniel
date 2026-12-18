@@ -144,7 +144,10 @@ func TestSample(t *testing.T) {
 	if h := byIP[webServer]; h == nil || !slices.Contains(h.MACs, mac(webServer).String()) {
 		t.Errorf("web server asset %+v, want the MAC from ARP", h)
 	}
-	if h := byIP[workstation]; h == nil || !slices.Contains(h.Hostnames, dhcpHostname) {
-		t.Errorf("workstation asset %+v, want the DHCP host name", h)
+	if h := byIP[workstation]; h == nil || !slices.Contains(h.Hostnames, dhcpHostname) || !slices.Contains(h.Hostnames, dhcpFQDN) {
+		t.Errorf("workstation asset %+v, want the DHCP host name and FQDN", h)
+	}
+	if h := byIP[plc]; h == nil || !slices.Contains(h.Identity, "modbus Vendor Name: "+plcVendor) {
+		t.Errorf("PLC asset %+v, want the Modbus vendor name", h)
 	}
 }
