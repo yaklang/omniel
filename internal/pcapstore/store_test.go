@@ -211,7 +211,7 @@ func TestConcurrent(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	s := openStore(t, Config{t.TempDir(), 1, time.Second, 1024, 4096})
-	for _, q := range []Query{{}, {CommunityID: "1:bad"}, {Tuple: &flow, CommunityID: flowID}, {Tuple: &flow, StartNs: 3, EndNs: 2}} {
+	for _, q := range []Query{{}, {CommunityID: "1:bad"}, {CommunityID: flowID + flowID}, {Tuple: &flow, CommunityID: flowID}, {Tuple: &flow, StartNs: 3, EndNs: 2}} {
 		if err := s.Export(context.Background(), io.Discard, q); err != ErrInvalidQuery {
 			t.Fatal(err)
 		}

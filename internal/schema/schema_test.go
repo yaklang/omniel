@@ -2,9 +2,8 @@ package schema
 
 import (
 	"context"
-	"encoding/binary"
-	"net/netip"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -12,31 +11,8 @@ import (
 	"github.com/yaklang/shark"
 )
 
-// Expected values below were cross-checked with Suricata's community_id,
-// ja3, ja3s and ja4 output on the same traffic.
-
-func TestCommunityID(t *testing.T) {
-	ip := netip.MustParseAddr
-	cases := []struct {
-		proto uint8
-		src   string
-		sport uint16
-		dst   string
-		dport uint16
-		want  string
-	}{
-		{ProtoTCP, "141.142.228.5", 53595, "54.243.55.129", 80, "1:7zk18sCQWV61teAppYK6Zte/E+g="},
-		{ProtoUDP, "10.20.1.31", 53, "207.158.192.40", 53, "1:Su9/8LDmfvzhr3e66UCQD2s8CeA="},
-		{ProtoTCP, "127.0.0.1", 59262, "127.0.0.1", 18443, "1:Sn7PCqJ+A7jFwVox49YIJjZDaZ8="},
-	}
-	for _, c := range cases {
-		fwd := CommunityID(c.proto, ip(c.src), c.sport, ip(c.dst), c.dport)
-		rev := CommunityID(c.proto, ip(c.dst), c.dport, ip(c.src), c.sport)
-		if fwd != c.want || rev != c.want {
-			t.Errorf("%s:%d -> %s:%d = %s / %s, want %s", c.src, c.sport, c.dst, c.dport, fwd, rev, c.want)
-		}
-	}
-}
+// TLS fingerprints below were cross-checked with Suricata's ja3, ja3s and
+// ja4 output on the same traffic.
 
 func collect() (*Mapper, *[]Row) {
 	var rows []Row
@@ -59,16 +35,15 @@ func TestTLSHandshakeFromCapture(t *testing.T) {
 	}
 	r := (*rows)[0].(*TLS)
 	want := TLS{
-		ClientVersion: 0x0303, Version: 0x0304, Cipher: 0x1302, SNI: "omniel.test",
+		Meta: r.Meta, ClientVersion: 0x0303, Version: 0x0304, Cipher: 0x1302, SNI: "omniel.test",
 		JA3: "0149f47eabf9a20d0893e2a44e5a6323", JA3S: "15af977ce25de452b96affa2addb1036",
 		JA4: "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", Established: true,
 	}
-	if r.ClientVersion != want.ClientVersion || r.Version != want.Version || r.Cipher != want.Cipher ||
-		r.SNI != want.SNI || r.JA3 != want.JA3 || r.JA3S != want.JA3S || r.JA4 != want.JA4 || !r.Established {
+	if !reflect.DeepEqual(*r, want) {
 		t.Fatalf("got %+v", r)
 	}
-	if len(r.ALPN) != 2 || r.ALPN[0] != "h2" || r.SrcPort != 59262 || r.DstPort != 18443 {
-		t.Fatalf("alpn %v, %d -> %d", r.ALPN, r.SrcPort, r.DstPort)
+	if r.CommunityID != "1:Sn7PCqJ+A7jFwVox49YIJjZDaZ8=" || r.SrcPort != 59262 || r.DstPort != 18443 {
+		t.Fatalf("meta %+v", r.Meta)
 	}
 }
 
@@ -152,26 +127,78 @@ func TestOpenRowsExpireAndOverflow(t *testing.T) {
 	}
 }
 
-func TestNTLMIdentity(t *testing.T) {
-	tok := make([]byte, 64)
-	copy(tok, "NTLMSSP\x00")
-	binary.LittleEndian.PutUint32(tok[8:], 3)
-	binary.LittleEndian.PutUint32(tok[60:], 1) // unicode
-	put := func(at int, s string) {
-		var b []byte
-		for _, r := range s {
-			b = binary.LittleEndian.AppendUint16(b, uint16(r))
-		}
-		binary.LittleEndian.PutUint16(tok[at:], uint16(len(b)))
-		binary.LittleEndian.PutUint32(tok[at+4:], uint32(len(tok)))
-		tok = append(tok, b...)
+func session(proto string, at time.Duration, s map[string]any) *shark.Event {
+	e := event(proto, "10.0.0.1:40000", "10.0.0.2:502", at, nil)
+	e.Session = s
+	return e
+}
+
+func TestNTLMFromSMB2Session(t *testing.T) {
+	m, rows := collect()
+	m.Event(session("smb2", 0, map[string]any{
+		"Packet Name": "SESSION_SETUP", "Operation": "session.setup",
+		"Authentication": map[string]any{"Mechanism": map[string]any{
+			"Protocol": "NTLMSSP", "Message Name": "AUTHENTICATE", "Negotiate Flags": uint32(0xe2888215),
+			"User Name": "backdoor", "Domain": "3B", "Workstation": "02694W-WIN10",
+		}},
+	}))
+	if len(*rows) != 2 {
+		t.Fatalf("got %d rows", len(*rows))
 	}
-	put(28, "CORP")
-	put(36, "张三")
-	put(44, "WS01")
-	d, u, h := ntlmIdentity(tok)
-	if d != "CORP" || u != "张三" || h != "WS01" {
-		t.Fatalf("got %q %q %q", d, u, h)
+	r := (*rows)[1].(*NTLM)
+	if r.Carrier != "smb2" || r.MsgType != "AUTHENTICATE" || r.User != "backdoor" || r.Domain != "3B" ||
+		r.Workstation != "02694W-WIN10" || r.Flags != 0xe2888215 {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestModbusPairsByRole(t *testing.T) {
+	m, rows := collect()
+	m.Event(session("modbus", 0, map[string]any{"Role": "request", "Transaction ID": 7, "Unit ID": 1, "Function Code": 3, "Address": 100, "Quantity": 2}))
+	resp := session("modbus", time.Millisecond, map[string]any{"Role": "response", "Transaction ID": 7, "Unit ID": 1, "Function Code": 131, "Exception": true, "Exception Code": 2})
+	resp.Source, resp.Destination = resp.Destination, resp.Source
+	m.Event(resp)
+	orphan := session("modbus", 2*time.Millisecond, map[string]any{"Role": "response", "Transaction ID": 8, "Function Code": 6})
+	orphan.Source, orphan.Destination = orphan.Destination, orphan.Source
+	m.Event(orphan)
+	if len(*rows) != 2 {
+		t.Fatalf("got %d rows", len(*rows))
+	}
+	r := (*rows)[0].(*Modbus)
+	if r.Func != 3 || r.Address != 100 || r.Quantity != 2 || !r.Answered || !r.Exception || r.ExceptionCode != 2 || r.SrcPort != 40000 {
+		t.Fatalf("got %+v", r)
+	}
+	if o := (*rows)[1].(*Modbus); o.Func != 6 || o.SrcPort != 40000 || !o.Answered {
+		t.Fatalf("orphan response %+v", o)
+	}
+}
+
+func TestICSFromSession(t *testing.T) {
+	m, rows := collect()
+	m.Event(session("dnp3", 0, map[string]any{
+		"Source": 4, "Destination": 3, "Control": 68, "Application Control": 247,
+		"Function": "RESPONSE", "Role": "response", "In Reply To": "WRITE", "IIN1": 16, "IIN2": 0,
+	}))
+	m.Event(session("s7comm", 0, map[string]any{
+		"COTP Type": uint8(0xf0), "ROSCTR": uint8(3), "Function": uint8(4), "PDU Reference": uint16(256),
+		"Error Class": uint8(0x81), "Error Code": uint8(4),
+	}))
+	m.Event(session("iec104", 0, map[string]any{
+		"Format": "I", "TypeID": 36, "COT": 3, "ASDU": map[string]any{"Common Address": uint16(10516)},
+	}))
+	want := []Row{
+		&DNP3{SrcAddr: 4, DstAddr: 3, LinkControl: 68, AppControl: 247, Function: "RESPONSE", Role: "response", InReplyTo: "WRITE", IIN1: 16},
+		&S7Comm{COTPType: 0xf0, ROSCTR: 3, Func: 4, PDURef: 256, ErrorClass: 0x81, ErrorCode: 4},
+		&IEC104{APCI: "I", TypeID: 36, COT: 3, CommonAddr: 10516},
+	}
+	if len(*rows) != len(want) {
+		t.Fatalf("got %d rows", len(*rows))
+	}
+	for i, r := range *rows {
+		*want[i].meta() = *r.meta()
+		if !reflect.DeepEqual(r, want[i]) {
+			t.Errorf("got %+v, want %+v", r, want[i])
+		}
 	}
 }
 

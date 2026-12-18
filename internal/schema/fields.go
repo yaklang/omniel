@@ -20,6 +20,14 @@ func get(v any, path ...string) any {
 	return v
 }
 
+// own is str for borrowed field trees: the result outlives VisitFields.
+func own(v any) string {
+	if s, ok := v.(string); ok {
+		return strings.Clone(s)
+	}
+	return str(v)
+}
+
 func str(v any) string {
 	switch t := v.(type) {
 	case string:
@@ -107,13 +115,13 @@ func int32s(v any) []int32 {
 	return out
 }
 
-// header returns the first value of an HTTP/1 header from shark's
-// "Name: value" list.
+// header returns an owned copy of the first value of an HTTP/1 header
+// from shark's "Name: value" list.
 func header(lines []string, name string) string {
 	for _, l := range lines {
 		k, v, ok := strings.Cut(l, ":")
 		if ok && strings.EqualFold(strings.TrimSpace(k), name) {
-			return strings.TrimSpace(v)
+			return strings.Clone(strings.TrimSpace(v))
 		}
 	}
 	return ""

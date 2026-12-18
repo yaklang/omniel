@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"net/netip"
+	"strings"
 
 	"github.com/gopacket/gopacket/layers"
+	"github.com/yaklang/shark/pcaputil"
 )
 
 // Tuple is a bidirectional IP flow. For ICMP use type and code as the ports.
@@ -16,46 +18,27 @@ type Tuple struct {
 	Protocol         uint8
 }
 
+// digest is the SHA-1 inside a Community ID; the index keys on it.
 type digest = [sha1.Size]byte
 
-// CommunityID returns a Community ID v1 with seed zero.
+// CommunityID returns shark's Community ID v1 with seed zero.
 func (t Tuple) CommunityID() string {
-	id := t.id()
-	return "1:" + base64.StdEncoding.EncodeToString(id[:])
-}
-
-// https://github.com/corelight/community-id-spec
-var icmpPeers = map[uint8]map[uint16]uint16{
-	1:  {0: 8, 8: 0, 9: 10, 10: 9, 13: 14, 14: 13, 15: 16, 16: 15, 17: 18, 18: 17},
-	58: {128: 129, 129: 128, 130: 131, 131: 130, 133: 134, 134: 133, 135: 136, 136: 135, 139: 140, 140: 139, 144: 145, 145: 144},
+	return pcaputil.CommunityID(layers.IPProtocol(t.Protocol), t.SrcIP, t.DstIP, t.SrcPort, t.DstPort)
 }
 
 func (t Tuple) id() digest {
-	a, b, p, q := t.SrcIP, t.DstIP, t.SrcPort, t.DstPort
-	ordered, ports := true, true
-	switch t.Protocol {
-	case 1, 58:
-		if peer, ok := icmpPeers[t.Protocol][p]; ok {
-			q = peer
-		} else {
-			ordered = false
-		}
-	case 6, 17, 132:
-	default:
-		ports = false
+	return pcaputil.CommunityIDHash(layers.IPProtocol(t.Protocol), t.SrcIP, t.DstIP, t.SrcPort, t.DstPort)
+}
+
+func parseCommunityID(s string) (digest, bool) {
+	raw, ok := strings.CutPrefix(s, "1:")
+	enc := base64.StdEncoding.Strict()
+	var buf [sha1.Size + 1]byte // DecodedLen(EncodedLen(sha1.Size))
+	if !ok || len(raw) != enc.EncodedLen(sha1.Size) {
+		return digest{}, false
 	}
-	if ordered && (b.Less(a) || (a == b && p > q)) {
-		a, b, p, q = b, a, q, p
-	}
-	var buf [40]byte
-	key := append(buf[:2], a.AsSlice()...)
-	key = append(key, b.AsSlice()...)
-	key = append(key, t.Protocol, 0)
-	if ports {
-		key = binary.BigEndian.AppendUint16(key, p)
-		key = binary.BigEndian.AppendUint16(key, q)
-	}
-	return sha1.Sum(key)
+	n, err := enc.Decode(buf[:], []byte(raw))
+	return digest(buf[:sha1.Size]), err == nil && n == sha1.Size
 }
 
 // Only the outer IP flow is indexed. Frames without a complete flow key

@@ -37,17 +37,18 @@ func dnsLongName(e *Event) (string, bool) {
 	if len(e.Raw) < 12+dnsMaxLabel {
 		return "", false
 	}
-	f := e.Fields()
-	if f["Response"] != false {
-		return "", false
-	}
-	for _, q := range list(f["Questions"]) {
-		name, _ := q["Name"].(string)
-		if len(name) > dnsMaxName || longestLabel(name) > dnsMaxLabel {
-			return "query=" + name, true
+	return e.Visit(func(f map[string]any) (string, bool) {
+		if f["Response"] != false {
+			return "", false
 		}
-	}
-	return "", false
+		for _, q := range list(f["Questions"]) {
+			name, _ := q["Name"].(string)
+			if len(name) > dnsMaxName || longestLabel(name) > dnsMaxLabel {
+				return "query=" + name, true
+			}
+		}
+		return "", false
+	})
 }
 
 func longestLabel(name string) int {
@@ -63,21 +64,22 @@ func dnsLargeTXT(e *Event) (string, bool) {
 	if len(e.Raw) < dnsMaxTXT {
 		return "", false
 	}
-	f := e.Fields()
-	if f["Response"] != true {
+	return e.Visit(func(f map[string]any) (string, bool) {
+		if f["Response"] != true {
+			return "", false
+		}
+		for _, a := range list(f["Answers"]) {
+			if t, _ := num(a["Type"]); t != 16 {
+				continue
+			}
+			text := strings.Join(strs(a["Text"]), "")
+			if len(text) > dnsMaxTXT && !strings.HasPrefix(text, "v=") {
+				name, _ := a["Name"].(string)
+				return fmt.Sprintf("name=%s txt_bytes=%d", name, len(text)), true
+			}
+		}
 		return "", false
-	}
-	for _, a := range list(f["Answers"]) {
-		if t, _ := num(a["Type"]); t != 16 {
-			continue
-		}
-		text := strings.Join(strs(a["Text"]), "")
-		if len(text) > dnsMaxTXT && !strings.HasPrefix(text, "v=") {
-			name, _ := a["Name"].(string)
-			return fmt.Sprintf("name=%s txt_bytes=%d", name, len(text)), true
-		}
-	}
-	return "", false
+	})
 }
 
 var tlsPorts = map[uint16]bool{
@@ -94,24 +96,27 @@ func tlsOddPort(e *Event) (string, bool) {
 	if len(raw) < 6 || raw[0] != 22 || raw[5] != 1 || tlsPorts[port] {
 		return "", false
 	}
-	sni, _ := e.Fields()["SNI"].(string)
-	return fmt.Sprintf("port=%d sni=%s", port, sni), true
+	return e.Visit(func(f map[string]any) (string, bool) {
+		sni, _ := f["SNI"].(string)
+		return fmt.Sprintf("port=%d sni=%s", port, sni), true
+	})
 }
 
 var executableExts = []string{".exe", ".dll", ".sys", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".hta"}
 
 func smbExecutableWrite(e *Event) (string, bool) {
-	name, f, ok := smbCreate(e)
-	if !ok || !slices.Contains(strs(f["Access Intent"]), "write-data") {
-		return "", false
-	}
-	lower := strings.ToLower(name)
-	for _, ext := range executableExts {
-		if strings.HasSuffix(lower, ext) {
-			return "file=" + name, true
+	return smbCreate(e, func(name string, f map[string]any) (string, bool) {
+		if !slices.Contains(strs(f["Access Intent"]), "write-data") {
+			return "", false
 		}
-	}
-	return "", false
+		lower := strings.ToLower(name)
+		for _, ext := range executableExts {
+			if strings.HasSuffix(lower, ext) {
+				return "file=" + name, true
+			}
+		}
+		return "", false
+	})
 }
 
 // Control pipes of PsExec, RemCom and CSExec; the binaries can be renamed,
@@ -119,27 +124,33 @@ func smbExecutableWrite(e *Event) (string, bool) {
 var remoteExecPipes = map[string]bool{"psexesvc": true, "remcom_communicaton": true, "csexecsvc": true}
 
 func smbRemoteExecPipe(e *Event) (string, bool) {
-	name, _, ok := smbCreate(e)
-	if !ok || !remoteExecPipes[strings.ToLower(name)] {
-		return "", false
-	}
-	return "pipe=" + name, true
+	return smbCreate(e, func(name string, _ map[string]any) (string, bool) {
+		if !remoteExecPipes[strings.ToLower(name)] {
+			return "", false
+		}
+		return "pipe=" + name, true
+	})
 }
 
-// smbCreate checks the SMB2 header in Raw (NetBIOS length, then the SMB2
-// header) before decoding, since SMB2 field trees are costly to build.
-func smbCreate(e *Event) (string, map[string]any, bool) {
+// smbCreate runs match on SMB2 CREATE requests with the base file name.
+// It checks the SMB2 header in Raw (NetBIOS length, then the SMB2 header)
+// before decoding, since SMB2 field trees are costly to build.
+func smbCreate(e *Event, match func(name string, f map[string]any) (string, bool)) (string, bool) {
 	raw := e.Raw
 	if len(raw) < 21 || string(raw[4:8]) != "\xfeSMB" || raw[16] != 5 || raw[17] != 0 || raw[20]&1 != 0 {
-		return "", nil, false
+		return "", false
 	}
-	f := e.Fields()
-	if f["Packet Name"] != "CREATE" || f["Response"] != false {
-		return "", nil, false
-	}
-	name, _ := f["File Name"].(string)
-	name = name[strings.LastIndexByte(name, '\\')+1:]
-	return name, f, name != ""
+	return e.Visit(func(f map[string]any) (string, bool) {
+		if f["Packet Name"] != "CREATE" || f["Response"] != false {
+			return "", false
+		}
+		name, _ := f["File Name"].(string)
+		name = name[strings.LastIndexByte(name, '\\')+1:]
+		if name == "" {
+			return "", false
+		}
+		return match(name, f)
+	})
 }
 
 // cleartextCredentials inspects client commands only. The evidence names
@@ -202,10 +213,11 @@ func icsWrite(e *Event) (string, bool) {
 			return "s7comm " + op, true
 		}
 	case "dnp3":
-		fn, _ := e.Fields()["Function"].(string)
-		if op, ok := dnp3Controls[fn]; ok {
-			return "dnp3 " + op, true
-		}
+		return e.Visit(func(f map[string]any) (string, bool) {
+			fn, _ := f["Function"].(string)
+			op, ok := dnp3Controls[fn]
+			return "dnp3 " + op, ok
+		})
 	}
 	return "", false
 }

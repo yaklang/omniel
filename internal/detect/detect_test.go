@@ -2,7 +2,6 @@ package detect
 
 import (
 	"encoding/hex"
-	"net/netip"
 	"strconv"
 	"sync"
 	"testing"
@@ -28,21 +27,6 @@ func (s *alerts) snapshot() []*Alert {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]*Alert(nil), s.list...)
-}
-
-func TestCommunityID(t *testing.T) {
-	// Vectors from the Community ID specification baseline.
-	for _, c := range []struct{ transport, src, dst, want string }{
-		{"tcp", "128.232.110.120:34855", "66.35.250.204:80", "1:LQU9qZlK+B5F3KDmev6m5PMibrg="},
-		{"tcp", "66.35.250.204:80", "128.232.110.120:34855", "1:LQU9qZlK+B5F3KDmev6m5PMibrg="},
-		{"udp", "192.168.1.52:54585", "8.8.8.8:53", "1:d/FP5EW3wiY1vCndhwleRRKHowQ="},
-		{"icmp", "192.168.1.52:0", "8.8.8.8:0", ""},
-	} {
-		got := communityID(c.transport, netip.MustParseAddrPort(c.src), netip.MustParseAddrPort(c.dst))
-		if got != c.want {
-			t.Errorf("%s %s>%s = %q, want %q", c.transport, c.src, c.dst, got, c.want)
-		}
-	}
 }
 
 type msg struct {

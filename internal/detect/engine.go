@@ -19,20 +19,20 @@ type Rule struct {
 	Flow      func(f *pipeline.FlowRecord) (string, bool)
 }
 
-// Event is the shark event as rules see it. Fields decodes the field tree
-// at most once, so rules on the same protocol share the cost.
+// Event is the shark event as rules see it.
 type Event struct {
 	*shark.Event
-	fields  map[string]any
-	decoded bool
 }
 
-func (e *Event) Fields() map[string]any {
-	if !e.decoded {
-		e.fields, _ = e.GetFields()
-		e.decoded = true
-	}
-	return e.fields
+// Visit runs a rule body on the borrowed field tree (shark's VisitFields):
+// the tree and its strings are only valid inside fn, so the evidence must
+// be built there. A message without fields does not match.
+func (e *Event) Visit(fn func(f map[string]any) (string, bool)) (detail string, ok bool) {
+	e.VisitFields(func(f map[string]any) error {
+		detail, ok = fn(f)
+		return nil
+	})
+	return detail, ok
 }
 
 // Engine runs rules over shark events and closed flows. It holds no
@@ -86,7 +86,7 @@ func (g *Engine) matchEvent(rules []*Rule, e *Event) error {
 		src, _ := netip.ParseAddrPort(e.Source)
 		dst, _ := netip.ParseAddrPort(e.Destination)
 		a := r.alert(e.Timestamp.UnixNano(), detail)
-		a.CommunityID = communityID(e.Transport, src, dst)
+		a.CommunityID = pipeline.CommunityID(e.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port())
 		a.Transport, a.AppProto = e.Transport, e.Protocol
 		a.SrcIP, a.SrcPort = addrString(src), src.Port()
 		a.DstIP, a.DstPort = addrString(dst), dst.Port()

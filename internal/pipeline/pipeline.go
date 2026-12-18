@@ -5,9 +5,13 @@
 package pipeline
 
 import (
+	"net/netip"
+	"strings"
+
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/yaklang/shark"
+	"github.com/yaklang/shark/pcaputil"
 )
 
 // PacketSink receives every captured frame for full-packet retention.
@@ -39,4 +43,33 @@ type FlowRecord struct {
 	TCPFlags            [2]uint8
 	CloseReason         string
 	ApplicationProtocol string
+}
+
+// IPProtocol maps a transport name as used in FlowRecord.Transport and
+// shark events to its IP protocol number, 0 when unknown.
+func IPProtocol(transport string) layers.IPProtocol {
+	switch strings.ToLower(transport) {
+	case "tcp":
+		return layers.IPProtocolTCP
+	case "udp":
+		return layers.IPProtocolUDP
+	case "sctp":
+		return layers.IPProtocolSCTP
+	case "icmp":
+		return layers.IPProtocolICMPv4
+	case "icmp6", "icmpv6":
+		return layers.IPProtocolICMPv6
+	}
+	return 0
+}
+
+// CommunityID returns shark's Community ID v1 of a flow named by transport,
+// or "" when the transport is unknown or an address is invalid. For ICMP
+// pass the type as sport and the code as dport.
+func CommunityID(transport string, src, dst netip.Addr, sport, dport uint16) string {
+	proto := IPProtocol(transport)
+	if proto == 0 || !src.IsValid() || !dst.IsValid() {
+		return ""
+	}
+	return pcaputil.CommunityID(proto, src.Unmap(), dst.Unmap(), sport, dport)
 }
