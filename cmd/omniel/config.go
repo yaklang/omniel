@@ -66,6 +66,7 @@ type DetectConfig struct {
 
 type APIConfig struct {
 	Listen string `yaml:"listen"`
+	Debug  bool   `yaml:"debug"`
 }
 
 type LogConfig struct {

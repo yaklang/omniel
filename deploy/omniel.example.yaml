@@ -61,6 +61,9 @@ api:
   # REST API and web UI. Not authenticated: keep it on localhost or behind
   # a reverse proxy with authentication.
   listen: 127.0.0.1:8080
+  # Serve /debug/vars (Go runtime, capture and ClickHouse counters) and
+  # /debug/pprof/ on the same address. Used by omniel-soak.
+  debug: false
 
 log:
   level: info                  # debug, info, warn, error
