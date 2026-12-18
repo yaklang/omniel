@@ -175,7 +175,8 @@ assets:
   # an asset was last seen).
   enabled: true
   # Only addresses inside these networks become assets; [] tracks every
-  # unicast address, internet hosts included.
+  # unicast address, internet hosts included. Listing the real subnets
+  # (e.g. 192.168.1.0/24) also leaves out their directed broadcast address.
   networks: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10]
   flush_interval: 10s          # how often collected changes are written
   max_hosts_per_core: 65536    # hosts and services each core buffers between flushes

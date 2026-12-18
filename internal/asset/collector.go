@@ -7,6 +7,7 @@
 package asset
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"strings"
 	"sync"
@@ -59,7 +60,7 @@ type serviceKey struct {
 type Config struct {
 	Cores int // worker cores calling the sink [1]
 	// Networks limits the inventory to these prefixes; empty means every
-	// unicast address.
+	// unicast address. The broadcast address of an IPv4 prefix is left out.
 	Networks []netip.Prefix
 	// MaxHosts bounds hosts and services each core buffers between drains
 	// [65536]; updates for further keys are dropped and counted.
@@ -144,10 +145,16 @@ func (c *Collector) tracked(ip netip.Addr) bool {
 	}
 	for _, p := range c.cfg.Networks {
 		if p.Contains(ip) {
-			return true
+			return !ip.Is4() || p.Bits() > 30 || ip != lastAddr(p)
 		}
 	}
 	return false
+}
+
+func lastAddr(p netip.Prefix) netip.Addr {
+	a := p.Masked().Addr().As4()
+	v := binary.BigEndian.Uint32(a[:]) | (1<<(32-p.Bits()) - 1)
+	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
 }
 
 // host returns the shard's entry for ip seen from..to (Unix ns), nil when

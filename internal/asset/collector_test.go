@@ -259,3 +259,16 @@ func keys[V any](m map[string]V) []string {
 	slices.Sort(out)
 	return out
 }
+
+func TestTrackedLeavesOutBroadcast(t *testing.T) {
+	c := NewCollector(Config{Networks: []netip.Prefix{netip.MustParsePrefix("192.168.0.0/24"), netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.1/32"), netip.MustParsePrefix("fc00::/7")}})
+	for ip, want := range map[string]bool{
+		"192.168.0.24": true, "192.168.0.255": false, "192.168.1.5": false,
+		"10.0.1.255": true, "10.255.255.255": false, "172.16.0.1": true, "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff": true,
+	} {
+		if got := c.tracked(netip.MustParseAddr(ip)); got != want {
+			t.Errorf("%s: %v, want %v", ip, got, want)
+		}
+	}
+}
