@@ -77,7 +77,8 @@ first configuration; one that ran standalone before keeps its old data in
 
 The admin listener serves the sensor API (`/api/v1/flows`, `protocols`,
 `alerts`, `overview`) over `omniel_fleet`, so the web UI searches every
-probe. Overview live rates are the sum of the online probes' heartbeats. A
+probe. The asset inventory (`/api/v1/assets`) is served by each probe only;
+the manager's web UI leaves it out. Overview live rates are the sum of the online probes' heartbeats. A
 flow seen by two probes (overlapping SPAN ports) appears once per probe.
 
 For a multi-node ClickHouse cluster point `clickhouse.http` at a node that

@@ -170,7 +170,7 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
-          {atLeast(me.role, 'analyst') && (
+          {atLeast(me.role, 'analyst') && health?.backend !== 'manager' && (
             <button
               type="button"
               className={`nav-item ${activeNav === 'assets' ? 'active' : ''}`}
