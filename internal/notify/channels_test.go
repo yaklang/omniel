@@ -26,9 +26,9 @@ import (
 func TestFeishuChannel(t *testing.T) {
 	const secret = "test-feishu-secret-key"
 	var (
-		mu      sync.Mutex
+		mu       sync.Mutex
 		payloads []feishuPayload
-		calls   atomic.Int32
+		calls    atomic.Int32
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

@@ -13,8 +13,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yaklang/omniel/internal/capture"
-	"github.com/yaklang/omniel/internal/notify"
 	"github.com/yaklang/omniel/internal/intel"
+	"github.com/yaklang/omniel/internal/notify"
 )
 
 // Config is the YAML configuration file. See deploy/omniel.example.yaml.
