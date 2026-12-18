@@ -40,6 +40,7 @@ type CoreStats struct {
 	Freezes    uint64 // kernel ring queue freezes (live only)
 	Events     uint64 // protocol events emitted by shark
 	Flows      uint64 // closed-flow records
+	Active     uint64 // flows still open in the analyzer (a gauge)
 	FeedErrors uint64
 	SinkErrors uint64
 	BusyNs     uint64 // time spent processing; divide by wall time for load
@@ -53,6 +54,7 @@ func (s *CoreStats) Add(o CoreStats) {
 	s.Freezes += o.Freezes
 	s.Events += o.Events
 	s.Flows += o.Flows
+	s.Active += o.Active
 	s.FeedErrors += o.FeedErrors
 	s.SinkErrors += o.SinkErrors
 	s.BusyNs += o.BusyNs
@@ -157,6 +159,7 @@ func (w *Worker) Stats() CoreStats {
 		Freezes:    w.c.freezes.Load(),
 		Events:     w.c.events.Load(),
 		Flows:      w.c.flows.Load(),
+		Active:     uint64(w.analyzer.ActiveFlows()),
 		FeedErrors: w.c.feedErrors.Load(),
 		SinkErrors: w.c.sinkErrors.Load(),
 		BusyNs:     w.c.busyNs.Load(),

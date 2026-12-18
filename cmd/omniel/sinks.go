@@ -79,6 +79,7 @@ func (s *liveStats) sample(now time.Time) capture.CoreStats {
 	}
 	s.cur.DroppedPackets = t.Drops
 	s.cur.TotalFlows = t.Flows
+	s.cur.ActiveFlows = t.Active
 	s.prev, s.at = t, now
 	return t
 }
