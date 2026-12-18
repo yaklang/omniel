@@ -1,0 +1,74 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseArgsFlagsOverrideFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "omniel.yaml")
+	yaml := `
+capture:
+  interface: eth1
+  cores: 4
+pcap:
+  max_size: 2TiB
+  block_size: 512MiB
+  block_duration: 30s
+clickhouse:
+  addr: [ch1:9000]
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseArgs([]string{"-config", path, "-cores", "8", "-clickhouse", "a:9000,b:9000", "-pcap-max", "4TiB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg
+	if c.Capture.Interface != "eth1" || c.Capture.Cores != 8 || c.PCAP.MaxSize != 4<<40 || c.PCAP.BlockSize != 512<<20 ||
+		c.PCAP.BlockDuration != 30*time.Second || strings.Join(c.ClickHouse.Addr, ",") != "a:9000,b:9000" ||
+		c.ClickHouse.TTLDays != 30 {
+		t.Fatalf("config %+v", c)
+	}
+}
+
+func TestParseArgsRejects(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "omniel.yaml")
+	os.WriteFile(path, []byte("capture:\n  interfase: eth1\n"), 0o600)
+	for _, args := range [][]string{
+		{},                                  // no interface
+		{"-config", path},                   // unknown key
+		{"-i", "eth1", "-pcap-max", "1GiB"}, // less than one block per core
+		{"-i", "eth1", "-pcap-max", "10XB"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("%q: no error", args)
+		}
+	}
+}
+
+func TestByteSize(t *testing.T) {
+	for in, want := range map[string]ByteSize{"0": 0, "4096": 4096, "1KiB": 1024, "512MiB": 512 << 20, "100 GiB": 100 << 30, "2TiB": 2 << 40} {
+		got, err := parseByteSize(in)
+		if err != nil || got != want {
+			t.Errorf("%q = %d, %v; want %d", in, got, err, want)
+		}
+		if again, _ := parseByteSize(got.String()); again != got {
+			t.Errorf("%q round trip %s", in, got)
+		}
+	}
+}
+
+func TestExampleConfig(t *testing.T) {
+	cfg, err := parseArgs([]string{"-config", "../../deploy/omniel.example.yaml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def := defaultConfig(); cfg.PCAP != def.PCAP || cfg.Capture.FanoutID != def.Capture.FanoutID || cfg.API != def.API {
+		t.Fatalf("example drifted from defaults: %+v", cfg)
+	}
+}

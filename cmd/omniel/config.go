@@ -1,0 +1,196 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/yaklang/omniel/internal/capture"
+)
+
+// Config is the YAML configuration file. See deploy/omniel.example.yaml.
+type Config struct {
+	Capture    CaptureConfig    `yaml:"capture"`
+	PCAP       PCAPConfig       `yaml:"pcap"`
+	ClickHouse ClickHouseConfig `yaml:"clickhouse"`
+	Detect     DetectConfig     `yaml:"detect"`
+	API        APIConfig        `yaml:"api"`
+	Log        LogConfig        `yaml:"log"`
+}
+
+type CaptureConfig struct {
+	Interface    string        `yaml:"interface"`
+	Cores        int           `yaml:"cores"`
+	FanoutID     uint16        `yaml:"fanout_id"`
+	Promisc      bool          `yaml:"promisc"`
+	RingBlock    ByteSize      `yaml:"ring_block_size"`
+	RingBlocks   int           `yaml:"ring_blocks"`
+	BlockTimeout time.Duration `yaml:"ring_block_timeout"`
+	MaxTCPFlows  int           `yaml:"max_tcp_flows"`
+	MaxFlows     int           `yaml:"max_other_flows"`
+	TCPIdle      time.Duration `yaml:"tcp_idle_timeout"`
+	FlowIdle     time.Duration `yaml:"other_idle_timeout"`
+}
+
+type PCAPConfig struct {
+	Dir           string        `yaml:"dir"`
+	MaxSize       ByteSize      `yaml:"max_size"`
+	BlockSize     ByteSize      `yaml:"block_size"`
+	BlockDuration time.Duration `yaml:"block_duration"`
+}
+
+type ClickHouseConfig struct {
+	Addr          []string      `yaml:"addr"`
+	HTTP          string        `yaml:"http"`
+	Database      string        `yaml:"database"`
+	Username      string        `yaml:"username"`
+	Password      string        `yaml:"password"`
+	TTLDays       int           `yaml:"ttl_days"`
+	BatchRows     int           `yaml:"batch_rows"`
+	FlushInterval time.Duration `yaml:"flush_interval"`
+	Writers       int           `yaml:"writers"`
+}
+
+type DetectConfig struct {
+	Rules      bool   `yaml:"rules"`
+	Eve        string `yaml:"eve"`
+	Checkpoint string `yaml:"eve_checkpoint"`
+}
+
+type APIConfig struct {
+	Listen string `yaml:"listen"`
+}
+
+type LogConfig struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
+}
+
+func defaultConfig() Config {
+	return Config{
+		Capture: CaptureConfig{
+			Cores:       runtime.NumCPU(),
+			FanoutID:    capture.DefaultFanoutID,
+			Promisc:     true,
+			RingBlock:   1 << 20,
+			RingBlocks:  64,
+			MaxTCPFlows: 1 << 20,
+			MaxFlows:    1 << 20,
+		},
+		PCAP: PCAPConfig{
+			Dir:           "/var/lib/omniel/pcap",
+			MaxSize:       100 << 30,
+			BlockSize:     256 << 20,
+			BlockDuration: time.Minute,
+		},
+		ClickHouse: ClickHouseConfig{
+			Addr:     []string{"127.0.0.1:9000"},
+			HTTP:     "http://127.0.0.1:8123",
+			Database: "omniel",
+			Username: "default",
+			TTLDays:  30,
+		},
+		Detect: DetectConfig{Rules: true, Checkpoint: "/var/lib/omniel/eve.pos"},
+		API:    APIConfig{Listen: "127.0.0.1:8080"},
+		Log:    LogConfig{Level: "info", Format: "text"},
+	}
+}
+
+// load decodes the YAML file at path over c. Unknown keys are errors.
+func (c *Config) load(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil && err != io.EOF {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+func (c *Config) validate() error {
+	var errs []error
+	check := func(ok bool, format string, args ...any) {
+		if !ok {
+			errs = append(errs, fmt.Errorf(format, args...))
+		}
+	}
+	check(c.Capture.Interface != "", "capture.interface is required")
+	check(c.Capture.Cores > 0, "capture.cores must be positive")
+	check(c.Capture.MaxTCPFlows >= c.Capture.Cores && c.Capture.MaxFlows >= c.Capture.Cores, "capture flow limits must be at least one flow per core")
+	check(c.PCAP.Dir != "", "pcap.dir is required")
+	check(c.PCAP.BlockSize > 0 && c.PCAP.MaxSize >= c.PCAP.BlockSize*ByteSize(c.Capture.Cores),
+		"pcap.max_size (%s) must hold one pcap.block_size (%s) per core (%d)", c.PCAP.MaxSize, c.PCAP.BlockSize, c.Capture.Cores)
+	check(c.PCAP.BlockSize < 4<<30, "pcap.block_size must be below 4GiB")
+	check(c.PCAP.BlockDuration > 0, "pcap.block_duration must be positive")
+	check(len(c.ClickHouse.Addr) > 0, "clickhouse.addr is required")
+	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
+	check(c.API.Listen != "", "api.listen is required")
+	return errors.Join(errs...)
+}
+
+// ByteSize is a byte count written as a number or with a binary unit
+// suffix: 512MiB, 100GiB, 2TiB.
+type ByteSize int64
+
+var byteUnits = []struct {
+	suffix string
+	shift  uint
+}{{"TiB", 40}, {"GiB", 30}, {"MiB", 20}, {"KiB", 10}, {"B", 0}}
+
+func parseByteSize(s string) (ByteSize, error) {
+	s = strings.TrimSpace(s)
+	shift := uint(0)
+	for _, u := range byteUnits {
+		if num, ok := strings.CutSuffix(s, u.suffix); ok {
+			s, shift = strings.TrimSpace(num), u.shift
+			break
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 || n > (1<<62)>>shift {
+		return 0, fmt.Errorf("invalid size %q (use e.g. 512MiB, 100GiB)", s)
+	}
+	return ByteSize(n << shift), nil
+}
+
+func (b *ByteSize) UnmarshalYAML(n *yaml.Node) error {
+	v, err := parseByteSize(n.Value)
+	*b = v
+	return err
+}
+
+func (b *ByteSize) Set(s string) error {
+	v, err := parseByteSize(s)
+	*b = v
+	return err
+}
+
+// addrList is a comma-separated flag value.
+type addrList []string
+
+func (a *addrList) Set(s string) error {
+	*a = strings.Split(s, ",")
+	return nil
+}
+
+func (a *addrList) String() string { return strings.Join(*a, ",") }
+
+func (b ByteSize) String() string {
+	for _, u := range byteUnits {
+		if b > 0 && b%(1<<u.shift) == 0 {
+			return strconv.FormatInt(int64(b>>u.shift), 10) + u.suffix
+		}
+	}
+	return "0"
+}

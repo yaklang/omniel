@@ -1,0 +1,308 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/yaklang/shark/pcaputil"
+
+	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/pcapstore"
+	"github.com/yaklang/omniel/internal/sink/clickhouse"
+	"github.com/yaklang/omniel/web"
+)
+
+const (
+	startTimeout    = 15 * time.Second
+	shutdownTimeout = 10 * time.Second
+	statsInterval   = time.Second
+	statsLogEvery   = 60 // samples
+	eveRetry        = 10 * time.Second
+)
+
+// node holds everything opened at startup; close releases whatever is set.
+type node struct {
+	cfg    Config
+	pcaps  *pcapstore.Store
+	ch     *clickhouse.Sink
+	events eventFanout
+	store  *api.ClickHouseStore
+	ln     net.Listener
+	engine *capture.Engine
+}
+
+func run(ctx context.Context, cfg Config) error {
+	n := &node{cfg: cfg}
+	if err := n.open(ctx); err != nil {
+		return errors.Join(err, n.close())
+	}
+	slog.Info("omniel started", "interface", cfg.Capture.Interface, "cores", cfg.Capture.Cores,
+		"fanout_id", cfg.Capture.FanoutID, "pcap_dir", cfg.PCAP.Dir, "pcap_max", cfg.PCAP.MaxSize,
+		"clickhouse", cfg.ClickHouse.Addr, "listen", n.ln.Addr().String(), "eve", cfg.Detect.Eve)
+	err := n.serve(ctx)
+	return errors.Join(err, n.close())
+}
+
+// open checks the environment and opens every component. Capture opens
+// last: its rings fill as soon as they exist.
+func (n *node) open(ctx context.Context) error {
+	cfg := n.cfg
+	if err := checkInterface(cfg.Capture.Interface); err != nil {
+		return err
+	}
+	if err := checkWritable(cfg.PCAP.Dir); err != nil {
+		return fmt.Errorf("pcap.dir: %w", err)
+	}
+	if cfg.Detect.Eve != "" && cfg.Detect.Checkpoint != "" {
+		if err := checkWritable(filepath.Dir(cfg.Detect.Checkpoint)); err != nil {
+			return fmt.Errorf("detect.eve_checkpoint: %w", err)
+		}
+	}
+	if _, err := os.Stat(cfg.Detect.Eve); cfg.Detect.Eve != "" && err != nil {
+		slog.Warn("eve.json not readable yet, waiting for Suricata", "path", cfg.Detect.Eve, "err", err)
+	}
+
+	var err error
+	n.pcaps, err = pcapstore.Open(pcapstore.Config{
+		Dir:           cfg.PCAP.Dir,
+		Cores:         cfg.Capture.Cores,
+		BlockDuration: cfg.PCAP.BlockDuration,
+		BlockBytes:    int64(cfg.PCAP.BlockSize),
+		MaxBytes:      int64(cfg.PCAP.MaxSize),
+	})
+	if err != nil {
+		return fmt.Errorf("pcap store %s: %w", cfg.PCAP.Dir, err)
+	}
+
+	startCtx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	ch := cfg.ClickHouse
+	n.ch, err = clickhouse.New(startCtx, clickhouse.Config{
+		Addr:          ch.Addr,
+		Database:      ch.Database,
+		Username:      ch.Username,
+		Password:      ch.Password,
+		TTLDays:       ch.TTLDays,
+		Cores:         cfg.Capture.Cores,
+		BatchRows:     ch.BatchRows,
+		FlushInterval: ch.FlushInterval,
+		Writers:       ch.Writers,
+	})
+	if err != nil {
+		return fmt.Errorf("clickhouse %v (clickhouse.addr): %w", ch.Addr, err)
+	}
+	n.events = eventFanout{n.ch}
+	if cfg.Detect.Rules {
+		n.events = append(n.events, detect.NewEngine(logAlerts{}, detect.BuiltinRules()))
+	}
+	n.store, err = api.NewClickHouseStore(api.ClickHouseConfig{
+		Endpoint: ch.HTTP,
+		Username: ch.Username,
+		Password: ch.Password,
+		Schema:   api.ClickHouseSchema{Database: ch.Database},
+	})
+	if err == nil {
+		err = n.store.Health(startCtx)
+	}
+	if err != nil {
+		return fmt.Errorf("clickhouse %s (clickhouse.http): %w", ch.HTTP, err)
+	}
+
+	n.ln, err = net.Listen("tcp", cfg.API.Listen)
+	if err != nil {
+		return fmt.Errorf("api.listen: %w", err)
+	}
+
+	c := cfg.Capture
+	n.engine, err = capture.Open(capture.Config{
+		Interface:    c.Interface,
+		Cores:        c.Cores,
+		FanoutID:     c.FanoutID,
+		BlockSize:    int(c.RingBlock),
+		Blocks:       c.RingBlocks,
+		BlockTimeout: c.BlockTimeout,
+		Promisc:      c.Promisc,
+		Options: capture.Options{
+			Packets:    n.pcaps,
+			Events:     n.events,
+			Reassembly: pcaputil.TCPReassemblyOptions{MaxFlows: perCore(c.MaxTCPFlows, c.Cores), IdleTimeout: c.TCPIdle},
+			FlowLimits: pcaputil.FlowRecordLimits{MaxFlows: perCore(c.MaxFlows, c.Cores), IdleTimeout: c.FlowIdle},
+		},
+	})
+	switch {
+	case errors.Is(err, syscall.EPERM):
+		return fmt.Errorf("capture %s: %w (needs CAP_NET_RAW, and CAP_NET_ADMIN for promisc)", c.Interface, err)
+	case errors.Is(err, syscall.EINVAL):
+		return fmt.Errorf("capture %s: %w (fanout_id %d may be in use on another interface or with other settings)", c.Interface, err, c.FanoutID)
+	case err != nil:
+		return fmt.Errorf("capture %s: %w", c.Interface, err)
+	}
+	return nil
+}
+
+// serve runs until ctx is done or a component fails, then stops capture
+// (which flushes every analyzer into the sinks), the eve reader and the API.
+func (n *node) serve(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu    sync.Mutex
+		first error
+	)
+	fail := func(what string, err error) {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			mu.Lock()
+			if first == nil {
+				first = fmt.Errorf("%s: %w", what, err)
+			}
+			mu.Unlock()
+		}
+		cancel()
+	}
+
+	stats := newLiveStats(n.engine)
+	capDone := make(chan struct{})
+	go func() {
+		defer close(capDone)
+		fail("capture", n.engine.Run(ctx))
+	}()
+
+	webFS, err := web.DistFS()
+	if err != nil {
+		slog.Warn("web UI unavailable", "err", err)
+		webFS = nil
+	}
+	srv := &http.Server{
+		Handler:           api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(n.ln); !errors.Is(err, http.ErrServerClosed) {
+			fail("api", err)
+		}
+	}()
+
+	var bg sync.WaitGroup
+	if n.cfg.Detect.Eve != "" {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			n.followEve(ctx)
+		}()
+	}
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		n.sampleStats(ctx, stats)
+	}()
+
+	<-ctx.Done()
+	slog.Info("stopping capture")
+	<-capDone
+	bg.Wait()
+	shutCtx, done := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer done()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		slog.Warn("api shutdown", "err", err)
+	}
+	return first
+}
+
+// followEve restarts the reader after errors; alerts are delivered at least once.
+func (n *node) followEve(ctx context.Context) {
+	r := &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: logAlerts{}}
+	for {
+		err := r.Run(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Error("eve reader failed, retrying", "path", r.Path, "err", err, "retry", eveRetry)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(eveRetry):
+		}
+	}
+}
+
+func (n *node) sampleStats(ctx context.Context, stats *liveStats) {
+	t := time.NewTicker(statsInterval)
+	defer t.Stop()
+	var last capture.CoreStats
+	for i := 1; ; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			cur := stats.sample(now)
+			if i%statsLogEvery != 0 {
+				continue
+			}
+			secs := float64(statsLogEvery) * statsInterval.Seconds()
+			ch := n.ch.Stats()
+			slog.Info("stats",
+				"pps", int((cur.Packets-last.Packets)/uint64(secs)),
+				"mbps", float64(cur.Bytes-last.Bytes)*8/1e6/secs,
+				"drops", cur.Drops-last.Drops,
+				"events", cur.Events-last.Events,
+				"flows", cur.Flows-last.Flows,
+				"feed_errors", cur.FeedErrors, "sink_errors", cur.SinkErrors,
+				"ch_rows", ch.Rows, "ch_dropped", ch.DroppedRows, "ch_failed", ch.FailedRows)
+			last = cur
+		}
+	}
+}
+
+// close flushes the sinks and the PCAP store. Capture must have stopped.
+func (n *node) close() error {
+	var errs []error
+	if n.events != nil {
+		slog.Info("flushing logs to ClickHouse")
+		errs = append(errs, n.events.Close())
+		st := n.ch.Stats()
+		slog.Info("clickhouse closed", "rows", st.Rows, "dropped", st.DroppedRows, "failed", st.FailedRows)
+	}
+	if n.pcaps != nil {
+		errs = append(errs, n.pcaps.Close())
+	}
+	if n.ln != nil {
+		n.ln.Close()
+	}
+	return errors.Join(errs...)
+}
+
+func checkInterface(name string) error {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return fmt.Errorf("capture.interface %q: %w", name, err)
+	}
+	if iface.Flags&net.FlagUp == 0 {
+		slog.Warn("capture interface is down", "interface", name)
+	}
+	return nil
+}
+
+func checkWritable(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".omniel-write-check-*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	return os.Remove(f.Name())
+}
+
+func perCore(total, cores int) int { return (total + cores - 1) / cores }

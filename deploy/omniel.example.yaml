@@ -1,0 +1,67 @@
+# Omniel configuration. Every key is optional except capture.interface;
+# unless noted, the values shown are the defaults. Command-line flags
+# override this file (omniel -h lists them). Sizes take KiB/MiB/GiB/TiB, durations 30s/5m/1h.
+
+capture:
+  # Interface receiving the mirrored traffic (SPAN port or TAP).
+  interface: eth1
+  # Capture cores, one AF_PACKET ring and one shark analyzer each.
+  # Default: all CPUs. Leave cores for ClickHouse and Suricata when they
+  # share the machine.
+  cores: 8
+  # PACKET_FANOUT group ID (0-65535). It must differ from Suricata's
+  # af-packet cluster-id on the same interface (the template in
+  # deploy/suricata uses 99), and from any other capture on another
+  # interface of this host. Default 28525 ("om").
+  fanout_id: 28525
+  promisc: true
+  # Kernel ring per core: ring_blocks x ring_block_size of locked memory.
+  ring_block_size: 1MiB
+  ring_blocks: 64
+  ring_block_timeout: 10ms
+  # Flow tables, split evenly across cores. Raise for links with more
+  # concurrent connections; each tracked flow costs memory in every core's
+  # analyzer. When full, the least recently seen flow is closed with
+  # close_reason "resource-limit".
+  max_tcp_flows: 1048576
+  max_other_flows: 1048576     # UDP, ICMP and other IP protocols
+  tcp_idle_timeout: 30s        # TCP flow closed after this much silence
+  other_idle_timeout: 1m
+
+pcap:
+  # Full packet retention. The oldest blocks are deleted when max_size is
+  # reached. Needs one block_size per core at least.
+  dir: /var/lib/omniel/pcap
+  max_size: 100GiB
+  block_size: 256MiB           # below 4GiB
+  block_duration: 1m           # time window of one block file
+
+clickhouse:
+  addr: [127.0.0.1:9000]       # native protocol, used for inserts
+  http: http://127.0.0.1:8123  # HTTP interface, used by the API
+  database: omniel
+  username: default
+  password: ""                 # or set OMNIEL_CLICKHOUSE_PASSWORD
+  # Retention of tables created by this start; existing tables keep theirs
+  # (change with ALTER TABLE ... MODIFY TTL). 0 keeps logs forever.
+  ttl_days: 30
+  batch_rows: 50000
+  flush_interval: 1s
+  writers: 2
+
+detect:
+  # Built-in metadata rules on shark events and flows.
+  rules: true
+  # Suricata eve.json to follow; empty (the default) disables. See
+  # deploy/suricata.
+  eve: /var/log/suricata/eve.json
+  eve_checkpoint: /var/lib/omniel/eve.pos
+
+api:
+  # REST API and web UI. Not authenticated: keep it on localhost or behind
+  # a reverse proxy with authentication.
+  listen: 127.0.0.1:8080
+
+log:
+  level: info                  # debug, info, warn, error
+  format: text                 # text or json

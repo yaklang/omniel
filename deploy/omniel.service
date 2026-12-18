@@ -1,0 +1,52 @@
+# Omniel sensor. Install:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin omniel
+#   install -m 0755 omniel /usr/local/bin/omniel
+#   install -D -m 0640 -g omniel omniel.example.yaml /etc/omniel/omniel.yaml
+#   install -m 0644 omniel.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now omniel
+# A ClickHouse password goes in /etc/omniel/env as
+# OMNIEL_CLICKHOUSE_PASSWORD=..., mode 0600.
+
+[Unit]
+Description=Omniel full-traffic sensor
+Documentation=https://github.com/yaklang/omniel
+Wants=network-online.target
+After=network-online.target clickhouse-server.service
+
+[Service]
+Type=simple
+User=omniel
+Group=omniel
+EnvironmentFile=-/etc/omniel/env
+ExecStart=/usr/local/bin/omniel -config /etc/omniel/omniel.yaml
+# SIGTERM stops capture and flushes logs and PCAP blocks before exit.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+
+# AF_PACKET sockets need CAP_NET_RAW; promiscuous mode needs CAP_NET_ADMIN.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# /var/lib/omniel holds pcap.dir and eve_checkpoint by default. Point
+# pcap.dir at a dedicated volume and list it in ReadWritePaths.
+StateDirectory=omniel
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/omniel
+# Suricata's log directory must be readable by the omniel user.
+ReadOnlyPaths=-/var/log/suricata
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_PACKET AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
