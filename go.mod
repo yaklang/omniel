@@ -6,7 +6,7 @@ require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.32.0
 	github.com/gopacket/gopacket v1.3.1
 	github.com/yaklang/pcap v1.0.7-0.20261013042911-fa4332334a4a
-	github.com/yaklang/shark v0.1.2-0.20261218222103-4743971906d2
+	github.com/yaklang/shark v0.1.2-0.20261218224446-b3d0e8be6093
 	golang.org/x/crypto v0.33.0
 	golang.org/x/sys v0.30.0
 	gopkg.in/yaml.v3 v3.0.1
