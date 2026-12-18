@@ -1,0 +1,85 @@
+package clickhouse
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/yaklang/omniel/internal/pipeline"
+	"github.com/yaklang/shark"
+)
+
+// Set OMNIEL_CLICKHOUSE (host:port of the native protocol) to run.
+func testAddr(t testing.TB) string {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	return addr
+}
+
+func TestSinkRoundTrip(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	db := "omniel_test_roundtrip"
+	s, err := New(ctx, Config{Addr: []string{addr}, Database: db, TTLDays: 30, Cores: 2, FlushInterval: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+
+	f, err := os.Open("../../schema/testdata/tls13-sni.pcap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := shark.Analyze(ctx, f, func(e *shark.Event) error { return s.WriteEvent(1, e) }); err != nil {
+		t.Fatal(err)
+	}
+	flow := &pipeline.FlowRecord{
+		CommunityID: "1:Sn7PCqJ+A7jFwVox49YIJjZDaZ8=", Transport: "tcp",
+		SrcIP: "127.0.0.1", DstIP: "127.0.0.1", SrcPort: 59262, DstPort: 18443,
+		FirstSeenNs: 1797555375347849000, LastSeenNs: 1797555375447849000,
+		Packets: [2]uint64{10, 8}, Bytes: [2]uint64{900, 3000}, TCPFlags: [2]uint8{0x1b, 0x1b},
+		CloseReason: "fin", ApplicationProtocol: "tls",
+	}
+	if err := s.WriteFlow(0, flow); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteFlow(2, flow); err == nil {
+		t.Fatal("core outside the configured range accepted")
+	}
+	conn := s.conn
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.Stats(); st.Rows != 2 || st.DroppedRows+st.FailedRows != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+
+	conn, err = ch.Open(&ch.Options{Addr: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.conn = conn // for cleanup
+	var sni, ja4, cid, src string
+	var version uint16
+	row := conn.QueryRow(ctx, "SELECT sni, ja4, version, community_id, toString(src_ip) FROM "+db+".tls")
+	if err := row.Scan(&sni, &ja4, &version, &cid, &src); err != nil {
+		t.Fatal(err)
+	}
+	if sni != "omniel.test" || ja4 != "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6" || version != 0x0304 || cid != flow.CommunityID || src != "::ffff:127.0.0.1" {
+		t.Fatalf("tls row: %s %s %x %s %s", sni, ja4, version, cid, src)
+	}
+	var dur int64
+	var reason string
+	var ts time.Time
+	if err := conn.QueryRow(ctx, "SELECT duration_ns, close_reason, ts FROM "+db+".conn").Scan(&dur, &reason, &ts); err != nil {
+		t.Fatal(err)
+	}
+	if dur != 100_000_000 || reason != "fin" || ts.UnixNano() != flow.FirstSeenNs {
+		t.Fatalf("conn row: %d %s %v", dur, reason, ts)
+	}
+}
