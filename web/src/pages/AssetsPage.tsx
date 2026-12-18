@@ -14,6 +14,7 @@ export interface AssetService {
 }
 
 export interface Asset {
+  probe?: string;
   ip: string;
   hostnames: string[];
   macs: string[];
@@ -101,13 +102,14 @@ function serviceLabel(s: AssetService): string {
   return `${s.transport}/${s.port}${proto ? ` ${proto}` : ''}`;
 }
 
-export const AssetsPage: React.FC = () => {
+export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
+  const [probe, setProbe] = useState('');
   const [net, setNet] = useState('');
   const [service, setService] = useState('');
   const [ics, setIcs] = useState(false);
   const [q, setQ] = useState('');
   const [page, setPage] = useState(1);
-  const [filter, setFilter] = useState({ net: '', service: '', q: '' });
+  const [filter, setFilter] = useState({ probe: '', net: '', service: '', q: '' });
 
   const [data, setData] = useState<AssetPage | null>(null);
   const [loading, setLoading] = useState(true);
@@ -119,6 +121,7 @@ export const AssetsPage: React.FC = () => {
       setLoading(true);
       setErr(null);
       const sp = new URLSearchParams();
+      if (filter.probe) sp.set('probe', filter.probe);
       if (filter.net) sp.set('net', filter.net);
       if (filter.service) sp.set('service', filter.service);
       if (filter.q) sp.set('q', filter.q);
@@ -141,8 +144,10 @@ export const AssetsPage: React.FC = () => {
     return () => ac.abort();
   }, [load]);
 
-  const openAsset = (ip: string) => {
-    getJSON<Asset>(`/api/v1/assets/detail?ip=${encodeURIComponent(ip)}`)
+  const openAsset = (asset: Asset) => {
+    const sp = new URLSearchParams({ ip: asset.ip });
+    if (asset.probe) sp.set('probe', asset.probe);
+    getJSON<Asset>(`/api/v1/assets/detail?${sp}`)
       .then((a) => {
         setSelected(a);
         window.scrollTo(0, 0);
@@ -153,7 +158,7 @@ export const AssetsPage: React.FC = () => {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setPage(1);
-    setFilter({ net: net.trim(), service: service.trim(), q: q.trim() });
+    setFilter({ probe: probe.trim(), net: net.trim(), service: service.trim(), q: q.trim() });
   };
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
@@ -172,6 +177,15 @@ export const AssetsPage: React.FC = () => {
       {selected && <AssetDetail asset={selected} onClose={() => setSelected(null)} />}
 
       <form className="filter-bar" onSubmit={handleSubmit}>
+        {manager && (
+          <input
+            className="input input-md mono"
+            placeholder="探针名称（精确匹配）"
+            aria-label="探针名称"
+            value={probe}
+            onChange={(e) => setProbe(e.target.value)}
+          />
+        )}
         <input
           className="input input-md mono"
           placeholder="网段，如 10.0.0.0/8"
@@ -209,12 +223,13 @@ export const AssetsPage: React.FC = () => {
           type="button"
           className="btn"
           onClick={() => {
+            setProbe('');
             setNet('');
             setService('');
             setQ('');
             setIcs(false);
             setPage(1);
-            setFilter({ net: '', service: '', q: '' });
+            setFilter({ probe: '', net: '', service: '', q: '' });
           }}
         >
           重置
@@ -228,6 +243,7 @@ export const AssetsPage: React.FC = () => {
           <table className="data-table">
             <thead>
               <tr>
+                {manager && <th>探针</th>}
                 <th>IP</th>
                 <th>主机名 / MAC</th>
                 <th>操作系统</th>
@@ -240,13 +256,14 @@ export const AssetsPage: React.FC = () => {
             <tbody>
               {!data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="empty-inline">
+                  <td colSpan={manager ? 8 : 7} className="empty-inline">
                     {loading ? '正在加载资产…' : '暂无匹配资产'}
                   </td>
                 </tr>
               ) : (
                 data.items.map((a) => (
-                  <tr key={a.ip} className="clickable" onClick={() => openAsset(a.ip)}>
+                  <tr key={`${a.probe}/${a.ip}`} className="clickable" onClick={() => openAsset(a)}>
+                    {manager && <td className="mono">{a.probe}</td>}
                     <td className="mono" style={{ whiteSpace: 'nowrap' }}>
                       {a.ip}
                     </td>
@@ -324,6 +341,7 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
     <div className="detail-tuple">
       <div className="tuple-flow mono">
         <span>{a.ip}</span>
+        {a.probe && <span className="badge badge-trans">来源探针 {a.probe}</span>}
         {a.hostnames.map((h) => (
           <span key={h} className="badge badge-proto">
             {h}

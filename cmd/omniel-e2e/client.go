@@ -140,6 +140,7 @@ type overview struct {
 }
 
 type assetView struct {
+	Probe     string    `json:"probe"`
 	IP        string    `json:"ip"`
 	Hostnames []string  `json:"hostnames"`
 	MACs      []string  `json:"macs"`

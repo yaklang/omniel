@@ -22,19 +22,19 @@ const maxValues = 16
 // split hosts.
 type Host struct {
 	IP         netip.Addr `ch:"ip"`
-	FirstSeen  time.Time  `ch:"first_seen"`
-	LastSeen   time.Time  `ch:"last_seen"`
+	FirstSeen  time.Time  `ch:"first_seen" json:"first_seen"`
+	LastSeen   time.Time  `ch:"last_seen" json:"last_seen"`
 	MACs       []string   `ch:"macs"`
 	Hostnames  []string   `ch:"hostnames"`
-	OSHints    []string   `ch:"os_hints"`
+	OSHints    []string   `ch:"os_hints" json:"os_hints"`
 	ICS        []string   `ch:"ics"`
 	Identity   []string   `ch:"identity"` // see identity.go
 	VLANs      []uint16   `ch:"vlans"`
 	Flows      uint64     `ch:"flows"`
-	PacketsOut uint64     `ch:"packets_out"`
-	PacketsIn  uint64     `ch:"packets_in"`
-	BytesOut   uint64     `ch:"bytes_out"`
-	BytesIn    uint64     `ch:"bytes_in"`
+	PacketsOut uint64     `ch:"packets_out" json:"packets_out"`
+	PacketsIn  uint64     `ch:"packets_in" json:"packets_in"`
+	BytesOut   uint64     `ch:"bytes_out" json:"bytes_out"`
+	BytesIn    uint64     `ch:"bytes_in" json:"bytes_in"`
 }
 
 // Service is a port a host answered on.
@@ -42,8 +42,8 @@ type Service struct {
 	IP        netip.Addr `ch:"ip"`
 	Transport string     `ch:"transport"`
 	Port      uint16     `ch:"port"`
-	FirstSeen time.Time  `ch:"first_seen"`
-	LastSeen  time.Time  `ch:"last_seen"`
+	FirstSeen time.Time  `ch:"first_seen" json:"first_seen"`
+	LastSeen  time.Time  `ch:"last_seen" json:"last_seen"`
 	Protocols []string   `ch:"protocols"`
 	Software  []string   `ch:"software"`
 	Flows     uint64     `ch:"flows"`

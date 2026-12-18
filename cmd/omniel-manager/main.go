@@ -179,7 +179,7 @@ func run(ctx context.Context, cfg Config) error {
 	m.RegisterAdmin(mux)
 	// Flows, logs, alerts and PCAP over the whole fleet: the sensor API on
 	// the federated tables, PCAPs fetched from the probe that holds them.
-	mux.Handle("/", api.NewServer(api.ServerConfig{Store: store, PCAP: m, Stats: m, WebFS: webFS, BackendName: "manager"}))
+	mux.Handle("/", api.NewServer(api.ServerConfig{Store: store, PCAP: m, Stats: m, WebFS: webFS, BackendName: "manager", Assets: store.AssetHandler()}))
 	admin := &http.Server{Handler: guard.Handler(mux), ReadHeaderTimeout: 10 * time.Second}
 	agents := &http.Server{Handler: m.AgentHandler(), TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 

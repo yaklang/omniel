@@ -197,11 +197,14 @@ eve.json holding one Suricata alert:
   external addresses left out), PCAP download of a flow (valid pcap with
   exactly its packets, refused to viewers), the audit log, and a clean
   stop on SIGTERM without logged errors;
-- **managed**: omniel-manager and one probe enrolling with the token and
+- **managed**: omniel-manager and two probes enrolling in turn with the token and
   CA pin, online with heartbeats; flows, protocols, alerts and the overview
   through the manager; PCAP retrieval through the manager; a global
   configuration with `capture.bpf`, `log.level` and a restart-only key,
   applied without restart (version, `pending_restart`) and the filter in
-  effect on a second replay.
+  effect on a second replay. The second probe inherits the filter, so
+  the same IP has different services on the two probes. The manager checks
+  cover asset list and detail permissions, probe and service filters, and
+  separation of these services.
 
 Each check prints `ok` or `FAIL`; the exit status is 1 if any failed.
