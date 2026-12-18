@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -11,39 +10,57 @@ import (
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcapgo"
+	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
-// SyntheticPCAPRetriever is a stand-in PCAPRetriever used before
-// internal/pcapstore is wired in. It looks up flow metadata from Store when
-// available and synthesizes a standards-compliant libpcap stream (Ethernet +
-// IPv4/IPv6 + TCP/UDP/ICMP) that Wireshark, tcpdump and gopacket can dissect.
-type SyntheticPCAPRetriever struct {
+// SyntheticPCAPExporter is a stand-in PCAPExporter used in standalone mock/demo
+// mode when no real *pcapstore.Store is attached. It looks up flow metadata from
+// Store when available and writes a standards-compliant nanosecond libpcap stream.
+type SyntheticPCAPExporter struct {
 	Store Store
 }
 
-// RetrievePCAP writes a valid libpcap file matching q to w.
-func (r *SyntheticPCAPRetriever) RetrievePCAP(ctx context.Context, q PCAPQuery, w io.Writer) error {
-	if q.CommunityID == "" && q.SrcIP == "" && q.DstIP == "" {
-		return ErrInvalidQuery
+// Export writes a valid nanosecond libpcap matching q to dst.
+func (r *SyntheticPCAPExporter) Export(ctx context.Context, dst io.Writer, q pcapstore.Query) error {
+	if q.EndNs != 0 && q.EndNs < q.StartNs {
+		return pcapstore.ErrInvalidQuery
+	}
+	if q.CommunityID != "" && q.Tuple != nil {
+		return pcapstore.ErrInvalidQuery
+	}
+	if q.CommunityID == "" && q.Tuple == nil {
+		return pcapstore.ErrInvalidQuery
 	}
 
-	flow := Flow{
-		CommunityID: q.CommunityID,
-		Transport:   strings.ToLower(q.Transport),
-		SrcIP:       q.SrcIP,
-		DstIP:       q.DstIP,
-		SrcPort:     q.SrcPort,
-		DstPort:     q.DstPort,
-		FirstSeenNs: q.StartNs,
-		LastSeenNs:  q.EndNs,
-	}
-
-	if r.Store != nil && q.CommunityID != "" {
-		detail, err := r.Store.GetFlow(ctx, q.CommunityID)
-		if err != nil {
-			return err
+	var flow Flow
+	if q.Tuple != nil {
+		if !q.Tuple.SrcIP.IsValid() || !q.Tuple.DstIP.IsValid() || q.Tuple.SrcIP.BitLen() != q.Tuple.DstIP.BitLen() {
+			return pcapstore.ErrInvalidQuery
 		}
-		flow = detail.Flow
+		flow = Flow{
+			CommunityID: q.Tuple.CommunityID(),
+			Transport:   protoNumToTransport(q.Tuple.Protocol),
+			SrcIP:       q.Tuple.SrcIP.String(),
+			DstIP:       q.Tuple.DstIP.String(),
+			SrcPort:     q.Tuple.SrcPort,
+			DstPort:     q.Tuple.DstPort,
+			FirstSeenNs: q.StartNs,
+			LastSeenNs:  q.EndNs,
+		}
+	} else {
+		flow = Flow{
+			CommunityID: q.CommunityID,
+			FirstSeenNs: q.StartNs,
+			LastSeenNs:  q.EndNs,
+		}
+		if r.Store != nil {
+			detail, err := r.Store.GetFlow(ctx, q.CommunityID)
+			if err != nil {
+				return err
+			}
+			flow = detail.Flow
+		}
 	}
 
 	if flow.SrcIP == "" {
@@ -65,55 +82,51 @@ func (r *SyntheticPCAPRetriever) RetrievePCAP(ctx context.Context, q PCAPQuery, 
 		flow.FirstSeenNs = time.Now().UTC().Add(-2 * time.Second).UnixNano()
 	}
 
-	if err := writePCAPGlobalHeader(w); err != nil {
+	frames, err := buildSyntheticFrames(flow)
+	if err != nil {
 		return err
 	}
 
-	frames, err := buildSyntheticFrames(flow)
-	if err != nil {
+	pw := pcapgo.NewWriterNanos(dst)
+	if err := pw.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
 		return err
 	}
 	for _, fr := range frames {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := writePCAPRecord(w, fr.tsNs, fr.data); err != nil {
+		ci := gopacket.CaptureInfo{
+			Timestamp:     time.Unix(0, fr.tsNs).UTC(),
+			CaptureLength: len(fr.data),
+			Length:        len(fr.data),
+		}
+		if err := pw.WritePacket(ci, fr.data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func protoNumToTransport(n uint8) string {
+	switch n {
+	case 6:
+		return "tcp"
+	case 17:
+		return "udp"
+	case 1:
+		return "icmp"
+	case 58:
+		return "icmpv6"
+	case 132:
+		return "sctp"
+	default:
+		return "tcp"
+	}
+}
+
 type synthFrame struct {
 	tsNs int64
 	data []byte
-}
-
-func writePCAPGlobalHeader(w io.Writer) error {
-	// Standard little-endian libpcap header, microsecond precision, LINKTYPE_ETHERNET (1).
-	var hdr [24]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], 0xa1b2c3d4)
-	binary.LittleEndian.PutUint16(hdr[4:6], 2)
-	binary.LittleEndian.PutUint16(hdr[6:8], 4)
-	binary.LittleEndian.PutUint32(hdr[16:20], 65535)
-	binary.LittleEndian.PutUint32(hdr[20:24], uint32(layers.LinkTypeEthernet))
-	_, err := w.Write(hdr[:])
-	return err
-}
-
-func writePCAPRecord(w io.Writer, tsNs int64, data []byte) error {
-	var rec [16]byte
-	sec := uint32(tsNs / 1e9)
-	usec := uint32((tsNs % 1e9) / 1e3)
-	binary.LittleEndian.PutUint32(rec[0:4], sec)
-	binary.LittleEndian.PutUint32(rec[4:8], usec)
-	binary.LittleEndian.PutUint32(rec[8:12], uint32(len(data)))
-	binary.LittleEndian.PutUint32(rec[12:16], uint32(len(data)))
-	if _, err := w.Write(rec[:]); err != nil {
-		return err
-	}
-	_, err := w.Write(data)
-	return err
 }
 
 func buildSyntheticFrames(flow Flow) ([]synthFrame, error) {
@@ -167,7 +180,6 @@ func buildSyntheticFrames(flow Flow) ([]synthFrame, error) {
 		}, nil
 
 	default:
-		// TCP handshake + request + response + FIN
 		type tcpSpec struct {
 			c2s     bool
 			seq     uint32

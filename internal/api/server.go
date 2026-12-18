@@ -6,17 +6,20 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
 // ServerConfig wires the data backends and optional embedded web assets.
 type ServerConfig struct {
 	Store       Store
-	PCAP        PCAPRetriever
+	PCAP        PCAPExporter // Accepts *pcapstore.Store directly.
 	Stats       StatsProvider
 	WebFS       fs.FS  // Embedded SPA bundle (web.DistFS); nil disables UI serving.
 	BackendName string // Informational label exposed by /api/v1/health.
@@ -25,7 +28,7 @@ type ServerConfig struct {
 // Server serves Omniel's REST API and embedded single-page Web UI.
 type Server struct {
 	store       Store
-	pcap        PCAPRetriever
+	pcap        PCAPExporter
 	stats       StatsProvider
 	webFS       fs.FS
 	backendName string
@@ -33,7 +36,7 @@ type Server struct {
 }
 
 // NewServer constructs an HTTP server handler from cfg.
-// If Store is nil, NewMockStore is used. If PCAP is nil, SyntheticPCAPRetriever is used.
+// If Store is nil, NewMockStore is used. If PCAP is nil, SyntheticPCAPExporter is used.
 func NewServer(cfg ServerConfig) *Server {
 	store := cfg.Store
 	backendName := cfg.BackendName
@@ -52,14 +55,14 @@ func NewServer(cfg ServerConfig) *Server {
 		}
 	}
 
-	pcapRetriever := cfg.PCAP
-	if pcapRetriever == nil {
-		pcapRetriever = &SyntheticPCAPRetriever{Store: store}
+	pcapExporter := cfg.PCAP
+	if pcapExporter == nil {
+		pcapExporter = &SyntheticPCAPExporter{Store: store}
 	}
 
 	s := &Server{
 		store:       store,
-		pcap:        pcapRetriever,
+		pcap:        pcapExporter,
 		stats:       cfg.Stats,
 		webFS:       cfg.WebFS,
 		backendName: backendName,
@@ -234,29 +237,65 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid end time: "+err.Error())
 		return
 	}
-	srcPort, err := parseOptionalPort(q.Get("src_port"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid src_port: "+err.Error())
-		return
-	}
-	dstPort, err := parseOptionalPort(q.Get("dst_port"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid dst_port: "+err.Error())
+	if endNs != 0 && endNs < startNs {
+		writeError(w, http.StatusBadRequest, "end_ns must be >= start_ns")
 		return
 	}
 
-	pq := PCAPQuery{
-		CommunityID: strings.TrimSpace(q.Get("community_id")),
-		SrcIP:       strings.TrimSpace(q.Get("src_ip")),
-		DstIP:       strings.TrimSpace(q.Get("dst_ip")),
-		SrcPort:     srcPort,
-		DstPort:     dstPort,
-		Transport:   strings.TrimSpace(q.Get("transport")),
-		StartNs:     startNs,
-		EndNs:       endNs,
+	cid := strings.TrimSpace(q.Get("community_id"))
+	srcIPRaw := strings.TrimSpace(q.Get("src_ip"))
+	dstIPRaw := strings.TrimSpace(q.Get("dst_ip"))
+
+	pq := pcapstore.Query{
+		StartNs: startNs,
+		EndNs:   endNs,
 	}
-	if pq.CommunityID == "" && pq.SrcIP == "" && pq.DstIP == "" {
-		writeError(w, http.StatusBadRequest, "community_id or IP filter is required")
+
+	switch {
+	case cid != "" && (srcIPRaw != "" || dstIPRaw != ""):
+		writeError(w, http.StatusBadRequest, "specify either community_id or 5-tuple, not both")
+		return
+	case cid != "":
+		pq.CommunityID = cid
+	case srcIPRaw != "" && dstIPRaw != "":
+		srcAddr, err := netip.ParseAddr(srcIPRaw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid src_ip: "+err.Error())
+			return
+		}
+		dstAddr, err := netip.ParseAddr(dstIPRaw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid dst_ip: "+err.Error())
+			return
+		}
+		srcPort, err := parseOptionalPort(q.Get("src_port"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid src_port: "+err.Error())
+			return
+		}
+		dstPort, err := parseOptionalPort(q.Get("dst_port"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid dst_port: "+err.Error())
+			return
+		}
+		protoRaw := strings.TrimSpace(q.Get("transport"))
+		if protoRaw == "" {
+			protoRaw = strings.TrimSpace(q.Get("protocol"))
+		}
+		protoNum, err := parseIPProto(protoRaw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		pq.Tuple = &pcapstore.Tuple{
+			SrcIP:    srcAddr.Unmap(),
+			DstIP:    dstAddr.Unmap(),
+			SrcPort:  srcPort,
+			DstPort:  dstPort,
+			Protocol: protoNum,
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "community_id or src_ip+dst_ip tuple is required")
 		return
 	}
 
@@ -264,12 +303,14 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 		w:        w,
 		filename: safePCAPFilename(pq),
 	}
-	if err := s.pcap.RetrievePCAP(r.Context(), pq, pw); err != nil {
+	if err := s.pcap.Export(r.Context(), pw, pq); err != nil {
 		if !pw.started {
 			writeStoreError(w, err)
 		}
 		return
 	}
+	// pcapstore.Export emits a 24-byte header-only PCAP when no packets match;
+	// turn empty matches into a clean 404 JSON response.
 	if !pw.started {
 		writeError(w, http.StatusNotFound, "no packets matched query")
 	}
@@ -387,8 +428,12 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, ErrInvalidQuery):
+	case errors.Is(err, ErrInvalidQuery), errors.Is(err, pcapstore.ErrInvalidQuery):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, pcapstore.ErrEvicted):
+		writeError(w, http.StatusGone, err.Error())
+	case errors.Is(err, pcapstore.ErrMixedLinks):
+		writeError(w, http.StatusConflict, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
 	}
@@ -454,10 +499,24 @@ func parsePositiveInt(raw string, def int) int {
 	return v
 }
 
-func safePCAPFilename(q PCAPQuery) string {
+func parseIPProto(raw string) (uint8, error) {
+	if raw == "" {
+		return 6, nil // default TCP
+	}
+	if n := transportNumber(raw); n != 0 {
+		return n, nil
+	}
+	v, err := strconv.ParseUint(raw, 10, 8)
+	if err != nil {
+		return 0, fmt.Errorf("invalid transport/protocol %q", raw)
+	}
+	return uint8(v), nil
+}
+
+func safePCAPFilename(q pcapstore.Query) string {
 	base := q.CommunityID
-	if base == "" {
-		base = fmt.Sprintf("%s_%s", q.SrcIP, q.DstIP)
+	if base == "" && q.Tuple != nil {
+		base = fmt.Sprintf("%s_%s", q.Tuple.SrcIP, q.Tuple.DstIP)
 	}
 	var b strings.Builder
 	for _, ch := range base {
@@ -474,22 +533,44 @@ func safePCAPFilename(q PCAPQuery) string {
 	return "omniel-" + out + ".pcap"
 }
 
-// pcapResponseWriter defers HTTP PCAP headers until the first byte is written,
-// allowing clean JSON errors on ErrNotFound/ErrInvalidQuery while streaming
-// large PCAP payloads without buffering them in memory.
+const pcapGlobalHeaderLen = 24
+
+// pcapResponseWriter buffers the 24-byte libpcap global header until at least
+// one packet byte arrives. This lets empty header-only exports from pcapstore
+// cleanly return HTTP 404 JSON, and ErrEvicted/ErrInvalidQuery return 410/400
+// JSON, while streaming all matching packets without buffering the payload.
 type pcapResponseWriter struct {
 	w        http.ResponseWriter
 	filename string
+	hdr      [pcapGlobalHeaderLen]byte
+	hdrLen   int
 	started  bool
 }
 
 func (p *pcapResponseWriter) Write(b []byte) (int, error) {
-	if !p.started {
-		p.started = true
-		p.w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
-		p.w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, p.filename))
-		p.w.Header().Set("X-Content-Type-Options", "nosniff")
-		p.w.WriteHeader(http.StatusOK)
+	if p.started {
+		return p.w.Write(b)
 	}
-	return p.w.Write(b)
+	total := len(b)
+	if p.hdrLen < pcapGlobalHeaderLen {
+		n := copy(p.hdr[p.hdrLen:], b)
+		p.hdrLen += n
+		b = b[n:]
+		if len(b) == 0 {
+			return total, nil
+		}
+	}
+	// First packet byte arrived: commit HTTP PCAP headers, flush header + payload.
+	p.started = true
+	p.w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
+	p.w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, p.filename))
+	p.w.Header().Set("X-Content-Type-Options", "nosniff")
+	p.w.WriteHeader(http.StatusOK)
+	if _, err := p.w.Write(p.hdr[:p.hdrLen]); err != nil {
+		return 0, err
+	}
+	if _, err := p.w.Write(b); err != nil {
+		return 0, err
+	}
+	return total, nil
 }

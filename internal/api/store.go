@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"time"
+
+	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
 var (
@@ -26,24 +28,10 @@ type Store interface {
 	Health(ctx context.Context) error
 }
 
-// PCAPQuery specifies which packets to extract from the block PCAP store.
-// Either CommunityID or 5-tuple fields may be populated; StartNs/EndNs narrow
-// the time-block scan when non-zero.
-type PCAPQuery struct {
-	CommunityID string
-	SrcIP       string
-	DstIP       string
-	SrcPort     uint16
-	DstPort     uint16
-	Transport   string
-	StartNs     int64
-	EndNs       int64
-}
-
-// PCAPRetriever abstracts full-packet retrieval from internal/pcapstore.
-// Implementations write a standard libpcap stream to w.
-type PCAPRetriever interface {
-	RetrievePCAP(ctx context.Context, q PCAPQuery, w io.Writer) error
+// PCAPExporter streams a standard nanosecond libpcap matching q to dst.
+// *pcapstore.Store implements this interface directly.
+type PCAPExporter interface {
+	Export(ctx context.Context, dst io.Writer, q pcapstore.Query) error
 }
 
 // StatsProvider optionally supplies live capture counters directly from

@@ -16,6 +16,8 @@ import (
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcapgo"
+	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/pipeline"
 )
 
@@ -232,32 +234,28 @@ func TestAPIPCAPDownloadValidLibpcap(t *testing.T) {
 		t.Fatalf("pcap too short: %d bytes", len(raw))
 	}
 	magic := binary.LittleEndian.Uint32(raw[0:4])
-	if magic != 0xa1b2c3d4 {
-		t.Fatalf("bad pcap magic: 0x%x", magic)
+	if magic != 0xa1b23c4d {
+		t.Fatalf("bad nanosecond pcap magic: 0x%x", magic)
 	}
-	linkType := binary.LittleEndian.Uint32(raw[20:24])
-	if linkType != uint32(layers.LinkTypeEthernet) {
-		t.Fatalf("unexpected link type: %d", linkType)
+	pr, err := pcapgo.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("pcapgo.NewReader: %v", err)
+	}
+	if pr.LinkType() != layers.LinkTypeEthernet {
+		t.Fatalf("unexpected link type: %v", pr.LinkType())
 	}
 
 	// Parse every packet record with gopacket to prove wireshark/tcpdump compatibility.
-	r := bytes.NewReader(raw[24:])
 	pktCount := 0
 	for {
-		var hdr [16]byte
-		_, err := io.ReadFull(r, hdr[:])
+		pktData, _, err := pr.ReadPacketData()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			t.Fatalf("truncated pcap record header: %v", err)
+			t.Fatalf("read packet %d: %v", pktCount, err)
 		}
-		inclLen := binary.LittleEndian.Uint32(hdr[8:12])
-		pktData := make([]byte, inclLen)
-		if _, err := io.ReadFull(r, pktData); err != nil {
-			t.Fatalf("truncated pcap packet payload: %v", err)
-		}
-		pkt := gopacket.NewPacket(pktData, layers.LayerTypeEthernet, gopacket.Default)
+		pkt := gopacket.NewPacket(pktData, pr.LinkType(), gopacket.Default)
 		if pkt.ErrorLayer() != nil {
 			t.Fatalf("packet %d decode error: %v", pktCount, pkt.ErrorLayer().Error())
 		}
@@ -279,6 +277,151 @@ func TestAPIPCAPDownloadValidLibpcap(t *testing.T) {
 	if !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("expected JSON error response, got %q", rec.Header().Get("Content-Type"))
 	}
+}
+
+func TestAPIPCAPDownloadRealPcapStore(t *testing.T) {
+	ps, err := pcapstore.Open(pcapstore.Config{
+		Dir:           t.TempDir(),
+		Cores:         1,
+		BlockDuration: time.Minute,
+		BlockBytes:    1 << 20,
+		MaxBytes:      4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("pcapstore.Open: %v", err)
+	}
+	defer ps.Close()
+
+	baseTs := time.Date(2026, 12, 18, 9, 0, 0, 123456789, time.UTC)
+	flow := Flow{
+		CommunityID: CommunityIDv1("tcp", "10.1.12.44", "185.220.101.42", 54812, 443),
+		Transport:   "tcp",
+		SrcIP:       "10.1.12.44",
+		DstIP:       "185.220.101.42",
+		SrcPort:     54812,
+		DstPort:     443,
+		FirstSeenNs: baseTs.UnixNano(),
+	}
+	frames, err := buildSyntheticFrames(flow)
+	if err != nil {
+		t.Fatalf("buildSyntheticFrames: %v", err)
+	}
+	for _, fr := range frames {
+		ci := gopacket.CaptureInfo{
+			Timestamp:     time.Unix(0, fr.tsNs).UTC(),
+			CaptureLength: len(fr.data),
+			Length:        len(fr.data),
+		}
+		if err := ps.WritePacket(0, ci, layers.LinkTypeEthernet, fr.data); err != nil {
+			t.Fatalf("WritePacket: %v", err)
+		}
+	}
+
+	// Pass *pcapstore.Store directly as ServerConfig.PCAP (no adapter needed).
+	srv := NewServer(ServerConfig{PCAP: ps})
+
+	// 1. Download by Community ID
+	reqURL := "/api/v1/flows/pcap?community_id=" + url.QueryEscape(flow.CommunityID)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, reqURL, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pcap by cid status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/vnd.tcpdump.pcap" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, ".pcap") {
+		t.Fatalf("content-disposition = %q", cd)
+	}
+	pr, err := pcapgo.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("pcapgo.NewReader: %v", err)
+	}
+	gotCount := 0
+	for {
+		_, _, err := pr.ReadPacketData()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("ReadPacketData: %v", err)
+		}
+		gotCount++
+	}
+	if gotCount != len(frames) {
+		t.Fatalf("exported %d packets, want %d", gotCount, len(frames))
+	}
+
+	// 2. Download by 5-tuple with inclusive time bounds
+	tupleURL := "/api/v1/flows/pcap?src_ip=10.1.12.44&dst_ip=185.220.101.42&src_port=54812&dst_port=443&transport=tcp&start_ns=" +
+		int64Str(frames[0].tsNs) + "&end_ns=" + int64Str(frames[2].tsNs)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tupleURL, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pcap by tuple status = %d: %s", rec.Code, rec.Body.String())
+	}
+	pr, err = pcapgo.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("tuple pcap reader: %v", err)
+	}
+	gotCount = 0
+	for {
+		_, _, err := pr.ReadPacketData()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tuple ReadPacketData: %v", err)
+		}
+		gotCount++
+	}
+	if gotCount != 3 {
+		t.Fatalf("time-bounded tuple export got %d packets, want 3", gotCount)
+	}
+
+	// 3. Valid Community ID with zero matching packets -> 404 JSON (header-only PCAP suppressed)
+	otherCID := CommunityIDv1("tcp", "192.0.2.1", "192.0.2.2", 1234, 80)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?community_id="+url.QueryEscape(otherCID), nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("empty pcapstore match status = %d, want 404", rec.Code)
+	}
+
+	// 4. Both community_id and tuple -> 400
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?community_id="+url.QueryEscape(flow.CommunityID)+"&src_ip=10.1.12.44&dst_ip=185.220.101.42", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("both cid and tuple status = %d, want 400", rec.Code)
+	}
+
+	// 5. Error status mappings: ErrEvicted -> 410, ErrMixedLinks -> 409, ErrInvalidQuery -> 400
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{pcapstore.ErrEvicted, http.StatusGone},
+		{pcapstore.ErrMixedLinks, http.StatusConflict},
+		{pcapstore.ErrInvalidQuery, http.StatusBadRequest},
+	} {
+		errSrv := NewServer(ServerConfig{PCAP: pcapErrExporter(tc.err)})
+		rec = httptest.NewRecorder()
+		errSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?community_id="+url.QueryEscape(flow.CommunityID), nil))
+		if rec.Code != tc.want {
+			t.Fatalf("error %v mapped to %d, want %d", tc.err, rec.Code, tc.want)
+		}
+	}
+}
+
+type pcapErrExporterFunc func(context.Context, io.Writer, pcapstore.Query) error
+
+func (f pcapErrExporterFunc) Export(ctx context.Context, dst io.Writer, q pcapstore.Query) error {
+	return f(ctx, dst, q)
+}
+
+func pcapErrExporter(err error) PCAPExporter {
+	return pcapErrExporterFunc(func(_ context.Context, _ io.Writer, _ pcapstore.Query) error {
+		return err
+	})
 }
 
 func TestClickHouseStoreOverHTTP(t *testing.T) {
