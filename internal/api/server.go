@@ -24,6 +24,8 @@ type ServerConfig struct {
 	Stats       StatsProvider
 	WebFS       fs.FS  // Embedded SPA bundle (web.DistFS); nil disables UI serving.
 	BackendName string // Informational label exposed by /api/v1/health.
+	// Assets serves /api/v1/assets (internal/asset); nil disables it.
+	Assets http.Handler
 }
 
 // Server serves Omniel's REST API and embedded single-page Web UI.
@@ -34,6 +36,7 @@ type Server struct {
 	webFS       fs.FS
 	backendName string
 	mux         *http.ServeMux
+	assets      http.Handler
 }
 
 // NewServer constructs an HTTP server handler from cfg.
@@ -68,6 +71,7 @@ func NewServer(cfg ServerConfig) *Server {
 		webFS:       cfg.WebFS,
 		backendName: backendName,
 		mux:         http.NewServeMux(),
+		assets:      cfg.Assets,
 	}
 	s.registerRoutes()
 	return s
@@ -87,6 +91,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/flows/{id...}", s.handleFlowDetailByPath)
 	s.mux.HandleFunc("GET /api/v1/protocols", s.handleListProtocols)
 	s.mux.HandleFunc("GET /api/v1/alerts", s.handleListAlerts)
+	if s.assets != nil {
+		s.mux.Handle("/api/v1/assets", s.assets)
+		s.mux.Handle("/api/v1/assets/", s.assets)
+	}
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown API endpoint")
 	})

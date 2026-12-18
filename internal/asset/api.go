@@ -1,0 +1,168 @@
+package asset
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// AssetJSON is an asset as the API serves it.
+type AssetJSON struct {
+	IP          string        `json:"ip"`
+	Hostnames   []string      `json:"hostnames"`
+	MACs        []string      `json:"macs"`
+	OS          string        `json:"os"`
+	OSHints     []string      `json:"os_hints"`
+	ICS         []string      `json:"ics"`
+	VLANs       []uint16      `json:"vlans"`
+	FirstSeenNs int64         `json:"first_seen_ns"`
+	LastSeenNs  int64         `json:"last_seen_ns"`
+	Flows       uint64        `json:"flows"`
+	PacketsOut  uint64        `json:"packets_out"`
+	PacketsIn   uint64        `json:"packets_in"`
+	BytesOut    uint64        `json:"bytes_out"`
+	BytesIn     uint64        `json:"bytes_in"`
+	Services    []ServiceJSON `json:"services"`
+}
+
+type ServiceJSON struct {
+	Transport   string   `json:"transport"`
+	Port        uint16   `json:"port"`
+	Protocols   []string `json:"protocols"`
+	Software    []string `json:"software"`
+	FirstSeenNs int64    `json:"first_seen_ns"`
+	LastSeenNs  int64    `json:"last_seen_ns"`
+	Flows       uint64   `json:"flows"`
+}
+
+type pageJSON struct {
+	Items    []AssetJSON `json:"items"`
+	Total    int         `json:"total"`
+	Page     int         `json:"page"`
+	PageSize int         `json:"page_size"`
+}
+
+// Handler serves
+//
+//	GET /api/v1/assets?net=&service=&ics=1&q=&page=&page_size=
+//	GET /api/v1/assets/detail?ip=
+func Handler(s *Store) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/assets", s.handleList)
+	mux.HandleFunc("GET /api/v1/assets/detail", s.handleDetail)
+	return mux
+}
+
+func (s *Store) handleList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page := positive(q.Get("page"), 1)
+	size := min(positive(q.Get("page_size"), 25), 200)
+	ics, _ := strconv.ParseBool(q.Get("ics"))
+	hosts, total, err := s.List(r.Context(), Filter{
+		Network: strings.TrimSpace(q.Get("net")),
+		Service: strings.ToLower(strings.TrimSpace(q.Get("service"))),
+		ICS:     ics,
+		Query:   strings.TrimSpace(q.Get("q")),
+		Limit:   size,
+		Offset:  (page - 1) * size,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	items, err := s.withServices(r, hosts)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, pageJSON{Items: items, Total: total, Page: page, PageSize: size})
+}
+
+func (s *Store) handleDetail(w http.ResponseWriter, r *http.Request) {
+	ip, err := netip.ParseAddr(r.URL.Query().Get("ip"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip: " + err.Error()})
+		return
+	}
+	hosts, _, err := s.List(r.Context(), Filter{Network: ip.Unmap().String(), Limit: 1})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if len(hosts) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "asset not found"})
+		return
+	}
+	items, err := s.withServices(r, hosts)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items[0])
+}
+
+func (s *Store) withServices(r *http.Request, hosts []Host) ([]AssetJSON, error) {
+	ips := make([]string, len(hosts))
+	for i, h := range hosts {
+		ips[i] = h.IP.String()
+	}
+	svcs, err := s.Services(r.Context(), ips)
+	if err != nil {
+		return nil, err
+	}
+	byIP := map[netip.Addr][]ServiceJSON{}
+	for _, v := range svcs {
+		byIP[v.IP] = append(byIP[v.IP], ServiceJSON{
+			Transport: v.Transport, Port: v.Port,
+			Protocols:   nonNil(v.Protocols),
+			Software:    nonNil(addAll(nil, v.Software)),
+			FirstSeenNs: v.FirstSeen.UnixNano(), LastSeenNs: v.LastSeen.UnixNano(), Flows: v.Flows,
+		})
+	}
+	out := make([]AssetJSON, len(hosts))
+	for i, h := range hosts {
+		hints := addAll(nil, h.OSHints)
+		slices.Sort(hints)
+		out[i] = AssetJSON{
+			IP: h.IP.String(), Hostnames: nonNil(addAll(nil, h.Hostnames)), MACs: nonNil(h.MACs),
+			OS: GuessOS(hints), OSHints: nonNil(hints), ICS: nonNil(h.ICS), VLANs: nonNil(h.VLANs),
+			FirstSeenNs: h.FirstSeen.UnixNano(), LastSeenNs: h.LastSeen.UnixNano(), Flows: h.Flows,
+			PacketsOut: h.PacketsOut, PacketsIn: h.PacketsIn, BytesOut: h.BytesOut, BytesIn: h.BytesIn,
+			Services: nonNil(byIP[h.IP]),
+		}
+		slices.Sort(out[i].ICS)
+	}
+	return out, nil
+}
+
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+func positive(s string, def int) int {
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	code := http.StatusBadGateway
+	if errors.Is(err, ErrFilter) {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}

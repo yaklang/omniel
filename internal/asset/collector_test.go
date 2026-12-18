@@ -1,0 +1,261 @@
+package asset
+
+import (
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/yaklang/shark"
+
+	"github.com/yaklang/omniel/internal/pipeline"
+)
+
+var t0 = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+
+func event(proto, transport, src, dst string, fields, session map[string]any, meta any) *shark.Event {
+	return &shark.Event{Protocol: proto, Transport: transport, Source: src, Destination: dst,
+		Timestamp: t0, Fields: fields, Session: session, Metadata: meta}
+}
+
+func drain(t *testing.T, c *Collector) (map[string]*Host, map[string]*Service) {
+	t.Helper()
+	hs, ss := c.Drain()
+	hosts, svcs := map[string]*Host{}, map[string]*Service{}
+	for _, h := range hs {
+		hosts[h.IP.String()] = h
+	}
+	for _, v := range ss {
+		svcs[v.IP.String()+" "+v.Transport+"/"+strconv.Itoa(int(v.Port))] = v
+	}
+	return hosts, svcs
+}
+
+func TestFlowRoles(t *testing.T) {
+	c := NewCollector(Config{Cores: 2, Networks: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
+	ns := t0.UnixNano()
+	flows := []pipeline.FlowRecord{
+		// accepted TCP: service on the server
+		{Transport: "tcp", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 50000, DstPort: 502, Packets: [2]uint64{3, 2}, Bytes: [2]uint64{300, 200},
+			TCPFlags: [2]uint8{tcpSYN | tcpACK, tcpSYN | tcpACK}, ApplicationProtocol: "modbus", FirstSeenNs: ns, LastSeenNs: ns + 5},
+		// refused TCP: the responder exists but serves nothing
+		{Transport: "tcp", SrcIP: "10.0.0.1", DstIP: "10.0.0.3", SrcPort: 50001, DstPort: 22, Packets: [2]uint64{1, 1},
+			TCPFlags: [2]uint8{tcpSYN, 0x14}, FirstSeenNs: ns, LastSeenNs: ns},
+		// unanswered: no responder asset
+		{Transport: "udp", SrcIP: "10.0.0.1", DstIP: "10.0.0.4", SrcPort: 5000, DstPort: 53, Packets: [2]uint64{1, 0}, FirstSeenNs: ns, LastSeenNs: ns},
+		// mid-stream, recorded from the server side: lower port serves
+		{Transport: "tcp", SrcIP: "10.0.0.5", DstIP: "10.0.0.6", SrcPort: 2404, DstPort: 40000, Packets: [2]uint64{4, 4},
+			TCPFlags: [2]uint8{tcpACK, tcpACK}, ApplicationProtocol: "iec104", FirstSeenNs: ns, LastSeenNs: ns},
+		// outside Networks
+		{Transport: "tcp", SrcIP: "10.0.0.1", DstIP: "8.8.8.8", SrcPort: 50002, DstPort: 443, Packets: [2]uint64{1, 1},
+			TCPFlags: [2]uint8{tcpSYN, tcpSYN | tcpACK}, FirstSeenNs: ns, LastSeenNs: ns},
+	}
+	for i := range flows {
+		c.WriteFlow(i%2, &flows[i])
+	}
+	hosts, svcs := drain(t, c)
+	if len(hosts) != 5 || hosts["10.0.0.4"] != nil || hosts["8.8.8.8"] != nil {
+		t.Fatalf("hosts %v", keys(hosts))
+	}
+	if len(svcs) != 2 || svcs["10.0.0.2 tcp/502"] == nil || svcs["10.0.0.5 tcp/2404"] == nil {
+		t.Fatalf("services %v", keys(svcs))
+	}
+	cl := hosts["10.0.0.1"]
+	if cl.Flows != 4 || cl.PacketsOut != 6 || cl.BytesIn != 200 || !slices.Equal(cl.ICS, []string{"modbus client"}) {
+		t.Fatalf("client %+v", cl)
+	}
+	if !slices.Equal(hosts["10.0.0.2"].ICS, []string{"modbus server"}) || !slices.Equal(hosts["10.0.0.5"].ICS, []string{"iec104 server"}) {
+		t.Fatalf("ics %v %v", hosts["10.0.0.2"].ICS, hosts["10.0.0.5"].ICS)
+	}
+	if !hosts["10.0.0.2"].LastSeen.Equal(time.Unix(0, ns+5)) {
+		t.Fatalf("last seen %v", hosts["10.0.0.2"].LastSeen)
+	}
+	if h, _ := c.Drain(); len(h) != 0 {
+		t.Fatal("drain did not reset")
+	}
+}
+
+func TestDrainMergesCores(t *testing.T) {
+	c := NewCollector(Config{Cores: 2})
+	for core, mac := range []string{"00:00:00:00:00:01", "00:00:00:00:00:02"} {
+		e := event("arp", "network", "10.0.0.1", "10.0.0.2", map[string]any{"Sender IP": "10.0.0.1", "Sender MAC": mac}, nil, nil)
+		e.Timestamp = t0.Add(time.Duration(core) * time.Second)
+		c.WriteEvent(core, e)
+	}
+	hosts, _ := drain(t, c)
+	h := hosts["10.0.0.1"]
+	if len(hosts) != 1 || len(h.MACs) != 2 || !h.FirstSeen.Equal(t0) || !h.LastSeen.Equal(t0.Add(time.Second)) {
+		t.Fatalf("%+v", h)
+	}
+}
+
+func TestMaxHosts(t *testing.T) {
+	c := NewCollector(Config{MaxHosts: 1})
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2"} {
+		c.WriteEvent(0, event("arp", "network", ip, "", map[string]any{"Sender IP": ip, "Sender MAC": "00:00:00:00:00:01"}, nil, nil))
+	}
+	if hosts, _ := drain(t, c); len(hosts) != 1 || c.Dropped() != 1 {
+		t.Fatalf("hosts %d dropped %d", len(hosts), c.Dropped())
+	}
+}
+
+func TestIdentity(t *testing.T) {
+	c := NewCollector(Config{Cores: 2})
+	mac := []byte{0x00, 0x51, 0x8a, 0x93, 0xd2, 0xf6}
+	events := []*shark.Event{
+		// DHCP: the request names the client, the ACK on another core gives its address.
+		event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "CHADDR": mac, "Client IP": "0.0.0.0",
+			"Requested IP": "172.16.1.141", "Hostname": []byte("DESKTOP-HSJD5R8"), "Vendor Class": []byte("MSFT 5.0")}, nil, nil),
+		event("dhcp", "udp", "172.16.1.16:67", "172.16.1.141:68", map[string]any{"Message Type": uint8(5), "CHADDR": mac, "Client IP": "0.0.0.0",
+			"Offered IP": "172.16.1.141"}, nil, nil),
+		// NBNS registration; the group name is skipped.
+		event("nbns", "udp", "172.16.1.38:137", "172.16.1.255:137", map[string]any{"Additional": []map[string]any{
+			{"Name": "JEREMIAHS-MBP", "Suffix": uint8(0), "Addresses": []any{map[string]any{"Address": "172.16.1.38", "Flags": uint16(0x6000)}}},
+			{"Name": "WORKGROUP", "Suffix": uint8(0), "Addresses": []any{map[string]any{"Address": "172.16.1.38", "Flags": uint16(0xe000)}}},
+		}}, nil, nil),
+		// mDNS: A records of the sender's name name its other addresses too; PTR for its reverse name.
+		event("mdns", "udp", "[fe80::dc7b:3b48:16ba:e914]:5353", "[ff02::fb]:5353", map[string]any{"Response": true, "Answers": []any{
+			map[string]any{"Type": uint16(28), "Name": "DESKTOP-HSJD5R8.local", "Address": "fe80::dc7b:3b48:16ba:e914"},
+			map[string]any{"Type": uint16(1), "Name": "DESKTOP-HSJD5R8.local", "Address": "172.16.1.141"},
+		}}, nil, nil),
+		event("mdns", "udp", "172.16.1.35:5353", "224.0.0.251:5353", map[string]any{"Response": true, "Answers": []any{
+			map[string]any{"Type": uint16(12), "Name": "35.1.16.172.in-addr.arpa", "Target": "Maurices-iPhone.local"},
+			map[string]any{"Type": uint16(16), "Name": "Maurice’s iPhone._device-info._tcp.local", "Text": []string{"model=D17AP"}},
+		}}, nil, nil),
+		// Kerberos machine account from the AS-REQ sender.
+		event("kerberos", "tcp", "172.16.1.142:49673", "172.16.1.16:88", nil, nil, map[string]any{"Semantic Summary": map[string]any{
+			"Message Name": "AS-REQ", "Client Principal": "desktop-x1$"}}),
+		// NTLMSSP workstation from the SMB client.
+		event("smb2", "tcp", "172.16.1.143:50000", "172.16.1.16:445", nil, map[string]any{"Authentication": map[string]any{
+			"Mechanism": map[string]any{"Protocol": "NTLMSSP", "Workstation": "WS-7"}}}, nil),
+		// Banners.
+		event("ssh", "tcp", "172.16.1.20:22", "172.16.1.38:50000", nil, map[string]any{"Packet Name": "identification",
+			"Identification": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1"}, nil),
+		event("ssh", "tcp", "172.16.1.38:50000", "172.16.1.20:22", nil, map[string]any{"Packet Name": "identification",
+			"Identification": "SSH-2.0-OpenSSH_9.0"}, nil),
+		event("http", "tcp", "172.16.1.21:80", "172.16.1.62:40000", map[string]any{"Message": map[string]any{"HTTP Response": map[string]any{
+			"Headers": []string{"Server: nginx/1.24.0", ""}}}}, nil, nil),
+		event("http", "tcp", "172.16.1.62:40000", "172.16.1.21:80", map[string]any{"Message": map[string]any{"HTTP Request": map[string]any{
+			"Headers": []string{"User-Agent: Mozilla/5.0 (Linux; Android 13; Pixel 4a (5G)) Chrome/120", ""}}}}, nil, nil),
+		// ICS identities.
+		event("modbus", "tcp", "10.1.0.2:502", "10.1.0.1:50000", nil, map[string]any{"Role": "response", "Unit ID": 7}, nil),
+		event("dnp3", "tcp", "10.1.0.3:20000", "10.1.0.1:50001", nil, map[string]any{"Role": "response", "Source": 4}, nil),
+		event("iec104", "tcp", "10.1.0.1:50002", "10.1.0.4:2404", nil, map[string]any{"Format": "I", "Role": "request",
+			"ASDU": map[string]any{"Common Address": uint16(10516)}}, nil),
+		event("s7comm", "tcp", "10.1.0.1:50003", "10.1.0.5:102", nil, map[string]any{"Packet Name": "Connection Request",
+			"Parameters": []map[string]any{{"Code": uint8(0xc1), "Value": []byte{1, 0}}, {"Code": uint8(0xc2), "Value": []byte{1, 2}}}}, nil),
+		event("bacnet", "udp", "10.1.0.6:47808", "10.1.0.255:47808", nil, map[string]any{"Service": "I-Am"}, nil),
+	}
+	for i, e := range events {
+		c.WriteEvent(i%2, e)
+	}
+	hosts, svcs := drain(t, c)
+	want := map[string]struct{ names, macs, hints, ics []string }{
+		"172.16.1.141":              {names: []string{"DESKTOP-HSJD5R8"}, macs: []string{"00:51:8a:93:d2:f6"}, hints: []string{"dhcp vendor: MSFT 5.0"}},
+		"fe80::dc7b:3b48:16ba:e914": {names: []string{"DESKTOP-HSJD5R8"}},
+		"172.16.1.38":               {names: []string{"JEREMIAHS-MBP"}},
+		"172.16.1.35":               {names: []string{"Maurices-iPhone"}, hints: []string{"mdns model: D17AP"}},
+		"172.16.1.142":              {names: []string{"desktop-x1"}},
+		"172.16.1.143":              {names: []string{"WS-7"}},
+		"172.16.1.20":               {hints: []string{"banner: SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1"}},
+		"172.16.1.21":               {},
+		"172.16.1.62":               {hints: []string{"ua: Linux; Android 13; Pixel 4a (5G"}},
+		"10.1.0.2":                  {ics: []string{"modbus unit 7"}},
+		"10.1.0.3":                  {ics: []string{"dnp3 outstation 4"}},
+		"10.1.0.4":                  {ics: []string{"iec104 common address 10516"}},
+		"10.1.0.5":                  {ics: []string{"s7 rack 0 slot 2"}},
+		"10.1.0.6":                  {ics: []string{"bacnet device"}},
+	}
+	if len(hosts) != len(want) {
+		t.Fatalf("hosts %v", keys(hosts))
+	}
+	for ip, w := range want {
+		h := hosts[ip]
+		if h == nil || !slices.Equal(h.Hostnames, w.names) || !slices.Equal(h.MACs, w.macs) || !slices.Equal(h.OSHints, w.hints) || !slices.Equal(h.ICS, w.ics) {
+			t.Errorf("%s: %+v", ip, h)
+		}
+	}
+	if v := svcs["172.16.1.20 tcp/22"]; v == nil || !slices.Equal(v.Software, []string{"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1"}) || !slices.Equal(v.Protocols, []string{"ssh"}) {
+		t.Errorf("ssh service %+v", v)
+	}
+	if v := svcs["172.16.1.21 tcp/80"]; v == nil || !slices.Equal(v.Software, []string{"nginx/1.24.0"}) {
+		t.Errorf("http service %+v", v)
+	}
+	if len(svcs) != 2 {
+		t.Errorf("services %v", keys(svcs))
+	}
+}
+
+func TestWritePacketTTL(t *testing.T) {
+	c := NewCollector(Config{})
+	syn := frame(t, 100, true)
+	c.WritePacket(0, gopacket.CaptureInfo{Timestamp: t0}, layers.LinkTypeEthernet, syn)
+	c.WritePacket(0, gopacket.CaptureInfo{Timestamp: t0}, layers.LinkTypeEthernet, frame(t, 60, false))
+	hosts, _ := drain(t, c)
+	h := hosts["10.0.0.1"]
+	if len(hosts) != 1 || !slices.Equal(h.OSHints, []string{"ttl: 128"}) || !slices.Equal(h.VLANs, []uint16{42}) {
+		t.Fatalf("%v %+v", keys(hosts), h)
+	}
+}
+
+// frame is a VLAN-tagged TCP packet from 10.0.0.1 (SYN) or 10.0.0.9.
+func frame(t *testing.T, ttl uint8, syn bool) []byte {
+	src := []byte{10, 0, 0, 9}
+	if syn {
+		src = []byte{10, 0, 0, 1}
+	}
+	eth := &layers.Ethernet{SrcMAC: make([]byte, 6), DstMAC: make([]byte, 6), EthernetType: layers.EthernetTypeDot1Q}
+	vlan := &layers.Dot1Q{VLANIdentifier: 42, Type: layers.EthernetTypeIPv4}
+	ip := &layers.IPv4{Version: 4, TTL: ttl, Protocol: layers.IPProtocolTCP, SrcIP: src, DstIP: []byte{10, 0, 0, 2}}
+	tcp := &layers.TCP{SrcPort: 50000, DstPort: 80, SYN: syn, ACK: !syn, Window: 1024}
+	tcp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, eth, vlan, ip, tcp); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestGuessOS(t *testing.T) {
+	for hints, want := range map[string]string{
+		"ttl: 64|ua: Linux; Android 13":         "Android",
+		"ttl: 128":                              "Windows (TTL)",
+		"ttl: 64|ua: Macintosh; Intel Mac OS X": "macOS",
+		"dhcp vendor: MSFT 5.0":                 "Windows",
+		"banner: Apache/2.4.41 (Ubuntu)":        "Linux",
+		"ttl: 32":                               "",
+	} {
+		if got := GuessOS(strings.Split(hints, "|")); got != want {
+			t.Errorf("%s: %q, want %q", hints, got, want)
+		}
+	}
+}
+
+func TestAddrRange(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"10.1.0.0/16": {"::ffff:10.1.0.0", "::ffff:10.1.255.255"},
+		"10.1.2.3":    {"::ffff:10.1.2.3", "::ffff:10.1.2.3"},
+		"fd00::/120":  {"fd00::", "fd00::ff"},
+	} {
+		lo, hi, err := addrRange(in)
+		if err != nil || lo != want[0] || hi != want[1] {
+			t.Errorf("%s: %s %s %v", in, lo, hi, err)
+		}
+	}
+	if _, _, err := addrRange("nope"); err == nil {
+		t.Error("accepted nope")
+	}
+}
+
+func keys[V any](m map[string]V) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}

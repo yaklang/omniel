@@ -16,6 +16,7 @@ import (
 	"github.com/yaklang/shark/pcaputil"
 
 	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/asset"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/pcapstore"
@@ -40,6 +41,7 @@ type node struct {
 	store  *api.ClickHouseStore
 	ln     net.Listener
 	engine *capture.Engine
+	assets *asset.Sink
 }
 
 func run(ctx context.Context, cfg Config) error {
@@ -106,6 +108,9 @@ func (n *node) open(ctx context.Context) error {
 	if cfg.Detect.Rules {
 		n.events = append(n.events, detect.NewEngine(n.ch, detect.BuiltinRules()))
 	}
+	if err := n.openAssets(startCtx); err != nil {
+		return err
+	}
 	n.store, err = api.NewClickHouseStore(api.ClickHouseConfig{
 		Endpoint: ch.HTTP,
 		Username: ch.Username,
@@ -134,7 +139,7 @@ func (n *node) open(ctx context.Context) error {
 		BlockTimeout: c.BlockTimeout,
 		Promisc:      c.Promisc,
 		Options: capture.Options{
-			Packets:    n.pcaps,
+			Packets:    n.packets(),
 			Events:     n.events,
 			Reassembly: pcaputil.TCPReassemblyOptions{MaxFlows: perCore(c.MaxTCPFlows, c.Cores), IdleTimeout: c.TCPIdle},
 			FlowLimits: pcaputil.FlowRecordLimits{MaxFlows: perCore(c.MaxFlows, c.Cores), IdleTimeout: c.FlowIdle},
@@ -184,7 +189,7 @@ func (n *node) serve(ctx context.Context) error {
 		webFS = nil
 	}
 	srv := &http.Server{
-		Handler:           api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS}),
+		Handler:           api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI()}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

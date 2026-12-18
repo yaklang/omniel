@@ -34,6 +34,7 @@ API ◄── ClickHouse queries + PCAP retrieval ──► Web UI
 | `internal/schema` | Normalized log schema per protocol, mapping from shark fields |
 | `internal/sink/clickhouse` | DDL, batched writer implementing `EventSink` and `detect.AlertSink` |
 | `internal/detect` | Suricata eve.json ingestion and metadata rules |
+| `internal/asset` | Passive asset inventory (hosts, services, ICS roles), its tables and `/api/v1/assets`, see [assets.md](assets.md) |
 | `internal/api`, `web/` | Query API and web UI |
 | `cmd/omniel` | Single binary wiring the above, see [deploy.md](deploy.md) |
 

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { fetchHealth } from './api';
 import { IconActivity, IconAlert, IconFlows, IconLayers } from './components/Icons';
 import { AlertsPage } from './pages/AlertsPage';
+import { AssetsPage, IconAssets } from './pages/AssetsPage';
 import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -11,9 +12,10 @@ import type { HealthStatus } from './types';
 type Route =
   | { page: 'overview' }
   | { page: 'flows'; protocol?: string }
-  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' }
+  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' }
   | { page: 'protocols' }
-  | { page: 'alerts' };
+  | { page: 'alerts' }
+  | { page: 'assets' };
 
 function parseLocation(): Route {
   const path = window.location.pathname;
@@ -32,6 +34,9 @@ function parseLocation(): Route {
   if (path === '/alerts') {
     return { page: 'alerts' };
   }
+  if (path === '/assets') {
+    return { page: 'assets' };
+  }
   return { page: 'overview' };
 }
 
@@ -47,6 +52,8 @@ function routeToUrl(r: Route): string {
       return '/protocols';
     case 'alerts':
       return '/alerts';
+    case 'assets':
+      return '/assets';
   }
 }
 
@@ -132,6 +139,14 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
+          <button
+            type="button"
+            className={`nav-item ${activeNav === 'assets' ? 'active' : ''}`}
+            onClick={() => navigate({ page: 'assets' })}
+          >
+            <IconAssets />
+            <span>资产清单</span>
+          </button>
         </nav>
 
         <div className="sidebar-foot">
@@ -174,6 +189,7 @@ export const App: React.FC = () => {
         )}
         {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
         {route.page === 'alerts' && <AlertsPage onOpenFlow={openFlow} />}
+        {route.page === 'assets' && <AssetsPage />}
       </main>
     </div>
   );
