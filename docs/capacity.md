@@ -126,10 +126,10 @@ cat > soak.yaml <<EOF
 capture: {interface: om10b, cores: 4, fanout_id: 28610}
 pcap: {dir: /tmp/omniel-soak/pcap, max_size: 4GiB}
 clickhouse: {addr: [127.0.0.1:30000], http: http://127.0.0.1:30001}
-api: {listen: 127.0.0.1:30080, debug: true}
+api: {listen: 127.0.0.1:30080, debug_listen: 127.0.0.1:30081}
 EOF
 sudo bin/omniel-soak -corpus corpus/ -pps 220000 -duration 60m -out run1 \
-    -api http://127.0.0.1:30080 -clickhouse http://127.0.0.1:30001 \
+    -debug http://127.0.0.1:30081 -clickhouse http://127.0.0.1:30001 \
     -pcap-dir /tmp/omniel-soak/pcap -veth om10a:om10b -- bin/omniel -config soak.yaml
 ```
 

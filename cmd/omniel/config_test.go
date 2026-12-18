@@ -40,11 +40,14 @@ clickhouse:
 func TestParseArgsRejects(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "omniel.yaml")
 	os.WriteFile(path, []byte("capture:\n  interfase: eth1\n"), 0o600)
+	debug := filepath.Join(t.TempDir(), "debug.yaml")
+	os.WriteFile(debug, []byte("api:\n  debug_listen: 0.0.0.0:6060\n"), 0o600)
 	for _, args := range [][]string{
 		{},                                  // no interface
 		{"-config", path},                   // unknown key
 		{"-i", "eth1", "-pcap-max", "1GiB"}, // less than one block per core
 		{"-i", "eth1", "-pcap-max", "10XB"},
+		{"-i", "eth1", "-config", debug}, // debug endpoints off loopback
 	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("%q: no error", args)

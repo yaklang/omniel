@@ -2,11 +2,11 @@
 // records how it holds up.
 //
 //	sudo omniel-soak -corpus DIR -pps 500000 -duration 60m -out DIR \
-//	    -api http://127.0.0.1:8080 -clickhouse http://127.0.0.1:8123 -pcap-dir DIR \
+//	    -debug http://127.0.0.1:6060 -clickhouse http://127.0.0.1:8123 -pcap-dir DIR \
 //	    [-veth om10a:om10b] -- omniel -config soak.yaml
 //
 // It optionally creates a veth pair, starts the omniel command given after
-// "--" (its config must set api.debug: true and capture the second veth end),
+// "--" (its config must set api.debug_listen and capture the second veth end),
 // waits for the API, then replays every pcap/pcapng in -corpus with
 // tcpreplay --loop=0 --unique-ip at -pps (0: top speed) on the first end.
 // Every -interval it samples the process (RSS, CPU), the Go runtime, capture
@@ -58,7 +58,7 @@ func main() {
 	flag.DurationVar(&o.interval, "interval", 10*time.Second, "sampling interval")
 	flag.DurationVar(&o.warmup, "warmup", 5*time.Minute, "samples before this are left out of the summary")
 	flag.StringVar(&o.out, "out", "", "new output directory")
-	flag.StringVar(&o.api, "api", "http://127.0.0.1:8080", "omniel API base URL (api.listen with api.debug: true)")
+	flag.StringVar(&o.api, "debug", "http://127.0.0.1:6060", "omniel debug base URL (api.debug_listen)")
 	flag.StringVar(&o.clickhouse, "clickhouse", "http://127.0.0.1:8123", "ClickHouse HTTP URL; user:password@ in the URL for auth")
 	flag.StringVar(&o.database, "database", "omniel", "ClickHouse database")
 	flag.StringVar(&o.pcapDir, "pcap-dir", "", "omniel pcap.dir")
@@ -237,7 +237,7 @@ func waitReady(ctx context.Context, api string, omDone chan error) error {
 			if resp.StatusCode == http.StatusOK {
 				return nil
 			}
-			return fmt.Errorf("%s/debug/vars: %s (is api.debug on?)", api, resp.Status)
+			return fmt.Errorf("%s/debug/vars: %s (is api.debug_listen set?)", api, resp.Status)
 		}
 		select {
 		case err := <-omDone:

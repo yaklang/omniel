@@ -225,11 +225,21 @@ func (n *node) serve(ctx context.Context) error {
 		Handler:           n.auth.Handler(api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI()})),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	if n.cfg.API.Debug {
-		srv.Handler = debugvars.Handler(srv.Handler, map[string]func() any{
-			"capture":    func() any { return n.engine.Stats() },
-			"clickhouse": func() any { return n.ch.Stats() },
-		})
+	if n.cfg.API.DebugListen != "" {
+		dbg := &http.Server{
+			Addr: n.cfg.API.DebugListen,
+			Handler: debugvars.Handler(http.NotFoundHandler(), map[string]func() any{
+				"capture":    func() any { return n.engine.Stats() },
+				"clickhouse": func() any { return n.ch.Stats() },
+			}),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			if err := dbg.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				slog.Warn("debug listener", "err", err)
+			}
+		}()
+		defer dbg.Close()
 	}
 	go func() {
 		if err := srv.Serve(n.ln); !errors.Is(err, http.ErrServerClosed) {

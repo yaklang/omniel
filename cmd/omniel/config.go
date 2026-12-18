@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"runtime"
@@ -84,7 +85,9 @@ type AssetsConfig struct {
 
 type APIConfig struct {
 	Listen string `yaml:"listen"`
-	Debug  bool   `yaml:"debug"`
+	// DebugListen serves /debug/vars and /debug/pprof/ over plain HTTP
+	// without login, so it must be a loopback address. Empty disables it.
+	DebugListen string `yaml:"debug_listen"`
 }
 
 type LogConfig struct {
@@ -167,6 +170,7 @@ func (c *Config) validate() error {
 	check(len(c.ClickHouse.Addr) > 0, "clickhouse.addr is required")
 	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
 	check(c.API.Listen != "", "api.listen is required")
+	check(c.API.DebugListen == "" || isLoopback(c.API.DebugListen), "api.debug_listen must be a loopback address")
 	if err := c.Notify.Validate(); err != nil {
 		errs = append(errs, err)
 	}
@@ -227,4 +231,13 @@ func (b ByteSize) String() string {
 		}
 	}
 	return "0"
+}
+
+func isLoopback(hostport string) bool {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return host == "localhost" || err == nil && ip.IsLoopback()
 }

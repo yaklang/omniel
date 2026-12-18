@@ -66,8 +66,9 @@ api:
   # section below.
   listen: 127.0.0.1:8080
   # Serve /debug/vars (Go runtime, capture and ClickHouse counters) and
-  # /debug/pprof/ on the same address. Used by omniel-soak.
-  debug: false
+  # /debug/pprof/ over plain HTTP without login. Loopback addresses only;
+  # empty disables it. Used by omniel-soak.
+  debug_listen: ""
 
 log:
   level: info                  # debug, info, warn, error
