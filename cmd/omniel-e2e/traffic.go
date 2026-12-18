@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,7 @@ var (
 	ftpServer   = netip.MustParseAddr("10.77.1.21")
 	plc         = netip.MustParseAddr("10.77.2.10")
 	rtu         = netip.MustParseAddr("10.77.2.20")
+	bacnetRtr   = netip.MustParseAddr("10.77.2.30")
 	dbServer    = netip.MustParseAddr("10.77.1.54")
 	dhcpServer  = netip.MustParseAddr("10.77.1.1")
 	iocAddr     = netip.MustParseAddr("198.51.100.66")
@@ -181,6 +183,16 @@ func buildSample() (*sample, error) {
 		{false, []byte{0x68, 0x0e, 0, 0, 2, 0, 100, 1, 7, 0, 1, 0, 0, 0, 0, 0x14}},
 	})
 
+	// A BACnet/IP router in front of MS/TP network 3, payloads of frames
+	// 625, 626, 636 and 287 of icsnpp-bacnet bacnet_services.pcap: device
+	// 29 (MAC 1d) answers ReadProperty, device 108 (MAC 6c) sends I-Am.
+	s.udp("bacnet routed", endpoint{bacnetRtr, 47808}, []seg{
+		{true, unhex("810a001601240003011dff0203900c0c0200001d194d")},
+		{false, unhex("810a001e01080003011d30900c0c0200001d194d3e75060031313245313f")},
+		{false, unhex("810a002101080003011d30950c0c0200001d19463e75090053595343204d4c583f")},
+		{false, unhex("810b001c0128ffff000003016cfe1000c40200006c2201e09100212a")},
+	})
+
 	s.tcp("postgresql", endpoint{dbServer, 5432}, []seg{
 		{true, pgStartup("erp_app", "erp")},
 		{false, concat(pgMsg('R', []byte{0, 0, 0, 0}), pgMsg('S', []byte("server_version\x0016.4\x00")), pgMsg('Z', []byte("I")))},
@@ -252,6 +264,14 @@ func (s *sample) dhcp(srv netip.Addr) {
 
 func httpResponse(ctype, body string) []byte {
 	return []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s", ctype, len(body), body))
+}
+
+func unhex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
 }
 
 func concat(parts ...[]byte) []byte {

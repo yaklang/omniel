@@ -34,6 +34,18 @@ export interface Asset {
   domains: string[];
   device: Record<string, string>;
   claims: AssetClaim[];
+  subdevices: AssetSubDevice[];
+}
+
+// A device behind a router (BACnet MS/TP behind a BACnet/IP router), told
+// apart by its network number and the MAC on that network.
+export interface AssetSubDevice {
+  network: number;
+  mac: string;
+  first_seen_ns: number;
+  last_seen_ns: number;
+  device: Record<string, string>;
+  claims: AssetClaim[];
 }
 
 // A conclusion and the protocol field it rests on (internal/asset Claim).
@@ -298,6 +310,11 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
                       ) : (
                         <span className="text-muted">—</span>
                       )}
+                      {a.subdevices.length > 0 && (
+                        <div className="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
+                          路由后 {a.subdevices.length} 台设备
+                        </div>
+                      )}
                     </td>
                     <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(a.last_seen_ns, true).replace(' UTC', '')}
@@ -424,6 +441,41 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
                 <td className="mono">{c.value}</td>
                 <td className="mono text-dim">{c.source}</td>
                 <td className="mono text-dim">{c.evidence}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+
+    {a.subdevices.length > 0 && (
+      <div className="table-wrap" style={{ marginTop: 12 }}>
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>路由器后面的设备（网络 / MAC）</th>
+              <th>设备实例</th>
+              <th>厂商</th>
+              <th>型号</th>
+              <th>固件</th>
+              <th>设备名</th>
+              <th>最后出现 (UTC)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {a.subdevices.map((d) => (
+              <tr key={`${d.network}/${d.mac}`}>
+                <td className="mono">
+                  {d.network} / {d.mac}
+                </td>
+                <td className="mono">{d.device.device_id || '—'}</td>
+                <td>{d.device.vendor || '—'}</td>
+                <td>{d.device.model || '—'}</td>
+                <td className="mono">{d.device.firmware || '—'}</td>
+                <td>{d.device.device_name || '—'}</td>
+                <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                  {formatTimeNs(d.last_seen_ns, true).replace(' UTC', '')}
+                </td>
               </tr>
             ))}
           </tbody>
