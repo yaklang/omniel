@@ -58,10 +58,30 @@ detect:
   eve_checkpoint: /var/lib/omniel/eve.pos
 
 api:
-  # REST API and web UI. Not authenticated: keep it on localhost or behind
-  # a reverse proxy with authentication.
+  # REST API and web UI, behind the users, roles and HTTPS of the auth
+  # section below.
   listen: 127.0.0.1:8080
 
 log:
   level: info                  # debug, info, warn, error
   format: text                 # text or json
+
+auth:
+  # users.json (users, roles, hashed API tokens), audit.log (JSON Lines:
+  # logins, queries, PCAP downloads, user changes) and the self-signed
+  # certificate live here.
+  dir: /var/lib/omniel/auth
+  # HTTPS for api.listen: self-signed (created in dir on first start),
+  # files (tls_cert and tls_key, PEM) or off (plain HTTP, only behind a
+  # TLS-terminating reverse proxy).
+  tls: self-signed
+  tls_cert: ""
+  tls_key: ""
+  session_ttl: 12h             # login lifetime; sessions do not survive restarts
+  # Behind a reverse proxy: take the client address from the last
+  # X-Forwarded-For entry (login throttling, audit) and X-Forwarded-Proto.
+  trust_proxy: false
+  # Password of the "admin" user created when dir has no users yet, at
+  # least 10 characters, or set OMNIEL_ADMIN_PASSWORD. Empty logs a random
+  # password once at that first start.
+  initial_admin_password: ""

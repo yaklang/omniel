@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/yaklang/omniel/internal/auth"
 	"github.com/yaklang/omniel/internal/capture"
 )
 
@@ -23,6 +24,7 @@ type Config struct {
 	Detect     DetectConfig     `yaml:"detect"`
 	API        APIConfig        `yaml:"api"`
 	Log        LogConfig        `yaml:"log"`
+	Auth       auth.Config      `yaml:"auth"`
 }
 
 type CaptureConfig struct {
@@ -100,6 +102,7 @@ func defaultConfig() Config {
 		Detect: DetectConfig{Rules: true, Checkpoint: "/var/lib/omniel/eve.pos"},
 		API:    APIConfig{Listen: "127.0.0.1:8080"},
 		Log:    LogConfig{Level: "info", Format: "text"},
+		Auth:   auth.DefaultConfig(),
 	}
 }
 

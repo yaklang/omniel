@@ -10,6 +10,7 @@ import type {
 
 async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, { signal });
+  if (res.status === 401) window.dispatchEvent(new Event('omniel-unauthorized'));
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
