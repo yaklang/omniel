@@ -382,9 +382,15 @@ func s7comm(m *msg) {
 // for their device object. A router forwarding a message from another
 // BACnet network adds the source network and MAC (SNET/SADR): the sender
 // is then a sub-device behind the router at the source address, which
-// also announces itself with I-Am-Router-To-Network.
+// also announces itself with I-Am-Router-To-Network. A BBMD forwarding a
+// message from another IP subnet (Forwarded-NPDU) names the original
+// sender, which is then the device.
 func bacnet(m *msg) {
 	s := m.e.Session
+	if orig, err := netip.ParseAddr(str(s["Original Source Address"])); err == nil {
+		m.ics(m.src, "bacnet bbmd")
+		m.src = orig.Unmap()
+	}
 	if network, ok := num(s["Source Network"]); ok {
 		m.ics(m.src, "bacnet router")
 		if m.sub = m.c.subDevice(m.s, m.src, uint16(network), str(s["Source MAC"]), m.ts); m.sub == nil {

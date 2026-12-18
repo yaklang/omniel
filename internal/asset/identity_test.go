@@ -252,3 +252,16 @@ func TestBACnetRouter(t *testing.T) {
 		t.Error("drain kept subdevices")
 	}
 }
+
+// A BBMD (192.168.0.1) forwards an I-Am of 10.20.0.5 from another subnet.
+func TestBACnetBBMD(t *testing.T) {
+	c := NewCollector(Config{Cores: 1})
+	c.WriteEvent(0, event("bacnet", "udp", "192.168.0.1:47808", "192.168.0.255:47808", nil, map[string]any{"Service": "I-Am",
+		"Device Instance": uint32(77), "Vendor ID": uint32(24), "Original Source Address": "10.20.0.5", "Original Source Port": uint16(47808)}, nil))
+	hosts, _ := drain(t, c)
+	bbmd, dev := hosts["192.168.0.1"], hosts["10.20.0.5"]
+	if bbmd == nil || dev == nil || !slices.Equal(bbmd.ICS, []string{"bacnet bbmd"}) || !slices.Equal(dev.ICS, []string{"bacnet device"}) ||
+		len(bbmd.Identity) != 0 || !slices.Contains(dev.Identity, "bacnet Device Instance: 77") {
+		t.Fatalf("bbmd %+v device %+v", bbmd, dev)
+	}
+}
