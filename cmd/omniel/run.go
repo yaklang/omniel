@@ -104,7 +104,7 @@ func (n *node) open(ctx context.Context) error {
 	}
 	n.events = eventFanout{n.ch}
 	if cfg.Detect.Rules {
-		n.events = append(n.events, detect.NewEngine(logAlerts{}, detect.BuiltinRules()))
+		n.events = append(n.events, detect.NewEngine(n.ch, detect.BuiltinRules()))
 	}
 	n.store, err = api.NewClickHouseStore(api.ClickHouseConfig{
 		Endpoint: ch.HTTP,
@@ -221,7 +221,7 @@ func (n *node) serve(ctx context.Context) error {
 
 // followEve restarts the reader after errors; alerts are delivered at least once.
 func (n *node) followEve(ctx context.Context) {
-	r := &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: logAlerts{}}
+	r := &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: n.ch}
 	for {
 		err := r.Run(ctx)
 		if ctx.Err() != nil {

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"sync"
 	"time"
 
@@ -11,7 +10,6 @@ import (
 
 	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/capture"
-	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/pipeline"
 )
 
@@ -40,16 +38,6 @@ func (f eventFanout) Close() error {
 		errs = append(errs, s.Close())
 	}
 	return errors.Join(errs...)
-}
-
-// logAlerts writes alerts to the log until ClickHouse stores them.
-type logAlerts struct{}
-
-func (logAlerts) WriteAlert(a *detect.Alert) error {
-	slog.Warn("alert", "source", a.Source, "type", a.Type, "sid", a.SignatureID, "signature", a.Signature,
-		"severity", a.Severity, "community_id", a.CommunityID, "transport", a.Transport,
-		"src", a.SrcIP, "sport", a.SrcPort, "dst", a.DstIP, "dport", a.DstPort, "detail", a.Detail)
-	return nil
 }
 
 // liveStats samples capture counters once per interval and serves the
