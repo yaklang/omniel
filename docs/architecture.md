@@ -37,6 +37,8 @@ API ◄── ClickHouse queries + PCAP retrieval ──► Web UI
 | `internal/api`, `web/` | Query API and web UI |
 | `internal/auth` | Users, roles, sessions, API tokens, audit log and HTTPS in front of the API |
 | `cmd/omniel` | Single binary wiring the above, see [deploy.md](deploy.md) |
+| `internal/agent` | Probe side of fleet management: enrollment, mTLS heartbeats, managed config, PCAP tasks |
+| `internal/manager`, `cmd/omniel-manager` | Fleet manager, see [manager.md](manager.md) |
 
 Shark changes (decode hot path, flow table, protocol stability) go to the
 shark repository as separate pull requests, never as a fork inside Omniel.

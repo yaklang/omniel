@@ -47,17 +47,23 @@ type node struct {
 	engine   *capture.Engine
 	intel    *intel.Engine
 	auth     *auth.Service
+	rules    *ruleSwitch
+	mgr      *managed
 }
 
 func run(ctx context.Context, cfg Config) error {
-	n := &node{cfg: cfg}
+	mgr, cfg, err := joinManager(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("manager: %w", err)
+	}
+	n := &node{cfg: cfg, mgr: mgr}
 	if err := n.open(ctx); err != nil {
 		return errors.Join(err, n.close())
 	}
 	slog.Info("omniel started", "interface", cfg.Capture.Interface, "cores", cfg.Capture.Cores,
 		"fanout_id", cfg.Capture.FanoutID, "pcap_dir", cfg.PCAP.Dir, "pcap_max", cfg.PCAP.MaxSize,
 		"clickhouse", cfg.ClickHouse.Addr, "listen", n.ln.Addr().String(), "eve", cfg.Detect.Eve)
-	err := n.serve(ctx)
+	err = n.serve(ctx)
 	return errors.Join(err, n.close())
 }
 
@@ -117,10 +123,8 @@ func (n *node) open(ctx context.Context) error {
 		}
 		n.alerts = notify.TeeSink(n.ch, n.notifier)
 	}
-	n.events = eventFanout{n.ch}
-	if cfg.Detect.Rules {
-		n.events = append(n.events, detect.NewEngine(n.alerts, detect.BuiltinRules()))
-	}
+	n.rules = newRuleSwitch(n.alerts, cfg.Detect.Rules)
+	n.events = eventFanout{n.ch, n.rules}
 	n.store, err = api.NewClickHouseStore(api.ClickHouseConfig{
 		Endpoint: ch.HTTP,
 		Username: ch.Username,
@@ -160,6 +164,7 @@ func (n *node) open(ctx context.Context) error {
 		Blocks:       c.RingBlocks,
 		BlockTimeout: c.BlockTimeout,
 		Promisc:      c.Promisc,
+		BPF:          c.BPF,
 		Options: capture.Options{
 			Packets:    n.pcaps,
 			Events:     n.events,
@@ -240,6 +245,14 @@ func (n *node) serve(ctx context.Context) error {
 		defer bg.Done()
 		n.sampleStats(ctx, stats)
 	}()
+	if n.mgr != nil {
+		n.mgr.n = n
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			n.mgr.agent.Run(ctx, n.mgr)
+		}()
+	}
 
 	<-ctx.Done()
 	slog.Info("stopping capture")

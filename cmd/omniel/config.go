@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/auth"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/intel"
@@ -29,6 +30,7 @@ type Config struct {
 	Log        LogConfig        `yaml:"log"`
 	Intel      []intel.Source   `yaml:"intel"`
 	Auth       auth.Config      `yaml:"auth"`
+	Manager    agent.Config     `yaml:"manager"`
 }
 
 type CaptureConfig struct {
@@ -43,6 +45,7 @@ type CaptureConfig struct {
 	MaxFlows     int           `yaml:"max_other_flows"`
 	TCPIdle      time.Duration `yaml:"tcp_idle_timeout"`
 	FlowIdle     time.Duration `yaml:"other_idle_timeout"`
+	BPF          string        `yaml:"bpf"`
 }
 
 type PCAPConfig struct {

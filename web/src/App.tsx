@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { fetchHealth } from './api';
 import { IconActivity, IconAlert, IconFlows, IconLayers } from './components/Icons';
 import { AlertsPage } from './pages/AlertsPage';
+import { FleetPage } from './pages/FleetPage';
 import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -21,7 +22,8 @@ type Route =
   | { page: 'alerts' }
   | { page: 'users' }
   | { page: 'audit' }
-  | { page: 'account' };
+  | { page: 'account' }
+  | { page: 'fleet' };
 
 function parseLocation(): Route {
   const path = window.location.pathname;
@@ -43,6 +45,9 @@ function parseLocation(): Route {
   if (path === '/users' || path === '/audit' || path === '/account') {
     return { page: path.slice(1) as 'users' | 'audit' | 'account' };
   }
+  if (path === '/fleet') {
+    return { page: 'fleet' };
+  }
   return { page: 'overview' };
 }
 
@@ -62,6 +67,8 @@ function routeToUrl(r: Route): string {
     case 'audit':
     case 'account':
       return `/${r.page}`;
+    case 'fleet':
+      return '/fleet';
   }
 }
 
@@ -176,6 +183,16 @@ export const App: React.FC = () => {
               <span>审计日志</span>
             </button>
           )}
+          {health?.backend === 'manager' && atLeast(me.role, 'admin') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'fleet' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'fleet' })}
+            >
+              <IconLayers />
+              <span>探针管理</span>
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-foot">
@@ -229,6 +246,7 @@ export const App: React.FC = () => {
         {route.page === 'users' && <UsersPage />}
         {route.page === 'audit' && <AuditPage />}
         {route.page === 'account' && <AccountPage />}
+        {route.page === 'fleet' && <FleetPage />}
       </main>
     </div>
   );

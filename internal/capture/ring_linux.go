@@ -3,6 +3,7 @@ package capture
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -22,7 +23,8 @@ type ring struct {
 	blockSize int
 	blocks    int
 	next      int
-	scratch   []byte // frame with its offloaded VLAN tag restored
+	scratch   []byte     // frame with its offloaded VLAN tag restored
+	fdMu      sync.Mutex // close against SetBPF from another goroutine
 }
 
 type ringConfig struct {
@@ -33,6 +35,7 @@ type ringConfig struct {
 	blockTimeout time.Duration
 	fanoutID     uint16
 	promisc      bool
+	filter       []unix.SockFilter // nil: no BPF filter
 }
 
 const etherPAll = unix.ETH_P_ALL<<8&0xff00 | unix.ETH_P_ALL>>8 // network byte order
@@ -72,6 +75,9 @@ func (r *ring) setup(c ringConfig) error {
 		return fmt.Errorf("mmap ring: %w", err)
 	}
 	r.mem = mem
+	if err := r.setFilter(c.filter); err != nil {
+		return fmt.Errorf("BPF filter: %w", err)
+	}
 	if err := unix.Bind(r.fd, &unix.SockaddrLinklayer{Protocol: etherPAll, Ifindex: c.ifindex}); err != nil {
 		return fmt.Errorf("bind: %w", err)
 	}
@@ -176,5 +182,8 @@ func (r *ring) close() {
 	if r.mem != nil {
 		unix.Munmap(r.mem)
 	}
+	r.fdMu.Lock()
 	unix.Close(r.fd)
+	r.fd = -1
+	r.fdMu.Unlock()
 }

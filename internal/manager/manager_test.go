@@ -1,0 +1,225 @@
+package manager
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yaklang/omniel/internal/agent"
+	"github.com/yaklang/omniel/internal/pcapstore"
+)
+
+const testToken = "0123456789abcdef-token"
+
+type fakeNode struct {
+	mu      sync.Mutex
+	applied []agent.ManagedConfig
+	pcap    []byte
+	err     error
+}
+
+func (f *fakeNode) Status(context.Context) agent.Heartbeat {
+	return agent.Heartbeat{Version: "test", Interface: "eth9", PPS: 1000, Cores: []agent.CoreStats{{Core: 0, Packets: 5}}}
+}
+
+func (f *fakeNode) Apply(mc agent.ManagedConfig) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applied = append(f.applied, mc)
+	return []string{"capture.cores"}, nil
+}
+
+func (f *fakeNode) ExportPCAP(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+	f.mu.Lock()
+	err := f.err
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	_, err = dst.Write(f.pcap)
+	return err
+}
+
+func (f *fakeNode) lastApplied() agent.ManagedConfig {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.applied) == 0 {
+		return agent.ManagedConfig{}
+	}
+	return f.applied[len(f.applied)-1]
+}
+
+func startManager(t *testing.T) (*Manager, string, *http.ServeMux) {
+	t.Helper()
+	m, err := New(Config{StateDir: t.TempDir(), EnrollToken: testToken, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := m.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(m.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	mux := http.NewServeMux()
+	m.RegisterAdmin(mux)
+	return m, srv.URL, mux
+}
+
+func newAgent(t *testing.T, url, name, token, pin string) (*agent.Agent, error) {
+	return agent.New(agent.Config{URL: url, Name: name, Token: token, CASHA256: pin, StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond})
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func adminDo(t *testing.T, mux *http.ServeMux, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec
+}
+
+func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
+	m, url, mux := startManager(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ag, err := newAgent(t, url, "p1", testToken, m.CAFingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := ag.Bootstrap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mc.Version != 1 || !strings.Contains(mc.YAML, "database: omniel_probe_p1") {
+		t.Fatalf("bootstrap config = %+v", mc)
+	}
+	ag.Applied(mc, nil, nil)
+
+	node := &fakeNode{pcap: []byte("pcap-bytes")}
+	done := make(chan struct{})
+	go func() { ag.Run(ctx, node); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	eventually(t, "heartbeat", func() bool {
+		var probes []ProbeView
+		json.Unmarshal(adminDo(t, mux, "GET", "/api/v1/fleet/probes", "").Body.Bytes(), &probes)
+		return len(probes) == 1 && probes[0].Status == "online" && probes[0].Heartbeat.Interface == "eth9"
+	})
+
+	// Global then probe scope: the probe overrides, the version grows.
+	if rec := adminDo(t, mux, "PUT", "/api/v1/fleet/config/global", `{"yaml":"detect:\n  rules: false\ncapture:\n  bpf: tcp\n","note":"g"}`); rec.Code != 200 {
+		t.Fatal(rec.Body.String())
+	}
+	if rec := adminDo(t, mux, "PUT", "/api/v1/fleet/config/p1", `{"yaml":"capture:\n  bpf: udp\n"}`); rec.Code != 200 {
+		t.Fatal(rec.Body.String())
+	}
+	eventually(t, "config v3 applied", func() bool { return node.lastApplied().Version == 3 })
+	got := node.lastApplied().YAML
+	for _, want := range []string{"rules: false", "bpf: udp", "database: omniel_probe_p1"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("effective config lacks %q:\n%s", want, got)
+		}
+	}
+	eventually(t, "status reported", func() bool {
+		var v ProbeView
+		json.Unmarshal(adminDo(t, mux, "GET", "/api/v1/fleet/probes/p1", "").Body.Bytes(), &v)
+		return v.Heartbeat != nil && v.Heartbeat.Config.Version == 3 && len(v.Heartbeat.Config.PendingRestart) == 1
+	})
+
+	// Invalid documents and reserved keys are refused.
+	for _, body := range []string{`{"yaml":"a: [b"}`, `{"yaml":"manager:\n  url: x\n"}`, `{"yaml":"clickhouse:\n  database: x\n"}`} {
+		if rec := adminDo(t, mux, "PUT", "/api/v1/fleet/config/global", body); rec.Code != 400 {
+			t.Errorf("PUT %s = %d", body, rec.Code)
+		}
+	}
+
+	// PCAP retrieval goes through the long poll.
+	var buf bytes.Buffer
+	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x"}); err != nil || buf.String() != "pcap-bytes" {
+		t.Fatalf("export = %q, %v", buf.String(), err)
+	}
+	node.mu.Lock()
+	node.err = pcapstore.ErrEvicted
+	node.mu.Unlock()
+	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x"}); !errors.Is(err, pcapstore.ErrEvicted) {
+		t.Fatalf("export error = %v, want ErrEvicted", err)
+	}
+	if err := m.ExportFrom(ctx, "nope", &buf, pcapstore.Query{CommunityID: "1:x"}); err == nil {
+		t.Fatal("export from unknown probe succeeded")
+	}
+
+	// A second enrollment under the same name is refused.
+	ag2, _ := newAgent(t, url, "p1", testToken, m.CAFingerprint())
+	if _, err := ag2.Bootstrap(ctx); err == nil || !strings.Contains(err.Error(), "already enrolled") {
+		t.Fatalf("duplicate enroll: %v", err)
+	}
+
+	// Deleting the probe revokes its certificate.
+	if rec := adminDo(t, mux, "DELETE", "/api/v1/fleet/probes/p1", ""); rec.Code != 204 {
+		t.Fatal(rec.Body.String())
+	}
+	time.Sleep(100 * time.Millisecond)
+	m.mu.Lock()
+	_, back := m.live["p1"]
+	m.mu.Unlock()
+	if back {
+		t.Fatal("deleted probe still heartbeating")
+	}
+}
+
+func TestEnrollRejected(t *testing.T) {
+	m, url, _ := startManager(t)
+	ctx := context.Background()
+	if ag, _ := newAgent(t, url, "p1", "wrong-token-wrong-token", m.CAFingerprint()); ag != nil {
+		if _, err := ag.Bootstrap(ctx); err == nil || !strings.Contains(err.Error(), "token") {
+			t.Errorf("wrong token: %v", err)
+		}
+	}
+	if ag, _ := newAgent(t, url, "p1", testToken, strings.Repeat("00", 32)); ag != nil {
+		if _, err := ag.Bootstrap(ctx); err == nil || !strings.Contains(err.Error(), "pinned") {
+			t.Errorf("wrong pin: %v", err)
+		}
+	}
+	if _, err := newAgent(t, url, "Bad-Name", testToken, m.CAFingerprint()); err == nil {
+		t.Error("invalid name accepted")
+	}
+}
+
+func TestEffectiveMerge(t *testing.T) {
+	s, _ := loadState("/nonexistent")
+	s.put(GlobalScope, "capture:\n  bpf: tcp\n  cores: 4\nlog:\n  level: info\n", "")
+	s.put("p1", "capture:\n  cores: 8\n", "")
+	s.put(GlobalScope, "capture:\n  bpf: udp\n  cores: 4\n", "")
+	mc := s.effective("p1", "db_p1")
+	if mc.Version != 4 {
+		t.Errorf("version = %d, want 4", mc.Version)
+	}
+	for _, want := range []string{"bpf: udp", "cores: 8", "database: db_p1"} {
+		if !strings.Contains(mc.YAML, want) {
+			t.Errorf("effective lacks %q:\n%s", want, mc.YAML)
+		}
+	}
+	if strings.Contains(mc.YAML, "level") {
+		t.Errorf("old revision leaked:\n%s", mc.YAML)
+	}
+}

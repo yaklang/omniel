@@ -1,0 +1,33 @@
+# omniel-manager configuration; the values shown are the defaults unless
+# noted. OMNIEL_ENROLL_TOKEN and OMNIEL_CLICKHOUSE_PASSWORD override the
+# file; -listen, -agent-listen and -state-dir override it too.
+
+# Admin API and web UI. Not authenticated: keep it on localhost or behind a
+# reverse proxy with authentication.
+listen: 127.0.0.1:8090
+# Probe endpoint (TLS 1.3, mTLS after enrollment). Probes connect out to
+# it; they need no inbound port.
+agent_listen: :8443
+# Names and IPs probes put in manager.url; the endpoint certificate is
+# reissued with them on every start. Default: host name, localhost, 127.0.0.1.
+tls_names: [manager.example.com, 10.0.0.5]
+# CA key and certificate, state.json (probes, configuration history).
+# Back it up: losing the CA means re-enrolling every probe.
+state_dir: /var/lib/omniel-manager
+# Pre-shared enrollment token, at least 16 characters. Required.
+enroll_token: ""
+# A probe without a heartbeat for this long is shown offline.
+offline_after: 30s
+
+clickhouse:
+  # The cluster every probe writes to. Each probe gets the database
+  # probe_prefix + name; database holds Merge tables over all of them.
+  http: http://127.0.0.1:8123
+  username: default
+  password: ""
+  database: omniel_fleet
+  probe_prefix: omniel_probe_
+
+log:
+  level: info                  # debug, info, warn, error
+  format: text                 # text or json
