@@ -113,3 +113,33 @@ func total(e *Engine) CoreStats {
 	}
 	return s
 }
+
+func TestRingFailureStopsOtherCores(t *testing.T) {
+	// A pipe with no writer returns POLLHUP without needing CAP_NET_RAW.
+	var fds [2]int
+	if err := unix.Pipe(fds[:]); err != nil {
+		t.Fatal(err)
+	}
+	unix.Close(fds[1])
+	e := &Engine{}
+	for i, fd := range []int{fds[0], -1} {
+		w, err := NewWorker(i, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.workers = append(e.workers, w)
+		e.rings = append(e.rings, &ring{fd: fd, mem: make([]byte, 128)})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("ring failure lost")
+		}
+	case <-ctx.Done():
+		t.Fatal("capture did not stop after a ring failed")
+	}
+}

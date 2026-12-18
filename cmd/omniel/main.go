@@ -85,18 +85,26 @@ func parseArgs(args []string) (Config, error) {
 	return cfg, cfg.validate()
 }
 
-func newLogger(c LogConfig) (*slog.Logger, error) {
+func (c LogConfig) parseLevel() (slog.Level, error) {
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(c.Level)); err != nil {
-		return nil, fmt.Errorf("log.level: %w", err)
+		return 0, fmt.Errorf("log.level: %w", err)
+	}
+	if c.Format != "" && c.Format != "text" && c.Format != "json" {
+		return 0, fmt.Errorf("log.format %q: want text or json", c.Format)
+	}
+	return level, nil
+}
+
+func newLogger(c LogConfig) (*slog.Logger, error) {
+	level, err := c.parseLevel()
+	if err != nil {
+		return nil, err
 	}
 	logLevel.Set(level)
 	opts := &slog.HandlerOptions{Level: &logLevel}
-	switch c.Format {
-	case "text", "":
-		return slog.New(slog.NewTextHandler(os.Stderr, opts)), nil
-	case "json":
+	if c.Format == "json" {
 		return slog.New(slog.NewJSONHandler(os.Stderr, opts)), nil
 	}
-	return nil, fmt.Errorf("log.format %q: want text or json", c.Format)
+	return slog.New(slog.NewTextHandler(os.Stderr, opts)), nil
 }
