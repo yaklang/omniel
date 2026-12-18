@@ -53,6 +53,7 @@ ORDER BY ip` + ttl,
 ) ENGINE = AggregatingMergeTree
 ORDER BY (ip, transport, port)` + ttl,
 		"ALTER TABLE " + db + ".assets ADD COLUMN IF NOT EXISTS identity " + set + " AFTER ics",
+		subDevicesDDL(db, set, ttl),
 	}
 }
 

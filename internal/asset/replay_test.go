@@ -2,6 +2,7 @@ package asset
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"io"
 	"os"
@@ -97,7 +98,15 @@ func TestReplay(t *testing.T) {
 		enc.Encode(map[string]any{"ip": h.IP, "names": h.Hostnames, "macs": h.MACs, "os": osOf(h), "hints": h.OSHints, "identity": h.Identity,
 			"ics": h.ICS, "vlans": h.VLANs, "flows": h.Flows, "services": byIP[h.IP.String()]})
 	}
-	t.Logf("%d files, %d hosts, %d services, %d dropped", len(paths), len(hosts), len(svcs), c.Dropped())
+	subs := c.DrainSubDevices()
+	slices.SortFunc(subs, func(a, b *SubDevice) int {
+		return cmp.Or(a.IP.Compare(b.IP), cmp.Compare(a.Network, b.Network), cmp.Compare(a.MAC, b.MAC))
+	})
+	for _, d := range subs {
+		j := subDeviceJSON(*d)
+		enc.Encode(map[string]any{"router": d.IP, "network": d.Network, "mac": d.MAC, "device": j.Device})
+	}
+	t.Logf("%d files, %d hosts, %d services, %d subdevices, %d dropped", len(paths), len(hosts), len(svcs), len(subs), c.Dropped())
 }
 
 func osOf(h *Host) string {

@@ -14,9 +14,16 @@ import (
 
 // fact records a field the host reported about itself.
 func (h *Host) fact(proto, field, value string) {
-	if value = printable(value); h != nil && value != "" {
-		h.Identity = add(h.Identity, proto+" "+field+": "+value)
+	if h != nil {
+		h.Identity = addFact(h.Identity, proto, field, value)
 	}
+}
+
+func addFact(set []string, proto, field, value string) []string {
+	if value = printable(value); value != "" {
+		set = add(set, proto+" "+field+": "+value)
+	}
+	return set
 }
 
 // text reads a shark field value as text, numbers in decimal.
@@ -31,7 +38,7 @@ func text(v any) string {
 // in the answers device() is called for.
 var deviceFields = map[string][]string{
 	// I-Am, and ReadProperty answers for the device object.
-	"bacnet": {"Device Instance", "Vendor ID", "Object Name", "Model Name", "Firmware Revision", "Application Software Version", "Location"},
+	"bacnet": {"Device Instance", "Vendor ID", "Object Name", "Model Name", "Firmware Revision", "Application Software Version", "Location", "Vendor Name"},
 	// Read Device Identification (FC 43 / MEI 14) responses.
 	"modbus": {"Vendor Name", "Product Code", "Major Minor Revision", "Product Name", "Model Name", "User Application Name"},
 	// Read SZL responses: module identification (0x0011), component identification (0x001C).
@@ -40,11 +47,17 @@ var deviceFields = map[string][]string{
 	"enip": {"Vendor ID", "Device Type", "Product Code", "Product Name", "Revision", "Serial Number"},
 }
 
-// device records the fields of an answer that has any; most Modbus and S7
-// answers have none and leave the inventory alone.
+// device records the fields of an answer that has any, for its sender:
+// the source host, or the sub-device behind it. Most Modbus and S7 answers
+// have none and leave the inventory alone.
 func device(m *msg) {
 	for _, k := range deviceFields[m.e.Protocol] {
-		if v, ok := m.e.Session[k]; ok {
+		v, ok := m.e.Session[k]
+		switch {
+		case !ok:
+		case m.sub != nil:
+			m.sub.Identity = addFact(m.sub.Identity, m.e.Protocol, k, text(v))
+		default:
 			m.host(m.src).fact(m.e.Protocol, k, text(v))
 		}
 	}
@@ -126,6 +139,7 @@ var claimRules = func() map[string][]claimRule {
 		{"bacnet Firmware Revision", "firmware", nil},
 		{"bacnet Application Software Version", "software", nil},
 		{"bacnet Location", "location", nil},
+		{"bacnet Vendor Name", "vendor", nil},
 
 		{"modbus Vendor Name", "vendor", nil},
 		{"modbus Product Code", "model", nil},

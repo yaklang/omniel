@@ -104,7 +104,8 @@ func (s *Sink) Flush() {
 		s.dropped = d
 	}
 	hosts, svcs := s.Drain()
-	if len(hosts) == 0 && len(svcs) == 0 {
+	subs := s.DrainSubDevices()
+	if len(hosts) == 0 && len(svcs) == 0 && len(subs) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -112,6 +113,10 @@ func (s *Sink) Flush() {
 	if err := s.insert(ctx, hosts, svcs); err != nil {
 		s.failed.Add(uint64(len(hosts) + len(svcs)))
 		slog.Warn("asset flush failed", "hosts", len(hosts), "services", len(svcs), "err", err)
+	}
+	if err := s.insertSubDevices(ctx, subs); err != nil {
+		s.failed.Add(uint64(len(subs)))
+		slog.Warn("asset flush failed", "subdevices", len(subs), "err", err)
 	}
 }
 

@@ -102,6 +102,7 @@ type shard struct {
 	mu    sync.Mutex
 	hosts map[netip.Addr]*Host
 	svcs  map[serviceKey]*Service
+	subs  map[subKey]*SubDevice
 }
 
 func NewCollector(cfg Config) *Collector {
@@ -119,7 +120,7 @@ func NewCollector(cfg Config) *Collector {
 }
 
 func newShard() *shard {
-	return &shard{hosts: map[netip.Addr]*Host{}, svcs: map[serviceKey]*Service{}}
+	return &shard{hosts: map[netip.Addr]*Host{}, svcs: map[serviceKey]*Service{}, subs: map[subKey]*SubDevice{}}
 }
 
 // Dropped counts updates lost to MaxHosts.
