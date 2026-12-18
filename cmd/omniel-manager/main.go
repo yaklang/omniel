@@ -4,8 +4,8 @@
 //
 //	omniel-manager -config /etc/omniel/omniel-manager.yaml
 //
-// See deploy/omniel-manager.example.yaml. OMNIEL_ENROLL_TOKEN and
-// OMNIEL_CLICKHOUSE_PASSWORD override the file.
+// See deploy/omniel-manager.example.yaml. OMNIEL_ENROLL_TOKEN,
+// OMNIEL_CLICKHOUSE_PASSWORD and OMNIEL_ADMIN_PASSWORD override the file.
 package main
 
 import (
@@ -19,12 +19,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/auth"
 	"github.com/yaklang/omniel/internal/manager"
 	"github.com/yaklang/omniel/web"
 )
@@ -43,7 +45,9 @@ type Config struct {
 		Database    string `yaml:"database"`
 		ProbePrefix string `yaml:"probe_prefix"`
 	} `yaml:"clickhouse"`
-	Log struct {
+	// Auth guards the admin API and web UI; dir defaults to state_dir/auth.
+	Auth auth.Config `yaml:"auth"`
+	Log  struct {
 		Level  string `yaml:"level"`
 		Format string `yaml:"format"`
 	} `yaml:"log"`
@@ -81,6 +85,8 @@ func parseArgs(args []string) (Config, error) {
 	var cfg Config
 	cfg.Listen, cfg.AgentListen, cfg.StateDir = "127.0.0.1:8090", ":8443", "/var/lib/omniel-manager"
 	cfg.Log.Level, cfg.Log.Format = "info", "text"
+	cfg.Auth = auth.DefaultConfig()
+	cfg.Auth.Dir = ""
 	if h, err := os.Hostname(); err == nil {
 		cfg.TLSNames = []string{h, "localhost", "127.0.0.1"}
 	}
@@ -119,6 +125,12 @@ func parseArgs(args []string) (Config, error) {
 	if v, ok := os.LookupEnv("OMNIEL_CLICKHOUSE_PASSWORD"); ok {
 		cfg.ClickHouse.Password = v
 	}
+	if v, ok := os.LookupEnv("OMNIEL_ADMIN_PASSWORD"); ok {
+		cfg.Auth.InitialAdminPassword = v
+	}
+	if cfg.Auth.Dir == "" {
+		cfg.Auth.Dir = filepath.Join(cfg.StateDir, "auth")
+	}
 	return cfg, nil
 }
 
@@ -142,10 +154,16 @@ func run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	guard, err := auth.Open(cfg.Auth)
+	if err != nil {
+		return fmt.Errorf("auth: %w", err)
+	}
+	defer guard.Close()
 	adminLn, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	adminLn = guard.Listener(adminLn)
 	agentLn, err := net.Listen("tcp", cfg.AgentListen)
 	if err != nil {
 		adminLn.Close()
@@ -162,7 +180,7 @@ func run(ctx context.Context, cfg Config) error {
 	// Flows, logs, alerts and PCAP over the whole fleet: the sensor API on
 	// the federated tables, PCAPs fetched from the probe that holds them.
 	mux.Handle("/", api.NewServer(api.ServerConfig{Store: store, PCAP: m, Stats: m, WebFS: webFS, BackendName: "manager"}))
-	admin := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	admin := &http.Server{Handler: guard.Handler(mux), ReadHeaderTimeout: 10 * time.Second}
 	agents := &http.Server{Handler: m.AgentHandler(), TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	ctx, cancel := context.WithCancel(ctx)

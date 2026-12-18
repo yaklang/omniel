@@ -31,3 +31,14 @@ clickhouse:
 log:
   level: info                  # debug, info, warn, error
   format: text                 # text or json
+
+auth:
+  # Login, roles, API tokens and audit for the admin API and web UI, same as
+  # the probe's auth section. Probe state and configuration need admin.
+  dir: ""                      # default: <state_dir>/auth
+  tls: self-signed             # self-signed, files or off
+  tls_cert: ""
+  tls_key: ""
+  session_ttl: 12h
+  trust_proxy: false
+  initial_admin_password: ""   # or OMNIEL_ADMIN_PASSWORD; empty logs a random one once
