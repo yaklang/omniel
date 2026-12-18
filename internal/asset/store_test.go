@@ -3,12 +3,16 @@ package asset
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 
 	"github.com/yaklang/omniel/internal/pipeline"
 )
@@ -45,6 +49,8 @@ func TestStoreRoundTrip(t *testing.T) {
 	s.WriteFlow(0, &web)
 	s.WriteEvent(0, event("dhcp", "udp", "10.0.0.2:68", "10.0.0.254:67", map[string]any{"Message Type": uint8(3),
 		"CHADDR": []byte{0, 0, 0, 0, 0, 2}, "Client IP": "10.0.0.2", "Hostname": []byte("plc-1")}, nil, nil))
+	s.WriteEvent(1, event("s7comm", "tcp", "10.0.0.2:102", "10.0.0.1:50000", nil, map[string]any{"Userdata Type": "response", "Userdata Service": "Read SZL",
+		"Order Number": "6ES7 315-2EH14-0AB0", "Manufacturer ID": uint16(0x2a)}, nil))
 	s.Flush()
 
 	h := handlerJSON[pageJSON](t, s.Store, "/api/v1/assets")
@@ -68,6 +74,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		"?q=plc":                    {"10.0.0.2"},
 		"?q=00:02":                  {"10.0.0.2"},
 		"?q=192.168":                {"192.168.1.5"},
+		"?q=6ES7":                   {"10.0.0.2"},
 		"?ics=1&page=2&page_size=1": {"10.0.0.2"},
 	} {
 		var got []string
@@ -79,7 +86,8 @@ func TestStoreRoundTrip(t *testing.T) {
 		}
 	}
 	d := handlerJSON[AssetJSON](t, s.Store, "/api/v1/assets/detail?ip=10.0.0.2")
-	if d.IP != "10.0.0.2" || len(d.Services) != 1 {
+	if d.IP != "10.0.0.2" || len(d.Services) != 1 || d.Device["vendor"] != "Siemens" || d.Device["model"] != "6ES7 315-2EH14-0AB0" ||
+		len(d.Claims) != 2 || d.Claims[0].Source != "s7comm Manufacturer ID" || d.Claims[0].Evidence != "42" {
 		t.Fatalf("detail %+v", d)
 	}
 	for _, path := range []string{"/api/v1/assets/detail?ip=10.9.9.9", "/api/v1/assets?net=x"} {
@@ -88,6 +96,46 @@ func TestStoreRoundTrip(t *testing.T) {
 		if w.Code != http.StatusNotFound && w.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", path, w.Code, w.Body)
 		}
+	}
+}
+
+// An assets table from before the identity column gains it.
+func TestStoreUpgrade(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_assets_upgrade"
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ddl := DDL(db, 0)
+	set := fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(String))", maxValues)
+	old := strings.Replace(ddl[1], "  identity "+set+",\n", "", 1)
+	if old == ddl[1] {
+		t.Fatal("identity column not found in the DDL")
+	}
+	for _, stmt := range []string{"DROP DATABASE IF EXISTS " + db, ddl[0], old,
+		"INSERT INTO " + db + ".assets (ip, hostnames) VALUES (toIPv6('10.0.0.9'), ['old'])"} {
+		if err := conn.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	s, err := New(ctx, SinkConfig{Addr: []string{addr}, Database: db, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.WriteEvent(0, event("enip", "udp", "10.0.0.9:44818", "10.0.0.1:50000", nil, map[string]any{"Role": "ListIdentity Response",
+		"Vendor ID": uint16(1), "Product Name": "1756-ENBT/A"}, nil))
+	s.Flush()
+	d := handlerJSON[AssetJSON](t, s.Store, "/api/v1/assets/detail?ip=10.0.0.9")
+	if !slices.Equal(d.Hostnames, []string{"old"}) || d.Device["vendor"] != "Rockwell Automation/Allen-Bradley" || d.Device["model"] != "1756-ENBT/A" {
+		t.Fatalf("upgraded %+v", d)
 	}
 }
 

@@ -229,7 +229,7 @@ func TestGuessOS(t *testing.T) {
 		"banner: Apache/2.4.41 (Ubuntu)":        "Linux",
 		"ttl: 32":                               "",
 	} {
-		if got := GuessOS(strings.Split(hints, "|")); got != want {
+		if got, _ := GuessOS(strings.Split(hints, "|"), nil); got != want {
 			t.Errorf("%s: %q, want %q", hints, got, want)
 		}
 	}

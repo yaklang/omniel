@@ -392,14 +392,16 @@ func (e *env) wantAssets(c *client) error {
 	hasService(dnsServer, 53)
 	hasService(sshServer, 22)
 	hasService(plc, 502)
-	if a := byIP[plc.String()]; len(a.ICS) == 0 {
-		errs = append(errs, fmt.Errorf("%s: no ICS role", plc))
+	if a := byIP[plc.String()]; len(a.ICS) == 0 || a.Device["vendor"] != plcVendor || a.Device["model"] != "PLC-9000" {
+		errs = append(errs, fmt.Errorf("%s: ICS %v, device %v; want a role and %s PLC-9000 from Modbus device identification", plc, a.ICS, a.Device, plcVendor))
 	}
 	if a := byIP[webServer.String()]; !slices.Contains(a.MACs, mac(webServer).String()) {
 		errs = append(errs, fmt.Errorf("%s: MACs %v, want %s from ARP", webServer, a.MACs, mac(webServer)))
 	}
-	if a := byIP[workstation.String()]; !slices.Contains(a.MACs, mac(workstation).String()) || !slices.Contains(a.Hostnames, dhcpHostname) || a.OS == "" {
-		errs = append(errs, fmt.Errorf("%s: MACs %v, host names %v, OS %q; want %s and %s from DHCP and an OS", workstation, a.MACs, a.Hostnames, a.OS, mac(workstation), dhcpHostname))
+	if a := byIP[workstation.String()]; !slices.Contains(a.MACs, mac(workstation).String()) || !slices.Contains(a.Hostnames, dhcpHostname) ||
+		!slices.Contains(a.Hostnames, dhcpFQDN) || a.OS != "Windows 10/11" || !slices.Equal(a.Domains, []string{"corp.example"}) {
+		errs = append(errs, fmt.Errorf("%s: MACs %v, host names %v, OS %q (%s), domains %v; want %s, %s and %s, the OS and domain from DHCP",
+			workstation, a.MACs, a.Hostnames, a.OS, a.OSSource, a.Domains, mac(workstation), dhcpHostname, dhcpFQDN))
 	}
 	if _, ok := byIP[iocAddr.String()]; ok {
 		errs = append(errs, fmt.Errorf("%s is outside assets.networks but listed", iocAddr))

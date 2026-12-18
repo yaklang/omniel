@@ -26,26 +26,39 @@ func osFamily(s string) string {
 	return ""
 }
 
-// GuessOS picks an OS family from the hints of a host: the first hint
-// naming one wins; TTL is the fallback.
-func GuessOS(hints []string) string {
-	ttl := ""
+// osRank orders OS evidence by what names it, strongest first: the
+// Windows version NTLM reports, SMB's native OS, a known DHCP fingerprint;
+// other hints rank 3, then User-Agent platforms and TTL.
+var osRank = map[string]int{"ntlm Version": 0, "smb": 1, "dhcp Parameter Request List": 2, "ua": 4, "ttl": 5}
+
+var ttlOS = map[string]string{"128": "Windows (TTL)", "64": "Linux/Unix (TTL)", "255": "Network device (TTL)"}
+
+// GuessOS picks the OS of a host from its hints and claims: the best
+// ranked by osRank, the first of equals. source is the hint or fact the
+// guess rests on.
+func GuessOS(hints []string, claims []Claim) (os, source string) {
+	best := len(osRank) + 1
+	consider := func(by, v, src string) {
+		r, ok := osRank[by]
+		if !ok {
+			r = 3
+		}
+		if v != "" && r < best {
+			best, os, source = r, v, src
+		}
+	}
+	for _, c := range claims {
+		if c.Attribute == "os" {
+			consider(c.Source, c.Value, c.Source+": "+c.Evidence)
+		}
+	}
 	for _, h := range hints {
-		if v, ok := strings.CutPrefix(h, "ttl: "); ok {
-			ttl = v
-			continue
-		}
-		if f := osFamily(h); f != "" {
-			return f
+		by, v, _ := strings.Cut(h, ": ")
+		if by == "ttl" {
+			consider(by, ttlOS[v], h)
+		} else {
+			consider(by, osFamily(h), h)
 		}
 	}
-	switch ttl {
-	case "128":
-		return "Windows (TTL)"
-	case "64":
-		return "Linux/Unix (TTL)"
-	case "255":
-		return "Network device (TTL)"
-	}
-	return ""
+	return os, source
 }

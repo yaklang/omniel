@@ -11,9 +11,10 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
-// DDL returns the statements creating the asset tables in db. Every
-// insert is a delta; AggregatingMergeTree merges the rows of one key, so
-// reads use FINAL. ttlDays 0 keeps assets forever, otherwise rows last
+// DDL returns the statements creating the asset tables in db, and adding
+// the columns later versions introduced to tables an older omniel created.
+// Every insert is a delta; AggregatingMergeTree merges the rows of one key,
+// so reads use FINAL. ttlDays 0 keeps assets forever, otherwise rows last
 // seen longer ago expire.
 func DDL(db string, ttlDays int) []string {
 	set := fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(String))", maxValues)
@@ -31,6 +32,7 @@ func DDL(db string, ttlDays int) []string {
   hostnames ` + set + `,
   os_hints ` + set + `,
   ics ` + set + `,
+  identity ` + set + `,
   vlans ` + fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(UInt16))", maxValues) + `,
   flows SimpleAggregateFunction(sum, UInt64),
   packets_out SimpleAggregateFunction(sum, UInt64),
@@ -50,6 +52,7 @@ ORDER BY ip` + ttl,
   flows SimpleAggregateFunction(sum, UInt64)
 ) ENGINE = AggregatingMergeTree
 ORDER BY (ip, transport, port)` + ttl,
+		"ALTER TABLE " + db + ".assets ADD COLUMN IF NOT EXISTS identity " + set + " AFTER ics",
 	}
 }
 
@@ -96,7 +99,7 @@ type Filter struct {
 	Network string // CIDR or single address
 	Service string // port number or application protocol
 	ICS     bool   // only hosts with an industrial protocol role
-	Query   string // substring of an address, host name or MAC
+	Query   string // substring of an address, host name, MAC or identity fact
 	Limit   int
 	Offset  int
 }
@@ -149,7 +152,7 @@ func (f Filter) where(db string) (string, []any, error) {
 	}
 	if f.Query != "" {
 		conds = append(conds, "(positionCaseInsensitive(replaceOne(IPv6NumToString(ip), '::ffff:', ''), ?) > 0"+
-			" OR arrayExists(x -> positionCaseInsensitive(x, ?) > 0, arrayConcat(hostnames, macs)))")
+			" OR arrayExists(x -> positionCaseInsensitive(x, ?) > 0, arrayConcat(hostnames, macs, identity)))")
 		args = append(args, f.Query, f.Query)
 	}
 	if len(conds) == 0 {

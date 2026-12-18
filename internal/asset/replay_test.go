@@ -90,12 +90,22 @@ func TestReplay(t *testing.T) {
 	slices.SortFunc(hosts, func(a, b *Host) int { return a.IP.Compare(b.IP) })
 	enc := json.NewEncoder(os.Stdout)
 	for _, h := range hosts {
-		if len(h.Hostnames)+len(h.MACs)+len(h.ICS)+len(byIP[h.IP.String()]) == 0 && os.Getenv("OMNIEL_ASSET_ALL") == "" {
+		if len(h.Hostnames)+len(h.MACs)+len(h.ICS)+len(h.Identity)+len(byIP[h.IP.String()]) == 0 && os.Getenv("OMNIEL_ASSET_ALL") == "" {
 			continue
 		}
 		slices.Sort(byIP[h.IP.String()])
-		enc.Encode(map[string]any{"ip": h.IP, "names": h.Hostnames, "macs": h.MACs, "os": GuessOS(h.OSHints), "hints": h.OSHints,
+		enc.Encode(map[string]any{"ip": h.IP, "names": h.Hostnames, "macs": h.MACs, "os": osOf(h), "hints": h.OSHints, "identity": h.Identity,
 			"ics": h.ICS, "vlans": h.VLANs, "flows": h.Flows, "services": byIP[h.IP.String()]})
 	}
 	t.Logf("%d files, %d hosts, %d services, %d dropped", len(paths), len(hosts), len(svcs), c.Dropped())
+}
+
+func osOf(h *Host) string {
+	slices.Sort(h.OSHints)
+	slices.Sort(h.Identity)
+	os, src := GuessOS(h.OSHints, Claims(h.Identity))
+	if src == "" {
+		return os
+	}
+	return os + " <- " + src
 }
