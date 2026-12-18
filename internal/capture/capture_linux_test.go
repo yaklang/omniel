@@ -58,7 +58,8 @@ func rawSender(t *testing.T, name string) func([]byte) {
 func TestFanoutKeepsFlowsOnOneCore(t *testing.T) {
 	tx, rx := veth(t)
 	rec := newRecorder()
-	e, err := Open(Config{Interface: rx, Cores: 4, Options: Options{Packets: rec, Events: rec}})
+	// Not DefaultFanoutID: a running omniel may own that group.
+	e, err := Open(Config{Interface: rx, Cores: 4, FanoutID: uint16(os.Getpid()), Options: Options{Packets: rec, Events: rec}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +100,9 @@ func TestFanoutKeepsFlowsOnOneCore(t *testing.T) {
 	}
 	if rec.events["dns"] < flows {
 		t.Fatalf("dns events %d, want >= %d", rec.events["dns"], flows)
+	}
+	if sum.Flows != flows {
+		t.Fatalf("flow records %d, want %d", sum.Flows, flows)
 	}
 }
 

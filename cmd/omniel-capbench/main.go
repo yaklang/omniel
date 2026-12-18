@@ -274,7 +274,7 @@ func live(args []string) error {
 	blocks := fs.Int("blocks", 64, "1 MiB ring blocks per core")
 	fs.Parse(args)
 	sink := newCountSink(*cores)
-	e, err := capture.Open(capture.Config{Interface: *iface, Cores: *cores, Blocks: *blocks, Options: capture.Options{Packets: sink, Events: sink}})
+	e, err := capture.Open(capture.Config{Interface: *iface, Cores: *cores, FanoutID: uint16(os.Getpid()), Blocks: *blocks, Options: capture.Options{Packets: sink, Events: sink}})
 	if err != nil {
 		return err
 	}

@@ -7,9 +7,23 @@ the frame for the duration of `Feed`). The kernel's fanout hash is the
 symmetric flow hash, so both directions of a flow reach the same core;
 `TestFanoutKeepsFlowsOnOneCore` checks this on a veth pair.
 
+The fanout group ID defaults to `capture.DefaultFanoutID` (28525) instead of
+the process ID, so restarts and the Suricata template can rely on it. Groups
+are per network namespace: Suricata's af-packet `cluster-id` on the same
+interface must differ (its template default is 99), captures on different
+interfaces need different IDs (the kernel refuses the join with `EINVAL`),
+and a second capture on the same interface with the same ID silently joins
+the group and takes a share of the flows.
+
 `Worker` is the per-core unit shared by live capture and offline replay.
 Offline callers partition frames with `FlowHash`, which follows the kernel's
 semantics (5-tuple, fragments by address only).
+
+With an `EventSink`, every core also enables shark's flow records
+(`pcaputil.WithOnFlowRecord`) and passes each closed flow to `WriteFlow`.
+`Options.Reassembly.MaxFlows` and `Options.FlowLimits.MaxFlows` bound the TCP
+and the UDP/ICMP/other flow tables of each core; `AllowIncomplete` is always
+on.
 
 Notes for sink implementers:
 

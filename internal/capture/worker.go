@@ -20,8 +20,14 @@ import (
 type Options struct {
 	Packets pipeline.PacketSink
 	Events  pipeline.EventSink
+	// Reassembly limits of each core's TCP flow table (MaxFlows is per
+	// core). AllowIncomplete is always set: live traffic has gaps.
+	Reassembly pcaputil.TCPReassemblyOptions
+	// FlowLimits bound each core's UDP/ICMP/other flow table. They apply
+	// only when Events is set, which enables flow records.
+	FlowLimits pcaputil.FlowRecordLimits
 	// Shark options are appended to the analyzer defaults, so they may
-	// override reassembly limits (the defaults tolerate gaps).
+	// override them.
 	Shark []shark.CaptureOption
 }
 
@@ -33,6 +39,7 @@ type CoreStats struct {
 	Drops      uint64 // kernel ring drops (live only)
 	Freezes    uint64 // kernel ring queue freezes (live only)
 	Events     uint64 // protocol events emitted by shark
+	Flows      uint64 // closed-flow records
 	FeedErrors uint64
 	SinkErrors uint64
 	BusyNs     uint64 // time spent processing; divide by wall time for load
@@ -45,13 +52,14 @@ func (s *CoreStats) Add(o CoreStats) {
 	s.Drops += o.Drops
 	s.Freezes += o.Freezes
 	s.Events += o.Events
+	s.Flows += o.Flows
 	s.FeedErrors += o.FeedErrors
 	s.SinkErrors += o.SinkErrors
 	s.BusyNs += o.BusyNs
 }
 
 type counters struct {
-	packets, bytes, drops, freezes, events, feedErrors, sinkErrors, busyNs atomic.Uint64
+	packets, bytes, drops, freezes, events, flows, feedErrors, sinkErrors, busyNs atomic.Uint64
 }
 
 // Worker owns one analyzer. Feed and Close must be called from one goroutine;
@@ -84,9 +92,24 @@ func NewWorker(core int, opts Options) (*Worker, error) {
 	}
 	// Live traffic always has gaps; without AllowIncomplete the first one
 	// becomes a sticky analyzer error.
+	reassembly := opts.Reassembly
+	reassembly.AllowIncomplete = true
 	base := []shark.CaptureOption{
-		pcaputil.WithTCPReassemblyOptions(pcaputil.TCPReassemblyOptions{AllowIncomplete: true}),
+		pcaputil.WithTCPReassemblyOptions(reassembly),
 		pcaputil.WithOnProtocolMessage(onEvent),
+	}
+	if events := opts.Events; events != nil {
+		onFlow := func(r *pcaputil.FlowRecord) {
+			w.c.flows.Add(1)
+			f := pipeline.FlowRecord(*r)
+			w.sinkMu.Lock()
+			err := events.WriteFlow(core, &f)
+			w.sinkMu.Unlock()
+			if err != nil {
+				w.c.sinkErrors.Add(1)
+			}
+		}
+		base = append(base, pcaputil.WithFlowRecordLimits(opts.FlowLimits), pcaputil.WithOnFlowRecord(onFlow))
 	}
 	a, err := pcaputil.NewPacketAnalyzer(append(base, opts.Shark...)...)
 	if err != nil {
@@ -133,6 +156,7 @@ func (w *Worker) Stats() CoreStats {
 		Drops:      w.c.drops.Load(),
 		Freezes:    w.c.freezes.Load(),
 		Events:     w.c.events.Load(),
+		Flows:      w.c.flows.Load(),
 		FeedErrors: w.c.feedErrors.Load(),
 		SinkErrors: w.c.sinkErrors.Load(),
 		BusyNs:     w.c.busyNs.Load(),

@@ -14,11 +14,17 @@ import (
 	"github.com/gopacket/gopacket/layers"
 )
 
+// DefaultFanoutID is the PACKET_FANOUT group ID used when Config.FanoutID
+// is zero ("om" in ASCII). Groups are shared per network namespace: a
+// Suricata on the same interface needs another cluster-id (its template
+// default is 99), and two captures on different interfaces need different IDs.
+const DefaultFanoutID = 0x6f6d
+
 // Config describes a live capture. Zero values select the defaults.
 type Config struct {
 	Interface    string
 	Cores        int           // fanout members, default runtime.NumCPU()
-	FanoutID     uint16        // default: process ID
+	FanoutID     uint16        // default DefaultFanoutID
 	BlockSize    int           // ring block bytes, default 1 MiB
 	Blocks       int           // ring blocks per core, default 64
 	BlockTimeout time.Duration // retire partially filled blocks, default 10ms
@@ -68,7 +74,7 @@ func withDefaults(c Config) Config {
 		c.Cores = runtime.NumCPU()
 	}
 	if c.FanoutID == 0 {
-		c.FanoutID = uint16(os.Getpid())
+		c.FanoutID = DefaultFanoutID
 	}
 	if c.BlockSize <= 0 {
 		c.BlockSize = 1 << 20

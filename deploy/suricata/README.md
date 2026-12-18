@@ -7,7 +7,7 @@ alerts and application-layer anomalies to `eve.json` with Community ID.
 `AlertSink`.
 
 The fanout ID (`OMNIEL_SURICATA_CLUSTER_ID`, e.g. 99) must differ from
-Omniel capture's `FanoutID` on the same interface.
+Omniel's `capture.fanout_id` on the same interface (default 28525).
 
 ```sh
 envsubst '${OMNIEL_IFACE} ${OMNIEL_SURICATA_THREADS} ${OMNIEL_SURICATA_CLUSTER_ID} ${OMNIEL_HOME_NET}' \
