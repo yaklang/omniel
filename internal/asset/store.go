@@ -58,8 +58,10 @@ ORDER BY (ip, transport, port)` + ttl,
 
 // Store reads and writes the asset tables.
 type Store struct {
-	conn driver.Conn
-	db   string
+	conn        driver.Conn
+	db          string
+	probePrefix string
+	query       queryRows
 }
 
 func (s *Store) insert(ctx context.Context, hosts []*Host, svcs []*Service) error {
@@ -96,6 +98,7 @@ func (s *Store) insert(ctx context.Context, hosts []*Host, svcs []*Service) erro
 
 // Filter selects assets. Zero values match everything.
 type Filter struct {
+	Probe   string // exact probe name on the manager
 	Network string // CIDR or single address
 	Service string // port number or application protocol
 	ICS     bool   // only hosts with an industrial protocol role
@@ -106,20 +109,26 @@ type Filter struct {
 
 // List returns one page of assets, most recently seen first, and the
 // total number matching f.
-func (s *Store) List(ctx context.Context, f Filter) ([]Host, int, error) {
-	where, args, err := f.where(s.db)
+func (s *Store) List(ctx context.Context, f Filter) ([]HostRow, int, error) {
+	where, params, err := f.where(s)
 	if err != nil {
 		return nil, 0, err
 	}
 	var total []struct {
 		N uint64 `ch:"n"`
 	}
-	if err := s.conn.Select(ctx, &total, "SELECT count() AS n FROM "+s.db+".assets FINAL"+where, args...); err != nil {
+	from := " FROM " + s.db + ".assets FINAL" + where
+	if err := s.selectRows(ctx, "SELECT count() AS n"+from, params, &total); err != nil {
 		return nil, 0, err
 	}
-	var hosts []Host
-	q := "SELECT * FROM " + s.db + ".assets FINAL" + where + " ORDER BY last_seen DESC, ip LIMIT ? OFFSET ?"
-	if err := s.conn.Select(ctx, &hosts, q, append(args, f.Limit, f.Offset)...); err != nil {
+	if len(total) == 0 || total[0].N == 0 {
+		return nil, 0, nil
+	}
+	var hosts []HostRow
+	source := s.sourceColumn()
+	q := "SELECT *" + source + from + " ORDER BY last_seen DESC, ip" + source + " LIMIT {page_limit:UInt64} OFFSET {page_offset:UInt64}"
+	params["page_limit"], params["page_offset"] = strconv.Itoa(f.Limit), strconv.Itoa(f.Offset)
+	if err := s.selectRows(ctx, q, params, &hosts); err != nil {
 		return nil, 0, err
 	}
 	for i := range hosts {
@@ -128,37 +137,45 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Host, int, error) {
 	return hosts, int(total[0].N), nil
 }
 
-func (f Filter) where(db string) (string, []any, error) {
+func (f Filter) where(s *Store) (string, map[string]string, error) {
 	var conds []string
-	var args []any
+	params := make(map[string]string)
+	if s.probePrefix != "" && f.Probe != "" {
+		conds = append(conds, "_database = {probe:String}")
+		params["probe"] = s.probePrefix + f.Probe
+	}
 	if f.Network != "" {
 		lo, hi, err := addrRange(f.Network)
 		if err != nil {
 			return "", nil, err
 		}
-		conds = append(conds, "ip BETWEEN toIPv6(?) AND toIPv6(?)")
-		args = append(args, lo, hi)
+		conds = append(conds, "ip BETWEEN {lo:IPv6} AND {hi:IPv6}")
+		params["lo"], params["hi"] = lo, hi
 	}
 	if f.Service != "" {
-		cond := "has(protocols, ?)"
+		cond := "has(protocols, {service:String})"
 		if isPort(f.Service) {
-			cond = "port = toUInt16(?)"
+			cond = "port = {service:UInt16}"
 		}
-		conds = append(conds, "ip IN (SELECT ip FROM "+db+".asset_services FINAL WHERE "+cond+")")
-		args = append(args, f.Service)
+		if params["probe"] != "" {
+			cond += " AND _database = {probe:String}"
+		}
+		key := "ip" + s.sourceColumn()
+		conds = append(conds, "("+key+") IN (SELECT "+key+" FROM "+s.db+".asset_services FINAL WHERE "+cond+")")
+		params["service"] = f.Service
 	}
 	if f.ICS {
 		conds = append(conds, "notEmpty(ics)")
 	}
 	if f.Query != "" {
-		conds = append(conds, "(positionCaseInsensitive(replaceOne(IPv6NumToString(ip), '::ffff:', ''), ?) > 0"+
-			" OR arrayExists(x -> positionCaseInsensitive(x, ?) > 0, arrayConcat(hostnames, macs, identity)))")
-		args = append(args, f.Query, f.Query)
+		conds = append(conds, "(positionCaseInsensitive(replaceOne(IPv6NumToString(ip), '::ffff:', ''), {q:String}) > 0"+
+			" OR arrayExists(x -> positionCaseInsensitive(x, {q:String}) > 0, arrayConcat(hostnames, macs, identity)))")
+		params["q"] = f.Query
 	}
 	if len(conds) == 0 {
-		return "", nil, nil
+		return "", params, nil
 	}
-	return " WHERE " + strings.Join(conds, " AND "), args, nil
+	return " WHERE " + strings.Join(conds, " AND "), params, nil
 }
 
 // ErrFilter reports a malformed filter value.
@@ -192,14 +209,27 @@ func isPort(s string) bool {
 	return err == nil
 }
 
-// Services returns the services of the given hosts (IPv4 or IPv6 text).
-func (s *Store) Services(ctx context.Context, ips []string) ([]Service, error) {
-	if len(ips) == 0 {
+// Services returns the services of exactly the hosts on this page.
+func (s *Store) Services(ctx context.Context, hosts []HostRow) ([]ServiceRow, error) {
+	if len(hosts) == 0 {
 		return nil, nil
 	}
-	var out []Service
-	q := "SELECT * FROM " + s.db + ".asset_services FINAL WHERE ip IN (?) ORDER BY ip, transport, port"
-	if err := s.conn.Select(ctx, &out, q, ips); err != nil {
+	keys := make([]string, len(hosts))
+	params := make(map[string]string)
+	for i, h := range hosts {
+		n := strconv.Itoa(i)
+		params["ip"+n] = h.IP.String()
+		keys[i] = "{ip" + n + ":IPv6}"
+		if s.probePrefix != "" {
+			params["db"+n] = h.Database
+			keys[i] = "(" + keys[i] + ", {db" + n + ":String})"
+		}
+	}
+	var out []ServiceRow
+	source := s.sourceColumn()
+	q := "SELECT *" + source + " FROM " + s.db + ".asset_services FINAL WHERE (ip" + source +
+		") IN (" + strings.Join(keys, ", ") + ") ORDER BY ip, transport, port"
+	if err := s.selectRows(ctx, q, params, &out); err != nil {
 		return nil, err
 	}
 	for i := range out {

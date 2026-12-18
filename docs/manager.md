@@ -76,16 +76,35 @@ first configuration; one that ran standalone before keeps its old data in
 `omniel` and switches after a restart.
 
 The admin listener serves the sensor API (`/api/v1/flows`, `protocols`,
-`alerts`, `overview`) over `omniel_fleet`, so the web UI searches every
-probe. The asset inventory (`/api/v1/assets`) is served by each probe only;
-the manager's web UI leaves it out. Overview live rates are the sum of the online probes' heartbeats. A
-flow seen by two probes (overlapping SPAN ports) appears once per probe. Each flow has a `probe` name (empty on a standalone
-sensor). Pass `probe` alongside `community_id` to `/api/v1/flows/detail` to
-select a probe, or omit it for the latest observation. Protocol logs and
-alerts in the detail come from the same probe as the flow.
+`alerts`, `overview`, `assets`) over `omniel_fleet`, so the web UI searches every
+probe. Overview live rates are the sum of the online probes' heartbeats.
+A flow seen by two probes (overlapping SPAN ports) appears once per probe.
+Each flow has a `probe` name (empty on a standalone sensor). Pass `probe`
+alongside `community_id` to `/api/v1/flows/detail` to select a probe, or
+omit it for the latest observation. Protocol logs and alerts in the detail
+come from the same probe as the flow.
 
 For a multi-node ClickHouse cluster point `clickhouse.http` at a node that
 holds every probe database, or put Distributed tables there.
+
+## Asset inventory
+
+Analysts and admins can open 资产清单 on the manager. The manager queries
+the `assets` and `asset_services` Merge tables through `clickhouse.http`.
+These tables sync at startup, on a probe's first heartbeat after it starts
+and every minute. Probes with `assets.enabled` collect the inventory.
+Stored observations remain searchable when a probe goes offline.
+
+Each asset includes its `probe` name. Two probes can see different hosts at
+the same IP, so the list counts them separately and service filters and
+details only use services observed by the corresponding probe.
+
+- `GET /api/v1/assets?probe=east&service=443` combines an exact probe name
+  with the usual [asset filters](assets.md#api). Omit `probe` to search all
+  probe databases.
+- `GET /api/v1/assets/detail?ip=10.0.0.2&probe=east` selects the row shown
+  in the list. Without `probe` the manager returns the most recently seen
+  row for that IP.
 
 ## PCAP retrieval
 
