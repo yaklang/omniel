@@ -19,6 +19,7 @@ import (
 	"github.com/yaklang/omniel/internal/asset"
 	"github.com/yaklang/omniel/internal/auth"
 	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/debugvars"
 	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/notify"
@@ -223,6 +224,12 @@ func (n *node) serve(ctx context.Context) error {
 	srv := &http.Server{
 		Handler:           n.auth.Handler(api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI()})),
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if n.cfg.API.Debug {
+		srv.Handler = debugvars.Handler(srv.Handler, map[string]func() any{
+			"capture":    func() any { return n.engine.Stats() },
+			"clickhouse": func() any { return n.ch.Stats() },
+		})
 	}
 	go func() {
 		if err := srv.Serve(n.ln); !errors.Is(err, http.ErrServerClosed) {

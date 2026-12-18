@@ -2,13 +2,16 @@ package clickhouse
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/pipeline"
+	"github.com/yaklang/omniel/internal/schema"
 	"github.com/yaklang/shark"
 )
 
@@ -105,5 +108,24 @@ func TestSinkRoundTrip(t *testing.T) {
 	if sid != alert.SignatureID || sig != alert.Signature || sev != alert.Severity || detail != alert.Detail ||
 		cid != alert.CommunityID || dst != "::ffff:127.0.0.1" || ts.UnixNano() != alert.TsNs {
 		t.Fatalf("alert row: %d %s %d %s %s %s %v", sid, sig, sev, detail, cid, dst, ts)
+	}
+}
+
+func TestWriterMergesQueuedBatches(t *testing.T) {
+	s := &Sink{cfg: Config{BatchRows: 5}, queue: make(chan batch, 8)}
+	rows := func(n int) []schema.Row { return make([]schema.Row, n) }
+	for _, b := range []batch{{"dns", rows(2)}, {"conn", rows(1)}, {"dns", rows(3)}, {"dns", rows(1)}} {
+		s.queue <- b
+	}
+	got := s.merge(<-s.queue)
+	var desc []string
+	for _, b := range got {
+		desc = append(desc, fmt.Sprintf("%s:%d", b.table, len(b.rows)))
+	}
+	if want := "dns:5 conn:1 dns:1"; strings.Join(desc, " ") != want {
+		t.Fatalf("merged %v, want %s", desc, want)
+	}
+	if len(s.queue) != 0 {
+		t.Fatalf("%d batches left in the queue", len(s.queue))
 	}
 }

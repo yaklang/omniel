@@ -65,6 +65,9 @@ api:
   # REST API and web UI, behind the users, roles and HTTPS of the auth
   # section below.
   listen: 127.0.0.1:8080
+  # Serve /debug/vars (Go runtime, capture and ClickHouse counters) and
+  # /debug/pprof/ on the same address. Used by omniel-soak.
+  debug: false
 
 log:
   level: info                  # debug, info, warn, error
