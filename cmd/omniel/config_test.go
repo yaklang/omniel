@@ -76,6 +76,9 @@ func TestExampleConfig(t *testing.T) {
 		!reflect.DeepEqual(cfg.Assets, def.Assets) {
 		t.Fatalf("example drifted from defaults: %+v", cfg)
 	}
+	if cfg.Manager.URL != "" {
+		t.Fatalf("example enrolls with %s; it must run standalone as installed", cfg.Manager.URL)
+	}
 }
 
 func TestNotifyConfigParse(t *testing.T) {
