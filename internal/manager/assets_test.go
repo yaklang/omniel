@@ -44,6 +44,8 @@ func TestFleetAssets(t *testing.T) {
 		exec("INSERT INTO " + name + ".assets (ip, flows, packets_in) VALUES ('10.1.0.1', 2, 3)")
 		exec("INSERT INTO " + name + ".asset_services (ip, transport, port, protocols, software, flows) " +
 			"VALUES ('10.1.0.1', 'tcp', 80, ['http'], ['" + probe + "'], 3)")
+		exec("INSERT INTO " + name + ".asset_subdevices (ip, network, mac, last_seen, identity) " +
+			"VALUES ('10.1.0.1', 3, '1d', '2026-01-01 00:00:00.123', ['bacnet Model Name: " + probe + "'])")
 	}
 	if err := f.sync(ctx); err != nil {
 		t.Fatal(err)
@@ -67,7 +69,8 @@ func TestFleetAssets(t *testing.T) {
 	check := func(a asset.AssetJSON, probe string) {
 		t.Helper()
 		if a.IP != "10.1.0.1" || a.Probe != probe || a.Flows != 3 || a.PacketsIn != 5 || a.LastSeenNs != seen.UnixNano() ||
-			len(a.Services) != 1 || !slices.Equal(a.Services[0].Software, []string{probe}) {
+			len(a.Services) != 1 || !slices.Equal(a.Services[0].Software, []string{probe}) ||
+			len(a.SubDevices) != 1 || a.SubDevices[0].MAC != "1d" || a.SubDevices[0].Device["model"] != probe || a.SubDevices[0].LastSeenNs != seen.UnixNano() {
 			t.Errorf("want merged %s row with its own software, got %+v", probe, a)
 		}
 	}

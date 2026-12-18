@@ -151,6 +151,12 @@ type assetView struct {
 	OSSource string            `json:"os_source"`
 	Domains  []string          `json:"domains"`
 	Device   map[string]string `json:"device"`
+
+	SubDevices []struct {
+		Network uint16            `json:"network"`
+		MAC     string            `json:"mac"`
+		Device  map[string]string `json:"device"`
+	} `json:"subdevices"`
 }
 
 type service struct {

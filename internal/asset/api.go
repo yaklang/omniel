@@ -34,6 +34,9 @@ type AssetJSON struct {
 	// model, firmware, serial, device_name, device_type, ...
 	Device map[string]string `json:"device"`
 	Claims []Claim           `json:"claims"` // what identity facts say, with their sources
+	// SubDevices are the devices behind this asset when it routes for
+	// them (BACnet routers), by network and MAC.
+	SubDevices []SubDeviceJSON `json:"subdevices"`
 }
 
 type ServiceJSON struct {
@@ -126,6 +129,15 @@ func (s *Store) withServices(r *http.Request, hosts []HostRow) ([]AssetJSON, err
 		ip netip.Addr
 	}
 	byHost := map[hostKey][]ServiceJSON{}
+	subs, err := s.SubDevices(r.Context(), hosts)
+	if err != nil {
+		return nil, err
+	}
+	subsByHost := map[hostKey][]SubDeviceJSON{}
+	for _, d := range subs {
+		key := hostKey{d.Database, d.IP}
+		subsByHost[key] = append(subsByHost[key], subDeviceJSON(d.SubDevice))
+	}
 	for _, v := range svcs {
 		key := hostKey{v.Database, v.IP}
 		byHost[key] = append(byHost[key], ServiceJSON{
@@ -150,7 +162,8 @@ func (s *Store) withServices(r *http.Request, hosts []HostRow) ([]AssetJSON, err
 			ICS: nonNil(h.ICS), VLANs: nonNil(h.VLANs),
 			FirstSeenNs: h.FirstSeen.UnixNano(), LastSeenNs: h.LastSeen.UnixNano(), Flows: h.Flows,
 			PacketsOut: h.PacketsOut, PacketsIn: h.PacketsIn, BytesOut: h.BytesOut, BytesIn: h.BytesIn,
-			Services: nonNil(byHost[hostKey{h.Database, h.IP}]),
+			Services:   nonNil(byHost[hostKey{h.Database, h.IP}]),
+			SubDevices: nonNil(subsByHost[hostKey{h.Database, h.IP}]),
 		}
 		slices.Sort(out[i].ICS)
 	}

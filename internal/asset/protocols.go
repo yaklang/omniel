@@ -18,6 +18,7 @@ type msg struct {
 	ts           int64
 	src, dst     netip.Addr
 	sport, dport uint16
+	sub          *SubDevice // the sender behind the router at src, see bacnet
 }
 
 func (m *msg) host(ip netip.Addr) *Host { return m.c.host(m.s, ip, m.ts, m.ts) }
@@ -378,11 +379,25 @@ func s7comm(m *msg) {
 }
 
 // BACnet devices announce themselves with I-Am and answer ReadProperty
-// for their device object.
+// for their device object. A router forwarding a message from another
+// BACnet network adds the source network and MAC (SNET/SADR): the sender
+// is then a sub-device behind the router at the source address, which
+// also announces itself with I-Am-Router-To-Network.
 func bacnet(m *msg) {
 	s := m.e.Session
+	if network, ok := num(s["Source Network"]); ok {
+		m.ics(m.src, "bacnet router")
+		if m.sub = m.c.subDevice(m.s, m.src, uint16(network), str(s["Source MAC"]), m.ts); m.sub == nil {
+			return
+		}
+	}
+	if str(s["Network Message"]) == "I-Am-Router-To-Network" {
+		m.ics(m.src, "bacnet router")
+	}
 	if str(s["Service"]) == "I-Am" {
-		m.ics(m.src, "bacnet device")
+		if m.sub == nil {
+			m.ics(m.src, "bacnet device")
+		}
 		device(m)
 	}
 	if typ, _ := num(s["Object Type"]); typ == 8 && str(s["APDU Type"]) == "ComplexACK" {

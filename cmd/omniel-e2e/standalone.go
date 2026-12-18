@@ -366,6 +366,10 @@ func (e *env) wantAssets(c *client) error {
 	if a := byIP[plc.String()]; len(a.ICS) == 0 || a.Device["vendor"] != plcVendor || a.Device["model"] != "PLC-9000" {
 		errs = append(errs, fmt.Errorf("%s: ICS %v, device %v; want a role and %s PLC-9000 from Modbus device identification", plc, a.ICS, a.Device, plcVendor))
 	}
+	if a := byIP[bacnetRtr.String()]; !slices.Contains(a.ICS, "bacnet router") || len(a.SubDevices) != 2 || a.SubDevices[0].MAC != "1d" ||
+		a.SubDevices[0].Device["model"] != "SYSC MLX" || a.SubDevices[1].Device["device_id"] != "108" {
+		errs = append(errs, fmt.Errorf("%s: ICS %v, sub-devices %+v; want a BACnet router with device 29 (SYSC MLX) and 108 on network 3", bacnetRtr, a.ICS, a.SubDevices))
+	}
 	if a := byIP[webServer.String()]; !slices.Contains(a.MACs, mac(webServer).String()) {
 		errs = append(errs, fmt.Errorf("%s: MACs %v, want %s from ARP", webServer, a.MACs, mac(webServer)))
 	}

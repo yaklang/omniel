@@ -82,5 +82,15 @@ func wantFleetAssets(c *client) error {
 	if odd.Total != 1 || len(odd.Items) != 1 || odd.Items[0].Probe != probeName {
 		return fmt.Errorf("port %d should only match %s, got %+v", oddPort, probeName, odd)
 	}
+	// Each probe's sub-devices stay with its own copy of the router.
+	for _, probe := range []string{probeName, secondProbe} {
+		var r assetView
+		if err := c.get("/api/v1/assets/detail?ip="+bacnetRtr.String()+"&probe="+probe, &r); err != nil {
+			return err
+		}
+		if r.Probe != probe || len(r.SubDevices) != 2 || r.SubDevices[0].Device["model"] != "SYSC MLX" {
+			return fmt.Errorf("%s: want the BACnet router with its 2 sub-devices, got %+v", probe, r)
+		}
+	}
 	return c.call("GET", detail+"&probe=absent", nil, 404, nil)
 }

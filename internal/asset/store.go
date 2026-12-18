@@ -53,6 +53,7 @@ ORDER BY ip` + ttl,
 ) ENGINE = AggregatingMergeTree
 ORDER BY (ip, transport, port)` + ttl,
 		"ALTER TABLE " + db + ".assets ADD COLUMN IF NOT EXISTS identity " + set + " AFTER ics",
+		subDevicesDDL(db, set, ttl),
 	}
 }
 
@@ -214,6 +215,22 @@ func (s *Store) Services(ctx context.Context, hosts []HostRow) ([]ServiceRow, er
 	if len(hosts) == 0 {
 		return nil, nil
 	}
+	in, params := s.hostsIn(hosts)
+	var out []ServiceRow
+	source := s.sourceColumn()
+	q := "SELECT *" + source + " FROM " + s.db + ".asset_services FINAL WHERE " + in + " ORDER BY ip, transport, port"
+	if err := s.selectRows(ctx, q, params, &out); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].IP = out[i].IP.Unmap()
+	}
+	return out, nil
+}
+
+// hostsIn returns the condition selecting rows of exactly these hosts, by
+// address and, on the manager, by probe database.
+func (s *Store) hostsIn(hosts []HostRow) (string, map[string]string) {
 	keys := make([]string, len(hosts))
 	params := make(map[string]string)
 	for i, h := range hosts {
@@ -225,15 +242,5 @@ func (s *Store) Services(ctx context.Context, hosts []HostRow) ([]ServiceRow, er
 			keys[i] = "(" + keys[i] + ", {db" + n + ":String})"
 		}
 	}
-	var out []ServiceRow
-	source := s.sourceColumn()
-	q := "SELECT *" + source + " FROM " + s.db + ".asset_services FINAL WHERE (ip" + source +
-		") IN (" + strings.Join(keys, ", ") + ") ORDER BY ip, transport, port"
-	if err := s.selectRows(ctx, q, params, &out); err != nil {
-		return nil, err
-	}
-	for i := range out {
-		out[i].IP = out[i].IP.Unmap()
-	}
-	return out, nil
+	return "(ip" + s.sourceColumn() + ") IN (" + strings.Join(keys, ", ") + ")", params
 }

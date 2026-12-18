@@ -13,6 +13,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/yaklang/shark"
 
 	"github.com/yaklang/omniel/internal/pipeline"
 )
@@ -151,4 +152,44 @@ func handlerJSON[T any](t *testing.T, s *Store, path string) T {
 		t.Fatal(err)
 	}
 	return v
+}
+
+// Devices behind a BACnet router are stored under the router's address
+// and served with it.
+func TestStoreSubDevices(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_asset_subdevices"
+	s, err := New(ctx, SinkConfig{Addr: []string{addr}, Database: db, FlushInterval: time.Hour, Config: Config{Cores: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+		s.Close()
+	})
+	routed := func(mac string, session map[string]any) *shark.Event {
+		session["Source Network"], session["Source MAC"] = uint16(3), mac
+		return event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.50:47808", nil, session, nil)
+	}
+	s.WriteEvent(0, routed("1d", map[string]any{"Service": "I-Am", "Device Instance": uint32(29), "Vendor ID": uint32(42)}))
+	s.WriteEvent(1, routed("6c", map[string]any{"Service": "I-Am", "Device Instance": uint32(108), "Vendor ID": uint32(42)}))
+	s.Flush()
+	// A later delta merges with the stored device.
+	s.WriteEvent(1, routed("1d", map[string]any{"APDU Type": "ComplexACK", "Object Type": uint32(8), "Model Name": "SYSC MLX"}))
+	s.Flush()
+
+	page := handlerJSON[pageJSON](t, s.Store, "/api/v1/assets")
+	if page.Total != 1 || len(page.Items[0].SubDevices) != 2 || !slices.Equal(page.Items[0].ICS, []string{"bacnet router"}) {
+		t.Fatalf("list %+v", page)
+	}
+	d := handlerJSON[AssetJSON](t, s.Store, "/api/v1/assets/detail?ip=192.168.0.24")
+	sub := d.SubDevices[0]
+	if len(d.SubDevices) != 2 || sub.Network != 3 || sub.MAC != "1d" || sub.Device["device_id"] != "29" || sub.Device["model"] != "SYSC MLX" ||
+		sub.Device["vendor"] != "Acuity Brands Lighting, Inc." || d.SubDevices[1].MAC != "6c" || len(d.Claims) != 0 {
+		t.Fatalf("detail %+v", d)
+	}
 }

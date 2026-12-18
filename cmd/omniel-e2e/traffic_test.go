@@ -150,4 +150,10 @@ func TestSample(t *testing.T) {
 	if h := byIP[plc]; h == nil || !slices.Contains(h.Identity, "modbus Vendor Name: "+plcVendor) {
 		t.Errorf("PLC asset %+v, want the Modbus vendor name", h)
 	}
+	if h := byIP[bacnetRtr]; h == nil || !slices.Contains(h.ICS, "bacnet router") || len(h.Identity) != 0 {
+		t.Errorf("BACnet router asset %+v, want the router role and no device identity", h)
+	}
+	if subs := assets.DrainSubDevices(); len(subs) != 2 {
+		t.Errorf("sub-devices %+v, want devices 29 and 108 behind the BACnet router", subs)
+	}
 }

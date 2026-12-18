@@ -1,6 +1,7 @@
 package asset
 
 import (
+	"maps"
 	"slices"
 	"testing"
 
@@ -188,5 +189,66 @@ func TestTables(t *testing.T) {
 	}
 	if len(bacnetVendors) < 1700 || len(cipVendors) < 1300 || len(dhcpOS) != 5 {
 		t.Errorf("table sizes %d %d %d", len(bacnetVendors), len(cipVendors), len(dhcpOS))
+	}
+}
+
+// Values of frames 274, 287, 331, 626 and 636 of icsnpp-bacnet
+// bacnet_services.pcap (see shark's core_protocol_contract_bacnet_test.go):
+// 192.168.0.24 routes for MS/TP network 3 and announces its own device.
+func TestBACnetRouter(t *testing.T) {
+	c := NewCollector(Config{Cores: 2})
+	routed := func(mac string, session map[string]any) map[string]any {
+		session["Source Network"], session["Source MAC"] = uint16(3), mac
+		return session
+	}
+	events := []*shark.Event{
+		event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.255:47808", nil, map[string]any{"Network Message": "I-Am-Router-To-Network",
+			"Networks": []uint16{2, 3}}, nil),
+		event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.255:47808", nil, routed("6c", map[string]any{"Service": "I-Am",
+			"Device Instance": uint32(108), "Vendor ID": uint32(42), "Destination Network": uint16(65535)}), nil),
+		event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.255:47808", nil, routed("0a", map[string]any{"Service": "I-Am",
+			"Device Instance": uint32(10), "Vendor ID": uint32(42)}), nil),
+		event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.50:47808", nil, routed("1d", map[string]any{"APDU Type": "ComplexACK",
+			"Object Type": uint32(8), "Object Instance": uint32(29), "Object Name": "112E1"}), nil),
+		event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.50:47808", nil, routed("1d", map[string]any{"APDU Type": "ComplexACK",
+			"Object Type": uint32(8), "Object Instance": uint32(29), "Model Name": "SYSC MLX", "Vendor Name": "Lithonia Lighting, Inc."}), nil),
+		// The router's own device object, not routed.
+		event("bacnet", "udp", "192.168.0.24:47808", "192.168.0.255:47808", nil, map[string]any{"Service": "I-Am",
+			"Device Instance": uint32(4194303), "Vendor ID": uint32(24)}, nil),
+	}
+	for i, e := range events {
+		c.WriteEvent(i%2, e)
+	}
+	hosts, _ := drain(t, c)
+	router := hosts["192.168.0.24"]
+	if len(hosts) != 1 || router == nil || !slices.Equal(router.ICS, []string{"bacnet router", "bacnet device"}) {
+		t.Fatalf("hosts %v %+v", keys(hosts), router)
+	}
+	slices.Sort(router.Identity)
+	if !slices.Equal(router.Identity, []string{"bacnet Device Instance: 4194303", "bacnet Vendor ID: 24"}) {
+		t.Errorf("router identity %v", router.Identity)
+	}
+	got := map[string]SubDeviceJSON{}
+	for _, d := range c.DrainSubDevices() {
+		if d.IP.String() != "192.168.0.24" || d.Network != 3 {
+			t.Errorf("subdevice %+v", d)
+		}
+		got[d.MAC] = subDeviceJSON(*d)
+	}
+	want := map[string]map[string]string{
+		"6c": {"device_id": "108", "vendor": "Acuity Brands Lighting, Inc."},
+		"0a": {"device_id": "10", "vendor": "Acuity Brands Lighting, Inc."},
+		"1d": {"device_name": "112E1", "model": "SYSC MLX", "vendor": "Lithonia Lighting, Inc."},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("subdevices %+v", got)
+	}
+	for mac, w := range want {
+		if !maps.Equal(got[mac].Device, w) {
+			t.Errorf("%s: %v, want %v", mac, got[mac].Device, w)
+		}
+	}
+	if len(c.DrainSubDevices()) != 0 {
+		t.Error("drain kept subdevices")
 	}
 }
