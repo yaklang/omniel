@@ -1,0 +1,8 @@
+/bin/
+go.work
+go.work.sum
+*.pcap
+*.pcapng
+!testdata/**/*.pcap
+!testdata/**/*.pcapng
+/data/
