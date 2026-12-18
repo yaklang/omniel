@@ -1,0 +1,131 @@
+package clickhouse
+
+import (
+	"context"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/yaklang/shark"
+)
+
+// TestMigrateFromFirstSchema upgrades tables created by the first release
+// and checks they end up identical to freshly created ones and still take
+// inserts.
+func TestMigrateFromFirstSchema(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	old, fresh := "omniel_test_migrate", "omniel_test_migrate_fresh"
+	for _, db := range []string{old, fresh} {
+		must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+		t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	}
+
+	ddl, err := os.ReadFile("testdata/ddl-757ff83.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, conn.Exec(ctx, "CREATE DATABASE "+old))
+	for _, stmt := range strings.Split(strings.TrimSpace(string(ddl)), ";\n") {
+		must(t, conn.Exec(ctx, strings.ReplaceAll(stmt, "omniel.", old+".")))
+	}
+	must(t, conn.Exec(ctx, "INSERT INTO "+old+".tls (ts, sni, alpn) VALUES (now64(9), 'old.test', ['h2'])"))
+	must(t, conn.Exec(ctx, "INSERT INTO "+old+".dnp3 (ts, src_addr, func) VALUES (now64(9), 7, 129)"))
+
+	must(t, migrate(ctx, conn, old, 7))
+	must(t, migrate(ctx, conn, old, 7)) // idempotent
+	must(t, migrate(ctx, conn, fresh, 7))
+
+	if a, b := schemaOf(t, conn, old), schemaOf(t, conn, fresh); !reflect.DeepEqual(a, b) {
+		t.Fatalf("upgraded schema differs from fresh:\n%v\n%v", a, b)
+	}
+	if versions := strs(t, conn, "SELECT toString(version) FROM "+old+".schema_migrations"); len(versions) != len(migrations) {
+		t.Fatalf("recorded migrations %v", versions)
+	}
+	var sni string
+	var src uint16
+	must(t, conn.QueryRow(ctx, "SELECT sni FROM "+old+".tls").Scan(&sni))
+	must(t, conn.QueryRow(ctx, "SELECT src_addr FROM "+old+".dnp3").Scan(&src))
+	if sni != "old.test" || src != 7 {
+		t.Fatalf("old rows: %q %d", sni, src)
+	}
+
+	// TTL follows the configuration both ways.
+	must(t, migrate(ctx, conn, old, 0))
+	if ttl := engines(t, conn, old)["conn"]; strings.Contains(ttl, " TTL ") {
+		t.Fatalf("TTL not removed: %s", ttl)
+	}
+	s, err := New(ctx, Config{Addr: []string{addr}, Database: old, TTLDays: 3, FlushInterval: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for table, engine := range engines(t, conn, old) {
+		if !strings.Contains(engine, "TTL toDateTime(ts) + toIntervalDay(3)") {
+			t.Errorf("%s: %s", table, engine)
+		}
+	}
+
+	// The sink inserts into the upgraded tables.
+	f, err := os.Open("../../schema/testdata/tls13-sni.pcap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := shark.Analyze(ctx, f, func(e *shark.Event) error { return s.WriteEvent(0, e) }); err != nil {
+		t.Fatal(err)
+	}
+	must(t, s.Close())
+	if st := s.Stats(); st.Rows != 1 || st.FailedRows != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+
+	// A type change without a migration stops startup.
+	must(t, conn.Exec(ctx, "ALTER TABLE "+old+".http MODIFY COLUMN status_code UInt32"))
+	if err := migrate(ctx, conn, old, 3); err == nil || !strings.Contains(err.Error(), "http.status_code is UInt32") {
+		t.Fatalf("type mismatch: %v", err)
+	}
+}
+
+// schemaOf lists every table's columns, in order, and skip indexes.
+func schemaOf(t *testing.T, conn driver.Conn, db string) []string {
+	return append(
+		strs(t, conn, "SELECT concat(table, '.', name, ' ', type) FROM system.columns WHERE database = ? ORDER BY table, position", db),
+		strs(t, conn, "SELECT concat(table, '.', name, ' ', expr, ' ', type_full, ' ', toString(granularity)) FROM system.data_skipping_indices WHERE database = ? ORDER BY table, name", db)...)
+}
+
+func strs(t *testing.T, conn driver.Conn, query string, args ...any) []string {
+	rows, err := conn.Query(context.Background(), query, args...)
+	must(t, err)
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		must(t, rows.Scan(&s))
+		out = append(out, s)
+	}
+	must(t, rows.Err())
+	return out
+}
+
+func engines(t *testing.T, conn driver.Conn, db string) map[string]string {
+	m := &migrator{context.Background(), conn, db}
+	out, err := m.pairs("SELECT name, engine_full FROM system.tables WHERE database = ? AND name != 'schema_migrations'", db)
+	must(t, err)
+	return out
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

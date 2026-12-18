@@ -17,6 +17,15 @@ var (
 
 type column struct{ name, typ string }
 
+// def is the column definition used by CREATE TABLE and ADD COLUMN.
+func (c column) def() string {
+	codec := "ZSTD(1)"
+	if c.name == "ts" {
+		codec = "Delta, ZSTD(1)"
+	}
+	return fmt.Sprintf("%s %s CODEC(%s)", c.name, c.typ, codec)
+}
+
 // columns lists a row struct's columns in field order, embedded structs
 // inline.
 func columns(t reflect.Type) []column {
@@ -59,28 +68,21 @@ func chType(t reflect.Type) string {
 	return "Int" + name[3:]
 }
 
-// DDL returns the statements creating the database and every table.
-// ttlDays 0 keeps data forever.
-func DDL(db string, ttlDays int) []string {
-	out := []string{"CREATE DATABASE IF NOT EXISTS " + db}
-	for _, t := range schema.Tables {
-		out = append(out, createTable(db, t, ttlDays))
-	}
-	return out
+// indexDef is the bloom filter skip index on col.
+func indexDef(col string) string {
+	return fmt.Sprintf("idx_%s %s TYPE bloom_filter(0.01) GRANULARITY 4", col, col)
 }
 
+// createTable returns the CREATE TABLE IF NOT EXISTS statement of t.
+// ttlDays 0 keeps data forever.
 func createTable(db string, t schema.Table, ttlDays int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "CREATE TABLE IF NOT EXISTS %s.%s (\n", db, t.Name)
 	for _, c := range columns(reflect.TypeOf(t.Row).Elem()) {
-		codec := "ZSTD(1)"
-		if c.name == "ts" {
-			codec = "Delta, ZSTD(1)"
-		}
-		fmt.Fprintf(&b, "  %s %s CODEC(%s),\n", c.name, c.typ, codec)
+		fmt.Fprintf(&b, "  %s,\n", c.def())
 	}
 	for _, col := range t.Indexes {
-		fmt.Fprintf(&b, "  INDEX idx_%s %s TYPE bloom_filter(0.01) GRANULARITY 4,\n", col, col)
+		fmt.Fprintf(&b, "  INDEX %s,\n", indexDef(col))
 	}
 	s := strings.TrimSuffix(b.String(), ",\n")
 	s += fmt.Sprintf("\n) ENGINE = MergeTree\nPARTITION BY toDate(ts)\nORDER BY (toStartOfHour(ts), %s, ts)\n", strings.Join(t.SortKey, ", "))
