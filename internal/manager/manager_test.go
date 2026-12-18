@@ -125,6 +125,9 @@ func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
 		json.Unmarshal(adminDo(t, mux, "GET", "/api/v1/fleet/probes", "").Body.Bytes(), &probes)
 		return len(probes) == 1 && probes[0].Status == "online" && probes[0].Heartbeat.Interface == "eth9"
 	})
+	if len(m.fleet.kick) != 1 {
+		t.Error("the first heartbeat did not ask for a fleet table sync")
+	}
 
 	// Global then probe scope: the probe overrides, the version grows.
 	if rec := adminDo(t, mux, "PUT", "/api/v1/fleet/config/global", `{"yaml":"detect:\n  rules: false\ncapture:\n  bpf: tcp\n","note":"g"}`); rec.Code != 200 {

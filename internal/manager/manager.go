@@ -216,6 +216,10 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request, name s
 		return
 	}
 	lp := m.liveLocked(name)
+	if lp.hb == nil || !lp.hb.StartedAt.Equal(hb.StartedAt) {
+		// The probe (re)started and has created or migrated its tables.
+		m.fleet.refresh()
+	}
 	lp.lastSeen, lp.remoteAddr, lp.hb = time.Now(), r.RemoteAddr, &hb
 	version := m.st.effective(name, m.fleet.database(name)).Version
 	m.mu.Unlock()
