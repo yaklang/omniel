@@ -32,7 +32,8 @@ totals split evenly across cores. Alerts currently go to the log
 
 Startup checks, each failing with the offending key: capture interface
 exists, `pcap.dir` and the eve checkpoint directory are writable,
-ClickHouse native and HTTP endpoints answer (tables are created if missing),
+ClickHouse native and HTTP endpoints answer (the schema is migrated, see
+[schema.md](schema.md#schema-changes)),
 `api.listen` is free, and the AF_PACKET rings open (`EPERM` means missing
 `CAP_NET_RAW`/`CAP_NET_ADMIN`, `EINVAL` a fanout ID conflict). Capture opens
 last because its rings fill immediately.
@@ -49,3 +50,69 @@ Run as an unprivileged user with `CAP_NET_RAW` (AF_PACKET) and
 `CAP_NET_ADMIN` (promiscuous mode); the unit grants them as ambient
 capabilities. For a manual run: `setcap cap_net_raw,cap_net_admin+ep omniel`
 (not on a `nosuid` mount).
+
+## Packages
+
+```
+VERSION=1.0.0 deploy/package.sh            # amd64 and arm64
+deploy/package.sh amd64                    # one architecture
+```
+
+Output in `dist/`, per architecture:
+
+- `omniel-VERSION-linux-ARCH.tar.gz`: `omniel`, `omniel.example.yaml`,
+  `omniel.service`, `install.sh`
+- `omniel_VERSION_ARCH.deb`
+
+Without `VERSION` the version is `0.0.0~gitYYYYMMDD.<commit>`. The build
+host needs Linux, Go, `dpkg-deb` and, for the other architecture, the GNU
+cross compiler (`gcc-aarch64-linux-gnu` on amd64). libpcap is linked
+statically from `github.com/yaklang/pcap`; the binary needs glibc 2.34 or
+newer (Debian 12, Ubuntu 22.04, RHEL 9). The web UI is embedded from the
+committed `web/dist`: rebuild it (`cd web && pnpm install && pnpm build`)
+before packaging if `web/src` changed.
+
+### Tarball
+
+```
+tar xzf omniel-VERSION-linux-amd64.tar.gz
+sudo omniel-VERSION-linux-amd64/install.sh
+```
+
+`install.sh` creates the system user `omniel`, `/etc/omniel` (0750,
+group omniel) and `/var/lib/omniel` (0700), installs
+`/usr/local/bin/omniel` with `cap_net_raw,cap_net_admin` file capabilities
+(when `setcap` exists) and `/etc/systemd/system/omniel.service`, and copies
+the example configuration to `/etc/omniel/omniel.example.yaml` and, only if
+absent, to `/etc/omniel/omniel.yaml`. Rerun it from a newer tarball to
+upgrade, then `systemctl restart omniel`.
+
+### Debian package
+
+```
+sudo apt install ./omniel_VERSION_amd64.deb
+```
+
+Installs `/usr/bin/omniel`, `/usr/lib/systemd/system/omniel.service` and
+`/etc/omniel/omniel.yaml` (a conffile: upgrades keep local edits). The
+post-install script creates the user and directories, sets the file
+capabilities and restarts the service if it was running. Removing the
+package stops and disables the service; `/var/lib/omniel` and the user
+stay.
+
+### First start
+
+Both leave the service stopped. Set `capture.interface` and the
+`clickhouse` keys in `/etc/omniel/omniel.yaml`, put a ClickHouse password in
+`/etc/omniel/env` (`OMNIEL_CLICKHOUSE_PASSWORD=...`, mode 0600), then
+`systemctl enable --now omniel` and check `journalctl -u omniel`. If
+`pcap.dir` is outside `/var/lib/omniel`, add it to `ReadWritePaths` with
+`systemctl edit omniel`.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pull requests and pushes to main:
+`go mod verify`, `go mod tidy -diff`, gofmt, `go vet`, `go test ./...` and
+the web build. The ClickHouse tests (`OMNIEL_CLICKHOUSE`,
+`OMNIEL_CLICKHOUSE_HTTP`) run in a separate job with a ClickHouse service
+container on pushes to main and manual runs (`workflow_dispatch`).

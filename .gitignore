@@ -6,3 +6,4 @@ go.work.sum
 !**/testdata/**/*.pcap
 !**/testdata/**/*.pcapng
 /data/
+/dist/
