@@ -155,3 +155,59 @@ Both leave the service stopped. Set `capture.interface` and the
 the web build. The ClickHouse tests (`OMNIEL_CLICKHOUSE`,
 `OMNIEL_CLICKHOUSE_HTTP`) run in a separate job with a ClickHouse service
 container on pushes to main and manual runs (`workflow_dispatch`).
+
+## End-to-end test
+
+`cmd/omniel-e2e` runs the whole product on one host and checks it through
+the API, in about a minute:
+
+```
+go build -o bin/ ./cmd/omniel ./cmd/omniel-manager ./cmd/omniel-e2e
+sudo bin/omniel-e2e -bin bin
+```
+
+It needs root (veth, AF_PACKET, tcpreplay), docker and `tcpreplay`, and
+creates, then removes: the ClickHouse container `omniel-e2e-ch` with its
+volumes, the veth pair `ome2ea`/`ome2eb` and the work directory
+`/tmp/omniel-e2e`. It listens on loopback ports 37000–37006. `-name`,
+`-veth`, `-ports`, `-fanout` and `-dir` move it out of the way of other
+runs; `-keep` leaves everything in place (logs, configs, PCAP stores, the
+container) for a look after a failure.
+
+The traffic is generated, not recorded (`traffic.go`): DNS (one name on the
+intel list, one overlong label), HTTP with Basic auth and to the intel
+address, TLS 1.3 on 443 and TLS 1.2 on 4444 (real handshakes), SSH (real
+handshake), FTP with a password, Modbus read and write, IEC 104, PostgreSQL,
+ICMP, ARP and DHCP. `go test ./cmd/omniel-e2e` replays it offline through
+the capture worker, schema mapper, built-in rules, intel matcher and asset
+collector, without root.
+
+Two scenarios, each starting omniel from `deploy/omniel.example.yaml` with
+only the host-specific keys changed (interface, paths, ports, short idle
+timeouts) plus a webhook channel to the tool, a local intel CSV and an
+eve.json holding one Suricata alert:
+
+- **standalone**: HTTPS and login, wrong password, viewer/analyst/admin
+  permissions on every route group, the `X-Requested-With` check, API
+  tokens; after the replay the live overview (active flows), every sample
+  flow in the flow list with its packet count and application protocol,
+  rows in seven protocol tables, alerts from four built-in rules, two
+  intel matches and Suricata, the flow detail, webhook notifications for
+  each, the asset inventory (services, ARP MAC, DHCP host name, ICS role,
+  external addresses left out), PCAP download of a flow (valid pcap with
+  exactly its packets, refused to viewers), the audit log, and a clean
+  stop on SIGTERM without logged errors;
+- **managed**: omniel-manager and one probe enrolling with the token and
+  CA pin, online with heartbeats; flows, protocols, alerts and the overview
+  through the manager; PCAP retrieval through the manager; a global
+  configuration with `capture.bpf`, `log.level` and a restart-only key,
+  applied without restart (version, `pending_restart`) and the filter in
+  effect on a second replay.
+
+Each check prints `ok` or `FAIL`; the exit status is 1 if any failed.
+`KNOWN` marks a check failing because of a known issue that does not fail
+the run. Currently: UDP and ICMP flows close only when another datagram
+reaches the same capture core (shark expires its datagram flow table on
+packet time), so on a quiet link they stay open past
+`capture.other_idle_timeout`; the tool then replays a few datagrams to move
+every core's clock on.

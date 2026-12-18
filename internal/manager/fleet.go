@@ -71,15 +71,25 @@ const fleetSync = time.Minute
 type fleet struct {
 	cfg    ClickHouseConfig
 	client *http.Client
+	kick   chan struct{}
 }
 
 func newFleet(cfg ClickHouseConfig) *fleet {
-	return &fleet{cfg: cfg, client: &http.Client{Timeout: 30 * time.Second}}
+	return &fleet{cfg: cfg, client: &http.Client{Timeout: 30 * time.Second}, kick: make(chan struct{}, 1)}
+}
+
+// refresh asks run to sync now instead of at the next tick.
+func (f *fleet) refresh() {
+	select {
+	case f.kick <- struct{}{}:
+	default:
+	}
 }
 
 func (f *fleet) database(probe string) string { return f.cfg.ProbePrefix + probe }
 
-// run creates and refreshes the Merge tables until ctx is done.
+// run creates and refreshes the Merge tables every fleetSync and on
+// refresh until ctx is done.
 func (f *fleet) run(ctx context.Context) {
 	t := time.NewTicker(fleetSync)
 	defer t.Stop()
@@ -96,6 +106,7 @@ func (f *fleet) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-f.kick:
 		}
 	}
 }

@@ -154,18 +154,19 @@ auth:
   # password once at that first start.
   initial_admin_password: ""
 
-manager:
-  # omniel-manager probe endpoint; empty (the default) runs standalone. See
-  # docs/manager.md. With a manager, its configuration is laid over this
-  # file (and the flags); this section always stays local.
-  url: https://manager.example.com:8443
-  name: sensor_a               # [a-z0-9_], default: host name
-  # Needed only for the first start, which enrolls: the token, or
-  # OMNIEL_ENROLL_TOKEN, and the CA fingerprint omniel-manager prints.
-  token: ""
-  ca_sha256: ""
-  state_dir: /var/lib/omniel/agent   # key, certificate, cached config
-  heartbeat: 10s
+# Optional omniel-manager enrollment. Without manager.url (the default) the
+# sensor runs standalone. See docs/manager.md. With a manager, its
+# configuration is laid over this file (and the flags); this section always
+# stays local.
+# manager:
+#   url: https://manager.example.com:8443
+#   name: sensor_a               # [a-z0-9_], default: host name
+#   # Needed only for the first start, which enrolls: the token, or
+#   # OMNIEL_ENROLL_TOKEN, and the CA fingerprint omniel-manager prints.
+#   token: ""
+#   ca_sha256: ""
+#   state_dir: /var/lib/omniel/agent   # key, certificate, cached config
+#   heartbeat: 10s
 
 assets:
   # Passive asset inventory: addresses with their MACs, host names, OS
