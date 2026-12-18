@@ -34,7 +34,7 @@ type Config struct {
 	BatchRows     int           // rows per table buffer before it is queued [50000]
 	FlushInterval time.Duration // longest a row waits in a core buffer [1s]
 	Writers       int           // concurrent inserts [2]
-	QueueBatches  int           // queued batches awaiting a writer [4*Writers]
+	QueueBatches  int           // queued batches awaiting a writer [one flush of every core: Cores*tables, at least 4*Writers]
 	MaxBlock      time.Duration // longest a core waits for queue space [10ms]
 	PairTimeout   time.Duration // how long a request waits for its response [1m]
 }
@@ -134,7 +134,7 @@ func withDefaults(c Config) Config {
 	def(&c.Cores, 1)
 	def(&c.BatchRows, 50000)
 	def(&c.Writers, 2)
-	def(&c.QueueBatches, 4*c.Writers)
+	def(&c.QueueBatches, max(4*c.Writers, c.Cores*len(schema.Tables)))
 	defDur(&c.FlushInterval, time.Second)
 	defDur(&c.MaxBlock, 10*time.Millisecond)
 	defDur(&c.PairTimeout, time.Minute)
@@ -261,10 +261,36 @@ func (s *Sink) flush(c *core, send func(batch)) {
 	c.oldest = time.Time{}
 }
 
+// writer inserts queued batches. Every core flushes all its tables at
+// once, so it merges whatever else is queued for the same table up to
+// BatchRows rows: when inserts are slow they grow instead of piling up.
 func (s *Sink) writer() {
 	defer s.wg.Done()
 	for b := range s.queue {
-		s.insert(b)
+		for _, b := range s.merge(b) {
+			s.insert(b)
+		}
+	}
+}
+
+func (s *Sink) merge(first batch) []batch {
+	out := []batch{first}
+	at := map[string]int{first.table: 0}
+	for {
+		select {
+		case b, ok := <-s.queue:
+			if !ok {
+				return out
+			}
+			if i, ok := at[b.table]; ok && len(out[i].rows)+len(b.rows) <= s.cfg.BatchRows {
+				out[i].rows = append(out[i].rows, b.rows...)
+				continue
+			}
+			at[b.table] = len(out)
+			out = append(out, b)
+		default:
+			return out
+		}
 	}
 }
 
