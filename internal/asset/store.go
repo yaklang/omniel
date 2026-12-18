@@ -169,8 +169,12 @@ func (f Filter) where(s *Store) (string, map[string]string, error) {
 		conds = append(conds, "notEmpty(ics)")
 	}
 	if f.Query != "" {
+		// A router matches on the identity of the devices behind it too.
+		key := "ip" + s.sourceColumn()
 		conds = append(conds, "(positionCaseInsensitive(replaceOne(IPv6NumToString(ip), '::ffff:', ''), {q:String}) > 0"+
-			" OR arrayExists(x -> positionCaseInsensitive(x, {q:String}) > 0, arrayConcat(hostnames, macs, identity)))")
+			" OR arrayExists(x -> positionCaseInsensitive(x, {q:String}) > 0, arrayConcat(hostnames, macs, identity))"+
+			" OR ("+key+") IN (SELECT "+key+" FROM "+s.db+".asset_subdevices FINAL"+
+			" WHERE arrayExists(x -> positionCaseInsensitive(x, {q:String}) > 0, identity)))")
 		params["q"] = f.Query
 	}
 	if len(conds) == 0 {

@@ -192,4 +192,10 @@ func TestStoreSubDevices(t *testing.T) {
 		sub.Device["vendor"] != "Acuity Brands Lighting, Inc." || d.SubDevices[1].MAC != "6c" || len(d.Claims) != 0 {
 		t.Fatalf("detail %+v", d)
 	}
+	// The router is found by the identity of a device behind it.
+	for q, want := range map[string]int{"nothing-like-this": 0, "sysc+mlx": 1} {
+		if page := handlerJSON[pageJSON](t, s.Store, "/api/v1/assets?q="+q); page.Total != want {
+			t.Errorf("q=%s: %d assets, want %d", q, page.Total, want)
+		}
+	}
 }
