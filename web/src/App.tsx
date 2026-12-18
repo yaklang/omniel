@@ -18,7 +18,7 @@ import type { HealthStatus } from './types';
 type Route =
   | { page: 'overview' }
   | { page: 'flows'; protocol?: string }
-  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' }
+  | { page: 'flow-detail'; communityId: string; probe?: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' }
   | { page: 'protocols' }
   | { page: 'alerts' }
   | { page: 'users' }
@@ -32,7 +32,7 @@ function parseLocation(): Route {
   const sp = new URLSearchParams(window.location.search);
   if (path === '/flows/detail') {
     const cid = sp.get('community_id') ?? '';
-    if (cid) return { page: 'flow-detail', communityId: cid };
+    if (cid) return { page: 'flow-detail', communityId: cid, probe: sp.get('probe') || undefined };
     return { page: 'flows' };
   }
   if (path === '/flows') {
@@ -63,7 +63,8 @@ function routeToUrl(r: Route): string {
     case 'flows':
       return r.protocol ? `/flows?protocol=${encodeURIComponent(r.protocol)}` : '/flows';
     case 'flow-detail':
-      return `/flows/detail?community_id=${encodeURIComponent(r.communityId)}`;
+      return `/flows/detail?community_id=${encodeURIComponent(r.communityId)}` +
+        (r.probe ? `&probe=${encodeURIComponent(r.probe)}` : '');
     case 'protocols':
       return '/protocols';
     case 'alerts':
@@ -108,13 +109,13 @@ export const App: React.FC = () => {
   }, []);
 
   const openFlow = useCallback(
-    (cid: string) => {
+    (cid: string, probe?: string) => {
       // Only the overview, flows, protocols and alerts pages open flows.
       const from =
         route.page === 'flow-detail'
           ? route.from
           : (route.page as 'overview' | 'flows' | 'protocols' | 'alerts');
-      navigate({ page: 'flow-detail', communityId: cid, from });
+      navigate({ page: 'flow-detail', communityId: cid, probe, from });
     },
     [navigate, route],
   );
@@ -234,17 +235,19 @@ export const App: React.FC = () => {
       <main className="main-area">
         {route.page === 'overview' && (
           <OverviewPage
+            manager={health?.backend === 'manager'}
             onOpenFlow={openFlow}
             onFilterProtocol={(proto) => navigate({ page: 'flows', protocol: proto })}
             onGoAlerts={() => navigate({ page: 'alerts' })}
           />
         )}
         {route.page === 'flows' && (
-          <FlowsPage initialProtocol={route.protocol} onOpenFlow={openFlow} />
+          <FlowsPage manager={health?.backend === 'manager'} initialProtocol={route.protocol} onOpenFlow={openFlow} />
         )}
         {route.page === 'flow-detail' && (
           <FlowDetailPage
             communityId={route.communityId}
+            probe={route.probe}
             onBack={() =>
               navigate(
                 route.from === 'alerts'

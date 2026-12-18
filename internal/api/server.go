@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,17 +210,7 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFlowDetail(w http.ResponseWriter, r *http.Request) {
-	cid := strings.TrimSpace(r.URL.Query().Get("community_id"))
-	if cid == "" {
-		writeError(w, http.StatusBadRequest, "community_id is required")
-		return
-	}
-	detail, err := s.store.GetFlow(r.Context(), cid)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, detail)
+	s.flowDetail(w, r, r.URL.Query().Get("community_id"))
 }
 
 func (s *Server) handleFlowDetailByPath(w http.ResponseWriter, r *http.Request) {
@@ -229,12 +220,29 @@ func (s *Server) handleFlowDetailByPath(w http.ResponseWriter, r *http.Request) 
 	if decoded, err := url.PathUnescape(raw); err == nil {
 		raw = decoded
 	}
-	cid := strings.TrimSpace(raw)
+	s.flowDetail(w, r, raw)
+}
+
+func (s *Server) flowDetail(w http.ResponseWriter, r *http.Request, id string) {
+	cid := strings.TrimSpace(id)
 	if cid == "" {
 		writeError(w, http.StatusBadRequest, "community_id is required")
 		return
 	}
-	detail, err := s.store.GetFlow(r.Context(), cid)
+	var detail *FlowDetail
+	var err error
+	if probe := r.URL.Query().Get("probe"); probe != "" {
+		store, ok := s.store.(interface {
+			GetFlowOnProbe(context.Context, string, string) (*FlowDetail, error)
+		})
+		if !ok {
+			writeStoreError(w, ErrInvalidQuery)
+			return
+		}
+		detail, err = store.GetFlowOnProbe(r.Context(), cid, probe)
+	} else {
+		detail, err = s.store.GetFlow(r.Context(), cid)
+	}
 	if err != nil {
 		writeStoreError(w, err)
 		return

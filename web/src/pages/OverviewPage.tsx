@@ -13,7 +13,8 @@ import {
 import type { Overview } from '../types';
 
 interface OverviewPageProps {
-  onOpenFlow: (cid: string) => void;
+  manager: boolean;
+  onOpenFlow: (cid: string, probe?: string) => void;
   onFilterProtocol: (proto: string) => void;
   onGoAlerts: () => void;
 }
@@ -21,6 +22,7 @@ interface OverviewPageProps {
 const WINDOWS = ['15m', '1h', '6h', '24h'] as const;
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
+  manager,
   onOpenFlow,
   onFilterProtocol,
   onGoAlerts,
@@ -263,6 +265,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   <thead>
                     <tr>
                       <th>协议</th>
+                      {manager && <th>探针</th>}
                       <th>会话端点</th>
                       <th>流量</th>
                       <th>PCAP</th>
@@ -271,22 +274,23 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   <tbody>
                     {data.top_flows.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="empty-inline">
+                        <td colSpan={manager ? 5 : 4} className="empty-inline">
                           暂无会话
                         </td>
                       </tr>
                     ) : (
                       data.top_flows.map((fl) => (
                         <tr
-                          key={fl.community_id}
+                          key={`${fl.probe}/${fl.community_id}/${fl.first_seen_ns}`}
                           className="clickable"
-                          onClick={() => onOpenFlow(fl.community_id)}
+                          onClick={() => onOpenFlow(fl.community_id, fl.probe)}
                         >
                           <td>
                             <span className="badge badge-proto">
                               {fl.application_protocol || fl.transport}
                             </span>
                           </td>
+                          {manager && <td className="mono">{fl.probe}</td>}
                           <td className="mono" style={{ whiteSpace: 'nowrap' }}>
                             {fl.src_ip}:{fl.src_port} → {fl.dst_ip}:{fl.dst_port}
                           </td>

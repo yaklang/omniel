@@ -115,6 +115,9 @@ func (r *ring) wait(timeout int) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("poll: %w", err)
 		}
+		if events := fds[0].Revents; events&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			return false, fmt.Errorf("poll: ring error (revents=%#x)", events)
+		}
 		if n == 0 {
 			return false, nil
 		}

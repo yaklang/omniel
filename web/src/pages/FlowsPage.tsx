@@ -13,7 +13,8 @@ import type { Flow, PageResult } from '../types';
 
 interface FlowsPageProps {
   initialProtocol?: string;
-  onOpenFlow: (cid: string) => void;
+  manager: boolean;
+  onOpenFlow: (cid: string, probe?: string) => void;
 }
 
 const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb2', 'mysql', 'redis', 'quic', 'grpc', 'rdp', 'ntp', 'icmp'];
@@ -25,7 +26,7 @@ const TIME_PRESETS = [
   { label: '近 24h', ms: 24 * 60 * 60 * 1000 },
 ];
 
-export const FlowsPage: React.FC<FlowsPageProps> = ({ initialProtocol = '', onOpenFlow }) => {
+export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol = '', onOpenFlow }) => {
   const [ip, setIp] = useState('');
   const [port, setPort] = useState('');
   const [protocol, setProtocol] = useState(initialProtocol);
@@ -210,6 +211,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ initialProtocol = '', onOp
             <thead>
               <tr>
                 <th>最近时间 (UTC)</th>
+                {manager && <th>探针</th>}
                 <th>协议</th>
                 <th>源 → 目的</th>
                 <th>双向流量</th>
@@ -222,7 +224,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ initialProtocol = '', onOp
             <tbody>
               {!data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="empty-inline">
+                  <td colSpan={manager ? 9 : 8} className="empty-inline">
                     {loading ? '正在查询会话…' : '没有匹配当前条件的会话'}
                   </td>
                 </tr>
@@ -231,13 +233,14 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ initialProtocol = '', onOp
                   const flags = formatTCPFlags((fl.tcp_flags_c2s ?? 0) | (fl.tcp_flags_s2c ?? 0));
                   return (
                     <tr
-                      key={fl.community_id}
+                      key={`${fl.probe}/${fl.community_id}/${fl.first_seen_ns}`}
                       className="clickable"
-                      onClick={() => onOpenFlow(fl.community_id)}
+                      onClick={() => onOpenFlow(fl.community_id, fl.probe)}
                     >
                       <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
                         {formatTimeNs(fl.last_seen_ns).replace(' UTC', '')}
                       </td>
+                      {manager && <td className="mono">{fl.probe}</td>}
                       <td style={{ whiteSpace: 'nowrap' }}>
                         <span className="badge badge-proto" style={{ marginRight: 5 }}>
                           {fl.application_protocol || fl.transport}
@@ -302,7 +305,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ initialProtocol = '', onOp
                             className="btn-ghost-xs"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onOpenFlow(fl.community_id);
+                              onOpenFlow(fl.community_id, fl.probe);
                             }}
                           >
                             详情

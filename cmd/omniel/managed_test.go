@@ -29,7 +29,7 @@ func TestManagedOverlay(t *testing.T) {
 		t.Fatalf("diff = %v, want %v", got, want)
 	}
 
-	for _, doc := range []string{"manager:\n  url: https://evil:1\n", "capture:\n  nosuch: 1\n", "capture:\n  cores: 0\n"} {
+	for _, doc := range []string{"manager:\n  url: https://evil:1\n", "capture:\n  nosuch: 1\n", "capture:\n  cores: 0\n", "log: {format: bad}"} {
 		if _, err := overlay(base, agent.ManagedConfig{YAML: doc}); err == nil {
 			t.Errorf("overlay accepted %q", doc)
 		}
@@ -57,5 +57,17 @@ func TestManagedApplyHotKeys(t *testing.T) {
 	pending, err = m.Apply(agent.ManagedConfig{Version: 3, YAML: "detect:\n  rules: false\n"})
 	if err != nil || len(pending) != 0 || logLevel.Level().String() != "INFO" {
 		t.Errorf("pending = %v, %v, level %v", pending, err, logLevel.Level())
+	}
+}
+
+func TestRejectedConfigKeepsRules(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	n := &node{rules: &ruleSwitch{}}
+	n.rules.on.Store(true)
+	m := &managed{base: base, run: base, n: n}
+	_, err := m.Apply(agent.ManagedConfig{YAML: "detect: {rules: false}\nlog: {level: invalid}\n"})
+	if err == nil || !n.rules.on.Load() || !m.run.Detect.Rules {
+		t.Fatalf("rules after rejection: %v, %v", n.rules.on.Load(), err)
 	}
 }

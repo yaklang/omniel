@@ -88,6 +88,12 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		return m, cfg, nil
 	}
 	eff, err := overlay(cfg, mc)
+	if err == nil && eff.Log != cfg.Log {
+		var log *slog.Logger
+		if log, err = newLogger(eff.Log); err == nil {
+			slog.SetDefault(log)
+		}
+	}
 	ag.Applied(mc, nil, err)
 	if err != nil {
 		slog.Error("managed config rejected, starting with the local config", "version", mc.Version, "err", err)
@@ -109,6 +115,10 @@ func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
 	}
 	if c.Manager != base.Manager {
 		return base, errors.New("the manager section cannot be managed")
+	}
+	// Validate before any hot key can change the running probe.
+	if _, err := c.Log.parseLevel(); err != nil {
+		return base, err
 	}
 	return c, c.validate()
 }

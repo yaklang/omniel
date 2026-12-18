@@ -14,10 +14,11 @@ import type { FlowDetail } from '../types';
 
 interface FlowDetailPageProps {
   communityId: string;
+  probe?: string;
   onBack: () => void;
 }
 
-export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, onBack }) => {
+export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, probe, onBack }) => {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -27,14 +28,14 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, onB
     const ac = new AbortController();
     setLoading(true);
     setErr(null);
-    fetchFlowDetail(communityId, ac.signal)
+    fetchFlowDetail(communityId, probe, ac.signal)
       .then((res) => setDetail(res))
       .catch((e: Error) => {
         if (e.name !== 'AbortError') setErr(e.message);
       })
       .finally(() => setLoading(false));
     return () => ac.abort();
-  }, [communityId]);
+  }, [communityId, probe]);
 
   const handleCopyCid = () => {
     navigator.clipboard?.writeText(communityId);
@@ -96,6 +97,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, onB
       <section className="detail-hero">
         <div className="detail-tuple">
           <div className="tuple-flow mono">
+            {flow.probe && <span className="badge badge-trans">探针 {flow.probe}</span>}
             <span className="badge badge-proto">{flow.application_protocol || flow.transport}</span>
             <span className="badge badge-trans">{flow.transport}</span>
             <span>
@@ -207,7 +209,8 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, onB
               <div key={pl.id} className="event-card">
                 <div className="event-card-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="badge badge-proto">{pl.protocol}</span>
+                    {flow.probe && <span className="badge badge-trans">探针 {flow.probe}</span>}
+            <span className="badge badge-proto">{pl.protocol}</span>
                     <span className="mono">{pl.summary}</span>
                   </div>
                   <span className="mono text-muted">

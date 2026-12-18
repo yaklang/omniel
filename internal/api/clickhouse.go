@@ -26,6 +26,7 @@ type ClickHouseSchema struct {
 	Database    string
 	ConnTable   string
 	AlertsTable string
+	ProbePrefix string // set only for fleet Merge tables
 }
 
 // DefaultClickHouseSchema returns the sink's table layout under database "omniel".
@@ -138,37 +139,49 @@ func (s *ClickHouseStore) QueryFlows(ctx context.Context, f FlowFilter) (PageRes
 	params["offset"] = strconv.Itoa((page - 1) * pageSize)
 	var raw []chFlowRow
 	err = s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s LIMIT {limit:UInt32} OFFSET {offset:UInt32} FORMAT JSONEachRow",
-		connColumns, conn, where, flowOrderClause(f.SortBy, f.SortOrder)), params, &raw)
+		s.connColumns(), conn, where, flowOrderClause(f.SortBy, f.SortOrder)), params, &raw)
 	if err != nil {
 		return PageResult[Flow]{}, err
 	}
 	items := make([]Flow, len(raw))
 	for i, r := range raw {
-		items[i] = r.toFlow()
+		items[i] = r.toFlow(s.schema.ProbePrefix)
 	}
 	return PageResult[Flow]{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
 // GetFlow loads a single session by Community ID along with its protocol logs and alerts.
 func (s *ClickHouseStore) GetFlow(ctx context.Context, communityID string) (*FlowDetail, error) {
-	if communityID == "" {
+	return s.GetFlowOnProbe(ctx, communityID, "")
+}
+
+// GetFlowOnProbe selects the latest matching flow, optionally on a specific probe.
+func (s *ClickHouseStore) GetFlowOnProbe(ctx context.Context, communityID, probe string) (*FlowDetail, error) {
+	if communityID == "" || (probe != "" && s.schema.ProbePrefix == "") {
 		return nil, ErrInvalidQuery
 	}
+	var w where
+	w.add("community_id = {cid:String}", "cid", communityID)
+	if probe != "" {
+		w.probe(s.schema.ProbePrefix + probe)
+	}
+	filter, params, _ := w.build()
 	var rows []chFlowRow
-	err := s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s WHERE community_id = {cid:String} ORDER BY %s DESC LIMIT 1 FORMAT JSONEachRow",
-		connColumns, s.schema.table(s.schema.ConnTable), lastSeenExpr), map[string]string{"cid": communityID}, &rows)
+	err := s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s DESC LIMIT 1 FORMAT JSONEachRow",
+		s.connColumns(), s.schema.table(s.schema.ConnTable), filter, lastSeenExpr), params, &rows)
 	if err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
 		return nil, ErrNotFound
 	}
-	flow := rows[0].toFlow()
-	protos, err := s.QueryProtocols(ctx, ProtocolFilter{CommunityID: communityID, Page: 1, PageSize: 200})
+	flow := rows[0].toFlow(s.schema.ProbePrefix)
+	db := rows[0].ProbeDB
+	protos, err := s.QueryProtocols(ctx, ProtocolFilter{CommunityID: communityID, probeDB: db, Page: 1, PageSize: 200})
 	if err != nil {
 		return nil, err
 	}
-	alerts, err := s.QueryAlerts(ctx, AlertFilter{CommunityID: communityID, Page: 1, PageSize: 200})
+	alerts, err := s.QueryAlerts(ctx, AlertFilter{CommunityID: communityID, probeDB: db, Page: 1, PageSize: 200})
 	if err != nil {
 		return nil, err
 	}
@@ -375,6 +388,13 @@ const (
 	orig_pkts, resp_pkts, orig_bytes, resp_bytes, orig_flags, resp_flags, close_reason, app_proto`
 )
 
+func (s *ClickHouseStore) connColumns() string {
+	if s.schema.ProbePrefix == "" {
+		return connColumns
+	}
+	return connColumns + ", _database"
+}
+
 // where collects AND-ed conditions with their parameters.
 type where struct {
 	conds  []string
@@ -387,6 +407,12 @@ func (w *where) add(cond, name, value string) {
 		w.params = map[string]string{}
 	}
 	w.params[name] = value
+}
+
+func (w *where) probe(db string) {
+	if db != "" {
+		w.add("_database = {probe_db:String}", "probe_db", db)
+	}
 }
 
 // ip adds an endpoint condition; addresses are matched as stored (IPv6,
@@ -474,6 +500,7 @@ func endpoints(w *where, ip, src, dst string) error {
 func buildProtocolWhere(f ProtocolFilter) (string, map[string]string, error) {
 	var w where
 	w.time(f.StartNs, f.EndNs)
+	w.probe(f.probeDB)
 	if f.CommunityID != "" {
 		w.add("community_id = {cid:String}", "cid", f.CommunityID)
 	}
@@ -489,6 +516,7 @@ func buildProtocolWhere(f ProtocolFilter) (string, map[string]string, error) {
 func buildAlertWhere(f AlertFilter) (string, map[string]string, error) {
 	var w where
 	w.time(f.StartNs, f.EndNs)
+	w.probe(f.probeDB)
 	if f.Severity != "" {
 		n := severityNum(f.Severity)
 		if n == 0 {
@@ -659,6 +687,7 @@ func (f *flexUint64) UnmarshalJSON(b []byte) error {
 }
 
 type chFlowRow struct {
+	ProbeDB     string     `json:"_database"`
 	CommunityID string     `json:"community_id"`
 	Transport   string     `json:"transport"`
 	SrcIP       string     `json:"src_addr"`
@@ -678,8 +707,9 @@ type chFlowRow struct {
 	AppProto    string     `json:"app_proto"`
 }
 
-func (r chFlowRow) toFlow() Flow {
+func (r chFlowRow) toFlow(prefix string) Flow {
 	return Flow{
+		Probe:               strings.TrimPrefix(r.ProbeDB, prefix),
 		CommunityID:         r.CommunityID,
 		Transport:           r.Transport,
 		SrcIP:               hostIP(r.SrcIP),

@@ -183,43 +183,72 @@ func cleartextCredentials(e *Event) (string, bool) {
 }
 
 var (
-	modbusWrites = map[byte]string{5: "write coil", 6: "write register", 15: "write coils", 16: "write registers", 22: "mask write register", 23: "read/write registers"}
-	s7Controls   = map[byte]string{0x05: "write var", 0x1a: "request download", 0x1b: "download block", 0x1c: "download ended", 0x28: "PI service", 0x29: "PLC stop"}
+	modbusWrites = map[int64]string{5: "write coil", 6: "write register", 15: "write coils", 16: "write registers", 22: "mask write register", 23: "read/write registers"}
+	s7Controls   = map[int64]string{0x05: "write var", 0x1a: "request download", 0x1b: "download block", 0x1c: "download ended", 0x28: "PI service", 0x29: "PLC stop"}
 	dnp3Controls = map[string]string{"WRITE": "write", "FC 3": "select", "FC 4": "operate", "FC 5": "direct operate", "FC 6": "direct operate no ack", "FC 13": "cold restart", "FC 14": "warm restart", "FC 18": "stop application"}
 )
 
 func icsWrite(e *Event) (string, bool) {
-	raw := e.Raw
+	// Session has the reassembled application fields. VisitFields alone
+	// exposes only the wire envelope for these protocols.
+	s := e.Session
 	switch e.Protocol {
 	case "modbus":
-		// MBAP header, then the function code. Responses echo the code, so
-		// only requests towards the server port count.
-		if len(raw) < 8 || endpointPort(e.Destination) != 502 {
-			return "", false
+		if len(s) == 0 && endpointPort(e.Destination) == 502 {
+			// Shark recognizes FC 22/23 only in the MBAP field tree on
+			// established connections. Without Role, keep the port check.
+			return e.Visit(func(f map[string]any) (string, bool) {
+				fc, _ := num(f["Function Code"])
+				if fc != 22 && fc != 23 {
+					return "", false
+				}
+				return modbusWrite(f)
+			})
 		}
-		if op, ok := modbusWrites[raw[7]]; ok {
-			return fmt.Sprintf("modbus unit=%d fc=%d %s", raw[6], raw[7], op), true
+		// A capture starting with a single-write echo looks like a
+		// request to shark until it learns the client direction.
+		if s["Role"] == "request" && s["Exception"] != true && endpointPort(e.Source) != 502 {
+			return modbusWrite(s)
 		}
 	case "s7comm":
-		// TPKT, COTP, then the S7 header; a job carries the function at 10.
-		if len(raw) < 5 || raw[0] != 3 {
-			return "", false
-		}
-		s7 := raw[min(len(raw), 5+int(raw[4])):]
-		if len(s7) < 11 || s7[0] != 0x32 || s7[1] != 1 {
-			return "", false
-		}
-		if op, ok := s7Controls[s7[10]]; ok {
+		kind, _ := num(s["ROSCTR"])
+		fn, _ := num(s["Function"])
+		if op, ok := s7Controls[fn]; kind == 1 && ok {
 			return "s7comm " + op, true
 		}
 	case "dnp3":
-		return e.Visit(func(f map[string]any) (string, bool) {
-			fn, _ := f["Function"].(string)
-			op, ok := dnp3Controls[fn]
-			return "dnp3 " + op, ok
-		})
+		if len(s) == 0 {
+			return e.Visit(dnp3Write)
+		}
+		return dnp3Write(s)
 	}
 	return "", false
+}
+
+func modbusWrite(f map[string]any) (string, bool) {
+	fc, _ := num(f["Function Code"])
+	op, ok := modbusWrites[fc]
+	if !ok {
+		return "", false
+	}
+	unit, _ := num(f["Unit ID"])
+	detail := fmt.Sprintf("modbus unit=%d fc=%d %s", unit, fc, op)
+	if addr, ok := num(f["Address"]); ok {
+		detail += fmt.Sprintf(" address=%d", addr)
+	}
+	if quantity, ok := num(f["Quantity"]); ok {
+		detail += fmt.Sprintf(" quantity=%d", quantity)
+	}
+	return detail, true
+}
+
+func dnp3Write(f map[string]any) (string, bool) {
+	fn, _ := f["Function"].(string)
+	op, ok := dnp3Controls[fn]
+	if !ok || f["Role"] != nil && f["Role"] != "request" {
+		return "", false
+	}
+	return "dnp3 " + op, true
 }
 
 func largeUpload(f *pipeline.FlowRecord) (string, bool) {

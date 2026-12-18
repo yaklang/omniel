@@ -112,6 +112,8 @@ func interfaceLink(name string) (layers.LinkType, error) {
 // Run captures until ctx is done, then flushes every analyzer and releases
 // the rings. Sinks are not closed. The Engine cannot be reused.
 func (e *Engine) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	errs := make([]error, len(e.rings))
 	var wg sync.WaitGroup
 	for i := range e.rings {
@@ -119,6 +121,9 @@ func (e *Engine) Run(ctx context.Context) error {
 		go func(i int) {
 			defer wg.Done()
 			errs[i] = runCore(ctx, e.rings[i], e.workers[i])
+			if errs[i] != nil {
+				cancel()
+			}
 		}(i)
 	}
 	wg.Wait()

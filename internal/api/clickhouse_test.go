@@ -68,7 +68,7 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if flows.Total != 1 || flows.Items[0].SrcIP != "127.0.0.1" || flows.Items[0].TotalBytes != 3900 ||
+	if flows.Total != 1 || flows.Items[0].Probe != "" || flows.Items[0].SrcIP != "127.0.0.1" || flows.Items[0].TotalBytes != 3900 ||
 		flows.Items[0].LastSeenNs != flow.LastSeenNs || flows.Items[0].DurationNs != 10e9 {
 		t.Fatalf("flows %+v", flows)
 	}
@@ -81,7 +81,7 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 		detail.Protocols[0].Summary == "" || detail.Protocols[0].ID == "" || detail.Protocols[0].DstIP != "127.0.0.1" {
 		t.Fatalf("protocols %+v", detail.Protocols)
 	}
-	if detail.Flow.AlertCount != 1 || detail.Alerts[0].Detail != "port 18443" || detail.Alerts[0].Severity != SeverityLow {
+	if detail.Flow.Probe != "" || detail.Flow.AlertCount != 1 || detail.Alerts[0].Detail != "port 18443" || detail.Alerts[0].Severity != SeverityLow {
 		t.Fatalf("alerts %+v", detail.Alerts)
 	}
 	if _, err := store.GetFlow(ctx, "1:missing"); err != ErrNotFound {

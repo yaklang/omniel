@@ -110,6 +110,8 @@ func TestCleartextCredentials(t *testing.T) {
 	}
 }
 
+// The single register write is from shark's ics-01-modbus.pcapng.
+// S7 stop and DNP3 messages are from ndpi-s7comm.pcap and ndpi-dnp3.pcap.
 func TestICSWrite(t *testing.T) {
 	cr := unhex("0300001611e00000000100c0010ac1020100c2020102")
 	cc := unhex("0300001611d00001000100c0010ac1020100c2020102")
@@ -117,14 +119,29 @@ func TestICSWrite(t *testing.T) {
 	ack := unhex("0300001b02f080320300000001000800000000f0000001000100f0")
 	write := unhex("0300002502f080320100000002000e00060501120a10020001000184000000000400100102")
 	read := unhex("0300001f02f080320100000003000e00000401120a10020001000184000000")
+	stop := unhex("0300002102f080320100001c000010000029000000000009505f50524f4752414d")
+	stopped := unhex("0300001402f080320300001c00000100000029")
+	multi := unhex("00030000000b0110000000020400010002")
+	readRegs := unhex("000100000006010300010001")
 	for _, c := range []struct {
 		name   string
 		port   uint16
 		msgs   []msg
 		detail string
 	}{
-		{"modbus write", 502, []msg{{0, unhex("000100000006010600010003")}, {1, unhex("000100000006010600010003")}}, "modbus unit=1 fc=6 write register"},
+		{"modbus write", 502, []msg{{0, unhex("00020000000601060064002a")}, {1, unhex("00020000000601060064002a")}}, "modbus unit=1 fc=6 write register address=100"},
+		{"modbus echo only", 502, []msg{{1, unhex("00020000000601060064002a")}}, ""},
 		{"modbus read", 502, []msg{{0, unhex("000200000006010300000002")}, {1, unhex("00020000000701030400010002")}}, ""},
+		{"modbus off port", 1502, []msg{{0, multi}, {1, unhex("000300000006011000000002")}}, "modbus unit=1 fc=16 write registers address=0 quantity=2"},
+		{"modbus mask", 502, []msg{{0, readRegs}, {0, unhex("0002000000080116000100fffe00")}}, "modbus unit=1 fc=22 mask write register"},
+		{"modbus read/write", 502, []msg{{0, readRegs}, {0, unhex("00030000000d01170001000100020001020003")}}, "modbus unit=1 fc=23 read/write registers"},
+		{"modbus exception", 502, []msg{{0, readRegs}, {1, unhex("000100000003018302")}}, ""},
+		{"s7 stop", 102, []msg{{0, cr}, {1, cc}, {0, setup}, {1, ack}, {0, stop}, {1, stopped}}, "s7comm PLC stop"},
+		{"s7 fragmented", 102, []msg{{0, cr}, {1, cc}, {0, setup}, {1, ack},
+			{0, unhex("0300000f02f000") + write[7:15]}, {0, unhex("0300001d02f080") + write[15:]}}, "s7comm write var"},
+		{"dnp3 write", 20000, []msg{{0, unhex("056412c4040003001e7cc1c10232010701ebe45a87ff002801")}, {1, unhex("05640a44030004007caee7c18100003bdb")}}, "dnp3 write"},
+		{"dnp3 restart", 20000, []msg{{0, unhex("056408c404000300b4b8cdc30daf84")}}, "dnp3 cold restart"},
+		{"dnp3 read", 20000, []msg{{0, unhex("05640bc404000300e42bc1c20102000678a6")}}, ""},
 		{"s7 write", 102, []msg{{0, cr}, {1, cc}, {0, setup}, {1, ack}, {0, write}}, "s7comm write var"},
 		{"s7 read", 102, []msg{{0, cr}, {1, cc}, {0, setup}, {1, ack}, {0, read}}, ""},
 	} {

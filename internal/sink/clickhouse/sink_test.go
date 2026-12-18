@@ -129,3 +129,9 @@ func TestWriterMergesQueuedBatches(t *testing.T) {
 		t.Fatalf("%d batches left in the queue", len(s.queue))
 	}
 }
+
+func TestShortFlushInterval(t *testing.T) {
+	s := &Sink{cfg: Config{FlushInterval: time.Nanosecond}, stop: make(chan struct{}), idle: make(chan struct{})}
+	close(s.stop)
+	s.ticker()
+}

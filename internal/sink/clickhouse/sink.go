@@ -228,7 +228,7 @@ func (s *Sink) enqueue(b batch) {
 // ticker flushes buffers older than FlushInterval and expires open rows of
 // idle cores.
 func (s *Sink) ticker() {
-	t := time.NewTicker(s.cfg.FlushInterval / 4)
+	t := time.NewTicker(max(time.Nanosecond, s.cfg.FlushInterval/4))
 	defer t.Stop()
 	defer close(s.idle)
 	for {
