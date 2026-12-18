@@ -1,0 +1,386 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { IconSearch } from '../components/Icons';
+import { formatBytes, formatNumber, formatTimeNs } from '../format';
+
+// Served by internal/asset (GET /api/v1/assets, /api/v1/assets/detail).
+export interface AssetService {
+  transport: string;
+  port: number;
+  protocols: string[];
+  software: string[];
+  first_seen_ns: number;
+  last_seen_ns: number;
+  flows: number;
+}
+
+export interface Asset {
+  ip: string;
+  hostnames: string[];
+  macs: string[];
+  os: string;
+  os_hints: string[];
+  ics: string[];
+  vlans: number[];
+  first_seen_ns: number;
+  last_seen_ns: number;
+  flows: number;
+  packets_out: number;
+  packets_in: number;
+  bytes_out: number;
+  bytes_in: number;
+  services: AssetService[];
+}
+
+interface AssetPage {
+  items: Asset[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { signal });
+  const body = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body;
+}
+
+export const IconAssets: React.FC<{ size?: number }> = ({ size = 16 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.8}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <rect x="3" y="4" width="18" height="12" rx="2" />
+    <path d="M8 20h8M12 16v4" />
+  </svg>
+);
+
+const PAGE_SIZE = 25;
+
+function serviceLabel(s: AssetService): string {
+  const proto = s.protocols.join(',');
+  return `${s.transport}/${s.port}${proto ? ` ${proto}` : ''}`;
+}
+
+export const AssetsPage: React.FC = () => {
+  const [net, setNet] = useState('');
+  const [service, setService] = useState('');
+  const [ics, setIcs] = useState(false);
+  const [q, setQ] = useState('');
+  const [page, setPage] = useState(1);
+  const [filter, setFilter] = useState({ net: '', service: '', q: '' });
+
+  const [data, setData] = useState<AssetPage | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Asset | null>(null);
+
+  const load = useCallback(
+    (signal?: AbortSignal) => {
+      setLoading(true);
+      setErr(null);
+      const sp = new URLSearchParams();
+      if (filter.net) sp.set('net', filter.net);
+      if (filter.service) sp.set('service', filter.service);
+      if (filter.q) sp.set('q', filter.q);
+      if (ics) sp.set('ics', '1');
+      sp.set('page', String(page));
+      sp.set('page_size', String(PAGE_SIZE));
+      getJSON<AssetPage>(`/api/v1/assets?${sp}`, signal)
+        .then(setData)
+        .catch((e: Error) => {
+          if (e.name !== 'AbortError') setErr(e.message);
+        })
+        .finally(() => setLoading(false));
+    },
+    [filter, ics, page],
+  );
+
+  useEffect(() => {
+    const ac = new AbortController();
+    load(ac.signal);
+    return () => ac.abort();
+  }, [load]);
+
+  const openAsset = (ip: string) => {
+    getJSON<Asset>(`/api/v1/assets/detail?ip=${encodeURIComponent(ip)}`)
+      .then((a) => {
+        setSelected(a);
+        window.scrollTo(0, 0);
+      })
+      .catch((e: Error) => setErr(e.message));
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setPage(1);
+    setFilter({ net: net.trim(), service: service.trim(), q: q.trim() });
+  };
+
+  const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">资产清单</h1>
+          <p className="page-sub">
+            从流量被动识别的主机：MAC、主机名、操作系统线索、开放服务与工控设备角色
+          </p>
+        </div>
+      </div>
+
+      {selected && <AssetDetail asset={selected} onClose={() => setSelected(null)} />}
+
+      <form className="filter-bar" onSubmit={handleSubmit}>
+        <input
+          className="input input-md mono"
+          placeholder="网段，如 10.0.0.0/8"
+          value={net}
+          onChange={(e) => setNet(e.target.value)}
+        />
+        <input
+          className="input input-md mono"
+          placeholder="服务：端口或协议"
+          value={service}
+          onChange={(e) => setService(e.target.value)}
+        />
+        <input
+          className="input input-lg"
+          placeholder="搜索 IP、主机名或 MAC"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+          <input
+            type="checkbox"
+            checked={ics}
+            onChange={(e) => {
+              setIcs(e.target.checked);
+              setPage(1);
+            }}
+          />
+          仅工控
+        </label>
+        <button type="submit" className="btn btn-primary" disabled={loading}>
+          <IconSearch size={14} />
+          <span>筛选</span>
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setNet('');
+            setService('');
+            setQ('');
+            setIcs(false);
+            setPage(1);
+            setFilter({ net: '', service: '', q: '' });
+          }}
+        >
+          重置
+        </button>
+      </form>
+
+      {err && <div className="error-banner">加载资产失败：{err}</div>}
+
+      <section className="panel">
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>IP</th>
+                <th>主机名 / MAC</th>
+                <th>操作系统</th>
+                <th>开放服务</th>
+                <th>工控</th>
+                <th>最后出现 (UTC)</th>
+                <th>会话 / 流量</th>
+              </tr>
+            </thead>
+            <tbody>
+              {!data || data.items.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="empty-inline">
+                    {loading ? '正在加载资产…' : '暂无匹配资产'}
+                  </td>
+                </tr>
+              ) : (
+                data.items.map((a) => (
+                  <tr key={a.ip} className="clickable" onClick={() => openAsset(a.ip)}>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                      {a.ip}
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 500 }}>{a.hostnames.join(', ') || '—'}</div>
+                      <div className="mono text-muted" style={{ fontSize: 11 }}>
+                        {a.macs.join(', ')}
+                      </div>
+                    </td>
+                    <td>{a.os || <span className="text-muted">—</span>}</td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        {a.services.slice(0, 6).map((s) => (
+                          <span key={`${s.transport}/${s.port}`} className="badge badge-trans">
+                            {serviceLabel(s)}
+                          </span>
+                        ))}
+                        {a.services.length > 6 && (
+                          <span className="text-muted">+{a.services.length - 6}</span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      {a.ics.length > 0 ? (
+                        <span className="badge badge-proto" title={a.ics.join('\n')}>
+                          {a.ics[0]}
+                          {a.ics.length > 1 ? ` +${a.ics.length - 1}` : ''}
+                        </span>
+                      ) : (
+                        <span className="text-muted">—</span>
+                      )}
+                    </td>
+                    <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                      {formatTimeNs(a.last_seen_ns, true).replace(' UTC', '')}
+                    </td>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                      {formatNumber(a.flows)} · {formatBytes(a.bytes_out + a.bytes_in)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="pager">
+          <span>
+            共 <strong className="mono">{data?.total ?? 0}</strong> 个资产 · 第{' '}
+            <strong className="mono">{page}</strong> / {totalPages} 页
+          </span>
+          <div className="pager-controls">
+            <button type="button" className="btn" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+              上一页
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+      </section>
+    </>
+  );
+};
+
+const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a, onClose }) => (
+  <section className="detail-hero" style={{ marginBottom: 12 }}>
+    <div className="detail-tuple">
+      <div className="tuple-flow mono">
+        <span>{a.ip}</span>
+        {a.hostnames.map((h) => (
+          <span key={h} className="badge badge-proto">
+            {h}
+          </span>
+        ))}
+        {a.vlans.map((v) => (
+          <span key={v} className="badge badge-trans">
+            VLAN {v}
+          </span>
+        ))}
+      </div>
+      <button type="button" className="btn" onClick={onClose}>
+        关闭
+      </button>
+    </div>
+
+    <div className="meta-grid">
+      <div className="meta-cell">
+        <span className="meta-k">首次出现 (UTC)</span>
+        <span className="meta-v mono">{formatTimeNs(a.first_seen_ns, true)}</span>
+      </div>
+      <div className="meta-cell">
+        <span className="meta-k">最后出现 (UTC)</span>
+        <span className="meta-v mono">{formatTimeNs(a.last_seen_ns, true)}</span>
+      </div>
+      <div className="meta-cell">
+        <span className="meta-k">MAC</span>
+        <span className="meta-v mono">{a.macs.join(', ') || '—'}</span>
+      </div>
+      <div className="meta-cell">
+        <span className="meta-k">操作系统</span>
+        <span className="meta-v">{a.os || '—'}</span>
+      </div>
+      <div className="meta-cell">
+        <span className="meta-k">会话 / 发送 / 接收</span>
+        <span className="meta-v mono">
+          {formatNumber(a.flows)} · ↑{formatBytes(a.bytes_out)} ({formatNumber(a.packets_out)} pkts) · ↓
+          {formatBytes(a.bytes_in)} ({formatNumber(a.packets_in)} pkts)
+        </span>
+      </div>
+    </div>
+
+    {(a.os_hints.length > 0 || a.ics.length > 0) && (
+      <div className="kv-inline">
+        {a.ics.map((x) => (
+          <span key={x} className="kv-tag">
+            工控: {x}
+          </span>
+        ))}
+        {a.os_hints.map((x) => (
+          <span key={x} className="kv-tag">
+            {x}
+          </span>
+        ))}
+      </div>
+    )}
+
+    <div className="table-wrap" style={{ marginTop: 12 }}>
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>服务</th>
+            <th>协议</th>
+            <th>软件版本</th>
+            <th>会话数</th>
+            <th>首次 / 最后出现 (UTC)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {a.services.length === 0 ? (
+            <tr>
+              <td colSpan={5} className="empty-inline">
+                未观察到该主机对外提供服务
+              </td>
+            </tr>
+          ) : (
+            a.services.map((s) => (
+              <tr key={`${s.transport}/${s.port}`}>
+                <td className="mono">
+                  {s.transport}/{s.port}
+                </td>
+                <td>{s.protocols.join(', ') || '—'}</td>
+                <td className="mono">{s.software.join(' | ') || '—'}</td>
+                <td className="mono">{formatNumber(s.flows)}</td>
+                <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                  {formatTimeNs(s.first_seen_ns, true).replace(' UTC', '')} /{' '}
+                  {formatTimeNs(s.last_seen_ns, true).replace(' UTC', '')}
+                </td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+    </div>
+  </section>
+);

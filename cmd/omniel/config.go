@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"runtime"
 	"strconv"
@@ -31,6 +32,7 @@ type Config struct {
 	Intel      []intel.Source   `yaml:"intel"`
 	Auth       auth.Config      `yaml:"auth"`
 	Manager    agent.Config     `yaml:"manager"`
+	Assets     AssetsConfig     `yaml:"assets"`
 }
 
 type CaptureConfig struct {
@@ -73,6 +75,13 @@ type DetectConfig struct {
 	Checkpoint string `yaml:"eve_checkpoint"`
 }
 
+type AssetsConfig struct {
+	Enabled       bool           `yaml:"enabled"`
+	Networks      []netip.Prefix `yaml:"networks"`
+	FlushInterval time.Duration  `yaml:"flush_interval"`
+	MaxHosts      int            `yaml:"max_hosts_per_core"`
+}
+
 type APIConfig struct {
 	Listen string `yaml:"listen"`
 }
@@ -111,6 +120,16 @@ func defaultConfig() Config {
 		API:    APIConfig{Listen: "127.0.0.1:8080"},
 		Log:    LogConfig{Level: "info", Format: "text"},
 		Auth:   auth.DefaultConfig(),
+		Assets: AssetsConfig{
+			Enabled: true,
+			Networks: []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
+				netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("169.254.0.0/16"),
+				netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("fe80::/10"),
+			},
+			FlushInterval: 10 * time.Second,
+			MaxHosts:      1 << 16,
+		},
 	}
 }
 

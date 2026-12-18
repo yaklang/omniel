@@ -1,0 +1,388 @@
+package asset
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+
+	"github.com/yaklang/shark"
+)
+
+// msg is one event being read, with its shard locked.
+type msg struct {
+	c            *Collector
+	s            *shard
+	e            *shark.Event
+	ts           int64
+	src, dst     netip.Addr
+	sport, dport uint16
+}
+
+func (m *msg) host(ip netip.Addr) *Host { return m.c.host(m.s, ip, m.ts, m.ts) }
+
+// fields reads the borrowed field tree; fn must not keep it. (Session
+// views differ per protocol, e.g. mDNS nests the message under "DNS".)
+func (m *msg) fields(fn func(f map[string]any)) {
+	m.e.VisitFields(func(f map[string]any) error {
+		fn(f)
+		return nil
+	})
+}
+
+// software records a server banner on the sender's port, and its OS
+// family as a hint when the banner names one.
+func (m *msg) software(banner string) {
+	h := m.host(m.src)
+	if h == nil || banner == "" {
+		return
+	}
+	if v := m.c.service(m.s, h, m.e.Transport, m.sport, m.ts, m.ts); v != nil {
+		v.Software = add(v.Software, banner)
+		v.Protocols = add(v.Protocols, m.e.Protocol)
+	}
+	if osFamily(banner) != "" {
+		h.OSHints = add(h.OSHints, "banner: "+banner)
+	}
+}
+
+func (m *msg) ics(ip netip.Addr, id string) {
+	if h := m.host(ip); h != nil {
+		h.ICS = add(h.ICS, id)
+	}
+}
+
+var extractors = map[string]func(*msg){
+	"arp":      arp,
+	"dhcp":     dhcp,
+	"nbns":     nbns,
+	"nbt-dg":   nbtDatagram,
+	"mdns":     multicastDNS,
+	"llmnr":    multicastDNS,
+	"kerberos": kerberos,
+	"smb":      smb,
+	"smb2":     smb,
+	"http":     httpMessage,
+	"ssh":      ssh,
+	"ftp":      ftp,
+	"mysql":    mysql,
+	"modbus":   modbus,
+	"dnp3":     dnp3,
+	"iec104":   iec104,
+	"s7comm":   s7comm,
+	"bacnet":   bacnet,
+}
+
+// ARP binds the sender's address to its MAC; probes from 0.0.0.0 do not.
+func arp(m *msg) {
+	m.fields(func(f map[string]any) {
+		ip, err := netip.ParseAddr(str(f["Sender IP"]))
+		if err != nil {
+			return
+		}
+		if h := m.host(ip); h != nil {
+			h.MACs = add(h.MACs, strings.ToLower(str(f["Sender MAC"])))
+		}
+	})
+}
+
+// DHCP names a client by its own address, or by the address the server
+// acknowledges. Clients without an address yet (DISCOVER, REQUEST) leave
+// their name and vendor class pending under their MAC for the ACK, which
+// may arrive on another core.
+func dhcp(m *msg) {
+	m.fields(func(f map[string]any) {
+		typ, _ := num(f["Message Type"])
+		chaddr, _ := f["CHADDR"].([]byte)
+		if len(chaddr) != 6 {
+			return
+		}
+		mac := [6]byte(chaddr)
+		client := dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"]))}
+		ip := dhcpAddr(f["Client IP"])
+		switch {
+		case typ == 5 && !ip.IsValid():
+			ip, client = dhcpAddr(f["Offered IP"]), m.c.dhcpTake(mac)
+		case typ == 1 || typ == 3:
+			if !ip.IsValid() {
+				m.c.dhcpPending(mac, client)
+				return
+			}
+		}
+		h := m.host(ip)
+		if h == nil {
+			return
+		}
+		h.MACs = add(h.MACs, net.HardwareAddr(chaddr).String())
+		h.Hostnames = add(h.Hostnames, client.name)
+		if client.vendor != "" {
+			h.OSHints = add(h.OSHints, "dhcp vendor: "+client.vendor)
+		}
+	})
+}
+
+func dhcpAddr(v any) netip.Addr {
+	a, err := netip.ParseAddr(str(v))
+	if err != nil || a.IsUnspecified() {
+		return netip.Addr{}
+	}
+	return a
+}
+
+// NBNS registrations, refreshes and answers name the address that sent
+// them. Group names (domains, workgroups) and service suffixes other than
+// workstation and server are skipped.
+func nbns(m *msg) {
+	m.fields(func(f map[string]any) {
+		for _, sec := range []string{"Answers", "Additional"} {
+			for _, rr := range list(f[sec]) {
+				suffix, _ := num(get(rr, "Suffix"))
+				if suffix != 0x00 && suffix != 0x20 {
+					continue
+				}
+				for _, a := range list(get(rr, "Addresses")) {
+					flags, _ := num(get(a, "Flags"))
+					if flags&0x8000 == 0 && str(get(a, "Address")) == m.src.String() {
+						m.name(m.src, str(get(rr, "Name")))
+					}
+				}
+			}
+		}
+	})
+}
+
+// NetBIOS datagrams (browser announcements) carry the sender's name.
+func nbtDatagram(m *msg) {
+	m.fields(func(f map[string]any) {
+		suffix, _ := num(f["Source Name Suffix"])
+		if (suffix == 0x00 || suffix == 0x20) && str(f["Source IP Text"]) == m.src.String() {
+			m.name(m.src, str(f["Source Name"]))
+		}
+	})
+}
+
+// mDNS and LLMNR responders announce their own names: an A/AAAA record
+// for the sender's address names every address listed under that name,
+// and a PTR record for the sender's reverse name names the sender. Apple
+// devices also announce a model in _device-info TXT records.
+func multicastDNS(m *msg) {
+	m.fields(func(f map[string]any) {
+		if r, _ := f["Response"].(bool); !r {
+			return
+		}
+		var rrs []any
+		for _, sec := range []string{"Answers", "Additional"} {
+			rrs = append(rrs, list(f[sec])...)
+		}
+		self, reverse := "", reverseName(m.src)
+		for _, rr := range rrs {
+			typ, _ := num(get(rr, "Type"))
+			name := str(get(rr, "Name"))
+			switch {
+			case (typ == 1 || typ == 28) && str(get(rr, "Address")) == m.src.String():
+				self = name
+			case typ == 12 && strings.EqualFold(name, reverse):
+				m.name(m.src, str(get(rr, "Target")))
+			case typ == 16 && strings.Contains(name, "._device-info._tcp."):
+				for _, t := range list(get(rr, "Text")) {
+					if model, ok := strings.CutPrefix(str(t), "model="); ok {
+						if h := m.host(m.src); h != nil {
+							h.OSHints = add(h.OSHints, "mdns model: "+model)
+						}
+					}
+				}
+			}
+		}
+		if self == "" {
+			return
+		}
+		for _, rr := range rrs {
+			typ, _ := num(get(rr, "Type"))
+			if (typ == 1 || typ == 28) && str(get(rr, "Name")) == self {
+				if a, err := netip.ParseAddr(str(get(rr, "Address"))); err == nil {
+					m.name(a.Unmap(), self)
+				}
+			}
+		}
+	})
+}
+
+func reverseName(ip netip.Addr) string {
+	b := ip.AsSlice()
+	var parts []string
+	if ip.Is4() {
+		for i := len(b) - 1; i >= 0; i-- {
+			parts = append(parts, strconv.Itoa(int(b[i])))
+		}
+		return strings.Join(parts, ".") + ".in-addr.arpa"
+	}
+	for i := len(b) - 1; i >= 0; i-- {
+		parts = append(parts, fmt.Sprintf("%x.%x", b[i]&0x0f, b[i]>>4))
+	}
+	return strings.Join(parts, ".") + ".ip6.arpa"
+}
+
+// name records a host name without the .local suffix.
+func (m *msg) name(ip netip.Addr, name string) {
+	name = strings.TrimSuffix(strings.TrimSuffix(name, "."), ".local")
+	if h := m.host(ip); h != nil {
+		h.Hostnames = add(h.Hostnames, printable(name))
+	}
+}
+
+// Kerberos machine accounts (NAME$) name the client: the sender of a
+// request, the receiver of a reply.
+func kerberos(m *msg) {
+	meta, _ := m.e.Metadata.(map[string]any)
+	s, _ := meta["Semantic Summary"].(map[string]any)
+	principal, _ := strings.CutSuffix(str(s["Client Principal"]), "$")
+	if principal == str(s["Client Principal"]) || strings.Contains(principal, "/") {
+		return
+	}
+	principal, _, _ = strings.Cut(principal, "@")
+	ip := m.dst
+	if strings.HasSuffix(str(s["Message Name"]), "-REQ") {
+		ip = m.src
+	}
+	m.name(ip, principal)
+}
+
+// NTLMSSP in SMB names the client workstation; SMB1 session setups carry
+// the sender's native OS.
+func smb(m *msg) {
+	if auth, ok := m.e.Session["Authentication"].(map[string]any); ok {
+		if mech, ok := auth["Mechanism"].(map[string]any); ok {
+			auth = mech
+		}
+		if str(auth["Protocol"]) == "NTLMSSP" {
+			m.name(m.src, str(auth["Workstation"]))
+		}
+	}
+	if m.e.Protocol != "smb" {
+		return
+	}
+	m.e.VisitFields(func(f map[string]any) error {
+		if v := printable(str(get(f, "Body", "Native OS"))); v != "" {
+			if h := m.host(m.src); h != nil {
+				h.OSHints = add(h.OSHints, "smb: "+v)
+			}
+		}
+		return nil
+	})
+}
+
+// HTTP: the response Server header is the server's software; the request
+// User-Agent platform (its first parenthesized part) is a client OS hint.
+func httpMessage(m *msg) {
+	m.e.VisitFields(func(f map[string]any) error {
+		msg := get(f, "Message")
+		if req, ok := get(msg, "HTTP Request").(map[string]any); ok {
+			ua := header(req["Headers"], "User-Agent")
+			if _, rest, ok := strings.Cut(ua, "("); ok {
+				platform, _, _ := strings.Cut(rest, ")")
+				if h := m.host(m.src); h != nil {
+					h.OSHints = add(h.OSHints, "ua: "+platform)
+				}
+			}
+			return nil
+		}
+		if resp, ok := get(msg, "HTTP Response").(map[string]any); ok {
+			m.software(printable(header(resp["Headers"], "Server")))
+		}
+		return nil
+	})
+}
+
+// Both SSH peers send an identification string; the one from the lower
+// port is the server's.
+func ssh(m *msg) {
+	if str(m.e.Session["Packet Name"]) == "identification" && m.sport < m.dport {
+		m.software(printable(str(m.e.Session["Identification"])))
+	}
+}
+
+func ftp(m *msg) {
+	if code, _ := num(m.e.Session["Reply Code"]); code == 220 {
+		m.software(printable(str(m.e.Session["Reply Text"])))
+	}
+}
+
+func mysql(m *msg) {
+	meta, _ := m.e.Metadata.(map[string]any)
+	if str(meta["Layout Context"]) == "greeting" {
+		m.software(printable(str(meta["Server Version"])))
+	}
+}
+
+// Modbus responses come from the device serving the unit.
+func modbus(m *msg) {
+	if str(m.e.Session["Role"]) != "response" {
+		return
+	}
+	if unit, ok := num(m.e.Session["Unit ID"]); ok {
+		m.ics(m.src, "modbus unit "+strconv.FormatUint(unit, 10))
+	}
+}
+
+// DNP3 link addresses: outstations respond, masters request.
+func dnp3(m *msg) {
+	s := m.e.Session
+	addr, ok := num(s["Source"])
+	if !ok {
+		return
+	}
+	switch str(s["Role"]) {
+	case "response":
+		m.ics(m.src, "dnp3 outstation "+strconv.FormatUint(addr, 10))
+	case "request":
+		m.ics(m.src, "dnp3 master "+strconv.FormatUint(addr, 10))
+	}
+}
+
+// IEC 104 common address of the controlled station.
+func iec104(m *msg) {
+	s := m.e.Session
+	ca, ok := num(get(s, "ASDU", "Common Address"))
+	if !ok || str(s["Format"]) != "I" {
+		return
+	}
+	station := m.src
+	if str(s["Role"]) == "request" {
+		station = m.dst
+	}
+	m.ics(station, "iec104 common address "+strconv.FormatUint(ca, 10))
+}
+
+// S7 connection requests address the PLC by rack and slot in the called
+// TSAP (COTP parameter 0xc2).
+func s7comm(m *msg) {
+	if str(m.e.Session["Packet Name"]) != "Connection Request" {
+		return
+	}
+	for _, p := range list(m.e.Session["Parameters"]) {
+		code, _ := num(get(p, "Code"))
+		tsap, _ := get(p, "Value").([]byte)
+		if code == 0xc2 && len(tsap) == 2 {
+			m.ics(m.dst, fmt.Sprintf("s7 rack %d slot %d", tsap[1]>>5, tsap[1]&0x1f))
+		}
+	}
+}
+
+// BACnet devices announce themselves with I-Am.
+func bacnet(m *msg) {
+	if str(m.e.Session["Service"]) == "I-Am" {
+		m.ics(m.src, "bacnet device")
+	}
+}
+
+// printable drops values with control bytes and trims NUL padding.
+func printable(s string) string {
+	s = strings.TrimRight(s, "\x00 ")
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == 0xfffd {
+			return ""
+		}
+	}
+	return s
+}

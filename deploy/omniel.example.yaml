@@ -158,3 +158,15 @@ manager:
   ca_sha256: ""
   state_dir: /var/lib/omniel/agent   # key, certificate, cached config
   heartbeat: 10s
+
+assets:
+  # Passive asset inventory: addresses with their MACs, host names, OS
+  # hints, services and industrial roles, learned from traffic into the
+  # ClickHouse tables assets and asset_services (retention: ttl_days after
+  # an asset was last seen).
+  enabled: true
+  # Only addresses inside these networks become assets; [] tracks every
+  # unicast address, internet hosts included.
+  networks: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10]
+  flush_interval: 10s          # how often collected changes are written
+  max_hosts_per_core: 65536    # hosts and services each core buffers between flushes

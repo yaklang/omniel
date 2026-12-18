@@ -1,0 +1,292 @@
+// Package asset builds a passive asset inventory from shark events, closed
+// flows and TCP handshakes. Each capture core aggregates into its own shard;
+// Drain swaps the shards out and merges them. The ClickHouse tables are
+// AggregatingMergeTree, so every drain is inserted as a delta and the
+// database merges it with what it already holds: memory is bounded by the
+// activity of one flush interval, not by the inventory.
+package asset
+
+import (
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// maxValues caps every set column, in memory and in ClickHouse.
+const maxValues = 16
+
+// Host is one asset, keyed by IP address. VLANs are an attribute: shark
+// events carry none and TCP flow records report 0, so keying by VLAN would
+// split hosts.
+type Host struct {
+	IP         netip.Addr `ch:"ip"`
+	FirstSeen  time.Time  `ch:"first_seen"`
+	LastSeen   time.Time  `ch:"last_seen"`
+	MACs       []string   `ch:"macs"`
+	Hostnames  []string   `ch:"hostnames"`
+	OSHints    []string   `ch:"os_hints"`
+	ICS        []string   `ch:"ics"`
+	VLANs      []uint16   `ch:"vlans"`
+	Flows      uint64     `ch:"flows"`
+	PacketsOut uint64     `ch:"packets_out"`
+	PacketsIn  uint64     `ch:"packets_in"`
+	BytesOut   uint64     `ch:"bytes_out"`
+	BytesIn    uint64     `ch:"bytes_in"`
+}
+
+// Service is a port a host answered on.
+type Service struct {
+	IP        netip.Addr `ch:"ip"`
+	Transport string     `ch:"transport"`
+	Port      uint16     `ch:"port"`
+	FirstSeen time.Time  `ch:"first_seen"`
+	LastSeen  time.Time  `ch:"last_seen"`
+	Protocols []string   `ch:"protocols"`
+	Software  []string   `ch:"software"`
+	Flows     uint64     `ch:"flows"`
+}
+
+type serviceKey struct {
+	ip        netip.Addr
+	transport string
+	port      uint16
+}
+
+// Config bounds the collector.
+type Config struct {
+	Cores int // worker cores calling the sink [1]
+	// Networks limits the inventory to these prefixes; empty means every
+	// unicast address.
+	Networks []netip.Prefix
+	// MaxHosts bounds hosts and services each core buffers between drains
+	// [65536]; updates for further keys are dropped and counted.
+	MaxHosts int
+}
+
+// Collector aggregates observations per core.
+type Collector struct {
+	cfg     Config
+	shards  []*shard
+	dropped atomic.Uint64
+
+	dhcpMu sync.Mutex
+	dhcp   map[[6]byte]dhcpClient // cleared by Drain
+}
+
+type dhcpClient struct{ name, vendor string }
+
+func (c *Collector) dhcpPending(mac [6]byte, v dhcpClient) {
+	if v.name == "" && v.vendor == "" {
+		return
+	}
+	v.name, v.vendor = strings.Clone(v.name), strings.Clone(v.vendor)
+	c.dhcpMu.Lock()
+	if _, ok := c.dhcp[mac]; ok || len(c.dhcp) < c.cfg.MaxHosts {
+		c.dhcp[mac] = v
+	}
+	c.dhcpMu.Unlock()
+}
+
+func (c *Collector) dhcpTake(mac [6]byte) dhcpClient {
+	c.dhcpMu.Lock()
+	defer c.dhcpMu.Unlock()
+	v := c.dhcp[mac]
+	delete(c.dhcp, mac)
+	return v
+}
+
+type shard struct {
+	mu    sync.Mutex
+	hosts map[netip.Addr]*Host
+	svcs  map[serviceKey]*Service
+}
+
+func NewCollector(cfg Config) *Collector {
+	if cfg.Cores <= 0 {
+		cfg.Cores = 1
+	}
+	if cfg.MaxHosts <= 0 {
+		cfg.MaxHosts = 1 << 16
+	}
+	c := &Collector{cfg: cfg, dhcp: map[[6]byte]dhcpClient{}}
+	for range cfg.Cores {
+		c.shards = append(c.shards, newShard())
+	}
+	return c
+}
+
+func newShard() *shard {
+	return &shard{hosts: map[netip.Addr]*Host{}, svcs: map[serviceKey]*Service{}}
+}
+
+// Dropped counts updates lost to MaxHosts.
+func (c *Collector) Dropped() uint64 { return c.dropped.Load() }
+
+// shard returns core's shard locked; out-of-range cores share the last one.
+func (c *Collector) lock(core int) *shard {
+	s := c.shards[min(max(core, 0), len(c.shards)-1)]
+	s.mu.Lock()
+	return s
+}
+
+var broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+func (c *Collector) tracked(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip == broadcast {
+		return false
+	}
+	if len(c.cfg.Networks) == 0 {
+		return true
+	}
+	for _, p := range c.cfg.Networks {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// host returns the shard's entry for ip seen from..to (Unix ns), nil when
+// ip is not tracked or the shard is full. Runs under s.mu.
+func (c *Collector) host(s *shard, ip netip.Addr, from, to int64) *Host {
+	ip = ip.Unmap()
+	if !c.tracked(ip) {
+		return nil
+	}
+	h := s.hosts[ip]
+	if h == nil {
+		if len(s.hosts) >= c.cfg.MaxHosts {
+			c.dropped.Add(1)
+			return nil
+		}
+		h = &Host{IP: ip}
+		s.hosts[ip] = h
+	}
+	h.FirstSeen, h.LastSeen = span(h.FirstSeen, h.LastSeen, from, to)
+	return h
+}
+
+// service returns the entry for a port of a host already returned by host.
+func (c *Collector) service(s *shard, h *Host, transport string, port uint16, from, to int64) *Service {
+	k := serviceKey{h.IP, transport, port}
+	v := s.svcs[k]
+	if v == nil {
+		if len(s.svcs) >= c.cfg.MaxHosts {
+			c.dropped.Add(1)
+			return nil
+		}
+		v = &Service{IP: h.IP, Transport: transport, Port: port}
+		s.svcs[k] = v
+	}
+	v.FirstSeen, v.LastSeen = span(v.FirstSeen, v.LastSeen, from, to)
+	return v
+}
+
+func span(first, last time.Time, from, to int64) (time.Time, time.Time) {
+	f, l := time.Unix(0, from).UTC(), time.Unix(0, to).UTC()
+	if first.IsZero() || f.Before(first) {
+		first = f
+	}
+	if l.After(last) {
+		last = l
+	}
+	return first, last
+}
+
+// add appends v to a capped set unless an equal value (case-insensitive) is
+// present. v may be borrowed; the set keeps a copy.
+func add(set []string, v string) []string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(set) >= maxValues {
+		return set
+	}
+	for _, s := range set {
+		if strings.EqualFold(s, v) {
+			return set
+		}
+	}
+	return append(set, strings.Clone(v))
+}
+
+func addVLAN(set []uint16, v uint16) []uint16 {
+	if v == 0 || len(set) >= maxValues {
+		return set
+	}
+	for _, s := range set {
+		if s == v {
+			return set
+		}
+	}
+	return append(set, v)
+}
+
+// Drain returns everything observed since the previous drain, merged across
+// cores, and starts empty shards.
+func (c *Collector) Drain() ([]*Host, []*Service) {
+	hosts := map[netip.Addr]*Host{}
+	svcs := map[serviceKey]*Service{}
+	for _, s := range c.shards {
+		s.mu.Lock()
+		hs, ss := s.hosts, s.svcs
+		s.hosts, s.svcs = map[netip.Addr]*Host{}, map[serviceKey]*Service{}
+		s.mu.Unlock()
+		for k, h := range hs {
+			if m := hosts[k]; m != nil {
+				m.merge(h)
+			} else {
+				hosts[k] = h
+			}
+		}
+		for k, v := range ss {
+			if m := svcs[k]; m != nil {
+				m.merge(v)
+			} else {
+				svcs[k] = v
+			}
+		}
+	}
+	c.dhcpMu.Lock()
+	c.dhcp = map[[6]byte]dhcpClient{}
+	c.dhcpMu.Unlock()
+	outH := make([]*Host, 0, len(hosts))
+	for _, h := range hosts {
+		outH = append(outH, h)
+	}
+	outS := make([]*Service, 0, len(svcs))
+	for _, v := range svcs {
+		outS = append(outS, v)
+	}
+	return outH, outS
+}
+
+func (h *Host) merge(o *Host) {
+	h.FirstSeen, h.LastSeen = span(h.FirstSeen, h.LastSeen, o.FirstSeen.UnixNano(), o.LastSeen.UnixNano())
+	h.MACs = addAll(h.MACs, o.MACs)
+	h.Hostnames = addAll(h.Hostnames, o.Hostnames)
+	h.OSHints = addAll(h.OSHints, o.OSHints)
+	h.ICS = addAll(h.ICS, o.ICS)
+	for _, v := range o.VLANs {
+		h.VLANs = addVLAN(h.VLANs, v)
+	}
+	h.Flows += o.Flows
+	h.PacketsOut += o.PacketsOut
+	h.PacketsIn += o.PacketsIn
+	h.BytesOut += o.BytesOut
+	h.BytesIn += o.BytesIn
+}
+
+func (v *Service) merge(o *Service) {
+	v.FirstSeen, v.LastSeen = span(v.FirstSeen, v.LastSeen, o.FirstSeen.UnixNano(), o.LastSeen.UnixNano())
+	v.Protocols = addAll(v.Protocols, o.Protocols)
+	v.Software = addAll(v.Software, o.Software)
+	v.Flows += o.Flows
+}
+
+func addAll(set, vs []string) []string {
+	for _, v := range vs {
+		set = add(set, v)
+	}
+	return set
+}

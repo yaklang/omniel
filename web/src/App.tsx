@@ -3,6 +3,7 @@ import { fetchHealth } from './api';
 import { IconActivity, IconAlert, IconFlows, IconLayers } from './components/Icons';
 import { AlertsPage } from './pages/AlertsPage';
 import { FleetPage } from './pages/FleetPage';
+import { AssetsPage, IconAssets } from './pages/AssetsPage';
 import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -17,13 +18,14 @@ import type { HealthStatus } from './types';
 type Route =
   | { page: 'overview' }
   | { page: 'flows'; protocol?: string }
-  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' }
+  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' }
   | { page: 'protocols' }
   | { page: 'alerts' }
   | { page: 'users' }
   | { page: 'audit' }
   | { page: 'account' }
-  | { page: 'fleet' };
+  | { page: 'fleet' }
+  | { page: 'assets' };
 
 function parseLocation(): Route {
   const path = window.location.pathname;
@@ -48,6 +50,9 @@ function parseLocation(): Route {
   if (path === '/fleet') {
     return { page: 'fleet' };
   }
+  if (path === '/assets') {
+    return { page: 'assets' };
+  }
   return { page: 'overview' };
 }
 
@@ -69,6 +74,8 @@ function routeToUrl(r: Route): string {
       return `/${r.page}`;
     case 'fleet':
       return '/fleet';
+    case 'assets':
+      return '/assets';
   }
 }
 
@@ -163,6 +170,16 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
+          {atLeast(me.role, 'analyst') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'assets' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'assets' })}
+            >
+              <IconAssets />
+              <span>资产清单</span>
+            </button>
+          )}
           {atLeast(me.role, 'admin') && (
             <button
               type="button"
@@ -247,6 +264,7 @@ export const App: React.FC = () => {
         {route.page === 'audit' && <AuditPage />}
         {route.page === 'account' && <AccountPage />}
         {route.page === 'fleet' && <FleetPage />}
+        {route.page === 'assets' && <AssetsPage />}
       </main>
     </div>
   );

@@ -1,0 +1,106 @@
+package asset
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/yaklang/omniel/internal/pipeline"
+)
+
+// Set OMNIEL_CLICKHOUSE (host:port of the native protocol) to run.
+func TestStoreRoundTrip(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_assets"
+	s, err := New(ctx, SinkConfig{Addr: []string{addr}, Database: db, TTLDays: 30, FlushInterval: time.Hour, Config: Config{Cores: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+		s.Close()
+	})
+
+	ns := t0.UnixNano()
+	modbus := pipeline.FlowRecord{Transport: "tcp", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 50000, DstPort: 502,
+		Packets: [2]uint64{3, 2}, Bytes: [2]uint64{300, 200}, TCPFlags: [2]uint8{tcpSYN | tcpACK, tcpSYN | tcpACK},
+		ApplicationProtocol: "modbus", FirstSeenNs: ns, LastSeenNs: ns}
+	s.WriteFlow(0, &modbus)
+	s.WriteEvent(1, event("arp", "network", "10.0.0.2", "10.0.0.1", map[string]any{"Sender IP": "10.0.0.2", "Sender MAC": "00:00:00:00:00:02"}, nil, nil))
+	s.Flush()
+	// A later delta for the same keys merges with the first.
+	modbus.FirstSeenNs, modbus.LastSeenNs = ns+int64(time.Hour), ns+int64(time.Hour)
+	s.WriteFlow(1, &modbus)
+	web := pipeline.FlowRecord{Transport: "tcp", SrcIP: "10.0.0.1", DstIP: "192.168.1.5", SrcPort: 50001, DstPort: 443,
+		Packets: [2]uint64{1, 1}, TCPFlags: [2]uint8{tcpSYN, tcpSYN | tcpACK}, ApplicationProtocol: "tls", FirstSeenNs: ns, LastSeenNs: ns}
+	s.WriteFlow(0, &web)
+	s.WriteEvent(0, event("dhcp", "udp", "10.0.0.2:68", "10.0.0.254:67", map[string]any{"Message Type": uint8(3),
+		"CHADDR": []byte{0, 0, 0, 0, 0, 2}, "Client IP": "10.0.0.2", "Hostname": []byte("plc-1")}, nil, nil))
+	s.Flush()
+
+	h := handlerJSON[pageJSON](t, s.Store, "/api/v1/assets")
+	if h.Total != 3 || len(h.Items) != 3 || h.Items[1].IP != "10.0.0.2" {
+		t.Fatalf("list %+v", h)
+	}
+	plc := h.Items[1]
+	if plc.Flows != 2 || plc.PacketsOut != 4 || !slices.Equal(plc.MACs, []string{"00:00:00:00:00:02"}) || !slices.Equal(plc.Hostnames, []string{"plc-1"}) ||
+		!slices.Equal(plc.ICS, []string{"modbus server"}) || plc.FirstSeenNs != ns || plc.LastSeenNs != ns+int64(time.Hour) {
+		t.Fatalf("merged %+v", plc)
+	}
+	if len(plc.Services) != 1 || plc.Services[0].Port != 502 || plc.Services[0].Flows != 2 || !slices.Equal(plc.Services[0].Protocols, []string{"modbus"}) {
+		t.Fatalf("services %+v", plc.Services)
+	}
+	for query, want := range map[string][]string{
+		"?net=10.0.0.0/24":          {"10.0.0.1", "10.0.0.2"},
+		"?net=192.168.1.5":          {"192.168.1.5"},
+		"?service=502":              {"10.0.0.2"},
+		"?service=tls":              {"192.168.1.5"},
+		"?ics=1":                    {"10.0.0.1", "10.0.0.2"},
+		"?q=plc":                    {"10.0.0.2"},
+		"?q=00:02":                  {"10.0.0.2"},
+		"?q=192.168":                {"192.168.1.5"},
+		"?ics=1&page=2&page_size=1": {"10.0.0.2"},
+	} {
+		var got []string
+		for _, a := range handlerJSON[pageJSON](t, s.Store, "/api/v1/assets"+query).Items {
+			got = append(got, a.IP)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", query, got, want)
+		}
+	}
+	d := handlerJSON[AssetJSON](t, s.Store, "/api/v1/assets/detail?ip=10.0.0.2")
+	if d.IP != "10.0.0.2" || len(d.Services) != 1 {
+		t.Fatalf("detail %+v", d)
+	}
+	for _, path := range []string{"/api/v1/assets/detail?ip=10.9.9.9", "/api/v1/assets?net=x"} {
+		w := httptest.NewRecorder()
+		Handler(s.Store).ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != http.StatusNotFound && w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+}
+
+func handlerJSON[T any](t *testing.T, s *Store, path string) T {
+	t.Helper()
+	w := httptest.NewRecorder()
+	Handler(s).ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+	var v T
+	if w.Code != http.StatusOK {
+		t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}

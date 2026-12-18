@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +69,8 @@ func TestExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if def := defaultConfig(); cfg.PCAP != def.PCAP || cfg.Capture.FanoutID != def.Capture.FanoutID || cfg.API != def.API {
+	if def := defaultConfig(); cfg.PCAP != def.PCAP || cfg.Capture.FanoutID != def.Capture.FanoutID || cfg.API != def.API ||
+		!reflect.DeepEqual(cfg.Assets, def.Assets) {
 		t.Fatalf("example drifted from defaults: %+v", cfg)
 	}
 }
