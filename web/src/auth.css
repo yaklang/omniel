@@ -1,0 +1,64 @@
+.login-wrap {
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.login-card {
+  width: 340px;
+  padding: 28px;
+  gap: 16px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.auth-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) 2fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.token-secret {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--brand-bg);
+}
+
+.token-secret code {
+  user-select: all;
+  word-break: break-all;
+  color: var(--brand-bright);
+}
+
+.audit-detail {
+  max-width: 420px;
+  word-break: break-all;
+}
+
+.user-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-dim);
+}
+
+/* Viewers cannot download PCAP; hide the links the shared pages render. */
+body[data-role='viewer'] a[href^='/api/v1/flows/pcap'] {
+  display: none;
+}

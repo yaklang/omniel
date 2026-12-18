@@ -5,7 +5,8 @@
 //	omniel -config /etc/omniel/omniel.yaml [-i eth1] [-cores 8] ...
 //
 // Flags override the configuration file; see deploy/omniel.example.yaml.
-// OMNIEL_CLICKHOUSE_PASSWORD overrides clickhouse.password.
+// OMNIEL_CLICKHOUSE_PASSWORD overrides clickhouse.password,
+// OMNIEL_ADMIN_PASSWORD auth.initial_admin_password.
 package main
 
 import (
@@ -77,6 +78,9 @@ func parseArgs(args []string) (Config, error) {
 	}
 	if pw, ok := os.LookupEnv("OMNIEL_CLICKHOUSE_PASSWORD"); ok {
 		cfg.ClickHouse.Password = pw
+	}
+	if pw, ok := os.LookupEnv("OMNIEL_ADMIN_PASSWORD"); ok {
+		cfg.Auth.InitialAdminPassword = pw
 	}
 	return cfg, cfg.validate()
 }

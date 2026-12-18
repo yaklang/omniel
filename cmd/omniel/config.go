@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/yaklang/omniel/internal/auth"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/notify"
@@ -27,6 +28,7 @@ type Config struct {
 	API        APIConfig        `yaml:"api"`
 	Log        LogConfig        `yaml:"log"`
 	Intel      []intel.Source   `yaml:"intel"`
+	Auth       auth.Config      `yaml:"auth"`
 }
 
 type CaptureConfig struct {
@@ -105,6 +107,7 @@ func defaultConfig() Config {
 		Notify: notify.DefaultConfig(),
 		API:    APIConfig{Listen: "127.0.0.1:8080"},
 		Log:    LogConfig{Level: "info", Format: "text"},
+		Auth:   auth.DefaultConfig(),
 	}
 }
 

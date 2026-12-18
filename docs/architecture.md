@@ -35,6 +35,7 @@ API ◄── ClickHouse queries + PCAP retrieval ──► Web UI
 | `internal/sink/clickhouse` | DDL, batched writer implementing `EventSink` and `detect.AlertSink` |
 | `internal/detect` | Suricata eve.json ingestion and metadata rules |
 | `internal/api`, `web/` | Query API and web UI |
+| `internal/auth` | Users, roles, sessions, API tokens, audit log and HTTPS in front of the API |
 | `cmd/omniel` | Single binary wiring the above, see [deploy.md](deploy.md) |
 
 Shark changes (decode hot path, flow table, protocol stability) go to the

@@ -6,6 +6,11 @@ import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { ProtocolsPage } from './pages/ProtocolsPage';
+import { atLeast, ROLE_LABEL, useAuth } from './auth';
+import { IconShield, IconUsers } from './components/AuthIcons';
+import { AccountPage } from './pages/AccountPage';
+import { AuditPage } from './pages/AuditPage';
+import { UsersPage } from './pages/UsersPage';
 import type { HealthStatus } from './types';
 
 type Route =
@@ -13,7 +18,10 @@ type Route =
   | { page: 'flows'; protocol?: string }
   | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' }
   | { page: 'protocols' }
-  | { page: 'alerts' };
+  | { page: 'alerts' }
+  | { page: 'users' }
+  | { page: 'audit' }
+  | { page: 'account' };
 
 function parseLocation(): Route {
   const path = window.location.pathname;
@@ -32,6 +40,9 @@ function parseLocation(): Route {
   if (path === '/alerts') {
     return { page: 'alerts' };
   }
+  if (path === '/users' || path === '/audit' || path === '/account') {
+    return { page: path.slice(1) as 'users' | 'audit' | 'account' };
+  }
   return { page: 'overview' };
 }
 
@@ -47,12 +58,17 @@ function routeToUrl(r: Route): string {
       return '/protocols';
     case 'alerts':
       return '/alerts';
+    case 'users':
+    case 'audit':
+    case 'account':
+      return `/${r.page}`;
   }
 }
 
 export const App: React.FC = () => {
   const [route, setRoute] = useState<Route>(() => parseLocation());
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const { me, logout } = useAuth();
 
   const navigate = useCallback((next: Route) => {
     const url = routeToUrl(next);
@@ -79,7 +95,11 @@ export const App: React.FC = () => {
 
   const openFlow = useCallback(
     (cid: string) => {
-      const from = route.page === 'flow-detail' ? route.from : route.page;
+      // Only the overview, flows, protocols and alerts pages open flows.
+      const from =
+        route.page === 'flow-detail'
+          ? route.from
+          : (route.page as 'overview' | 'flows' | 'protocols' | 'alerts');
       navigate({ page: 'flow-detail', communityId: cid, from });
     },
     [navigate, route],
@@ -108,22 +128,26 @@ export const App: React.FC = () => {
             <IconActivity />
             <span>概览仪表盘</span>
           </button>
-          <button
-            type="button"
-            className={`nav-item ${activeNav === 'flows' ? 'active' : ''}`}
-            onClick={() => navigate({ page: 'flows' })}
-          >
-            <IconFlows />
-            <span>会话检索</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${activeNav === 'protocols' ? 'active' : ''}`}
-            onClick={() => navigate({ page: 'protocols' })}
-          >
-            <IconLayers />
-            <span>协议日志</span>
-          </button>
+          {atLeast(me.role, 'analyst') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'flows' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'flows' })}
+            >
+              <IconFlows />
+              <span>会话检索</span>
+            </button>
+          )}
+          {atLeast(me.role, 'analyst') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'protocols' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'protocols' })}
+            >
+              <IconLayers />
+              <span>协议日志</span>
+            </button>
+          )}
           <button
             type="button"
             className={`nav-item ${activeNav === 'alerts' ? 'active' : ''}`}
@@ -132,9 +156,37 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
+          {atLeast(me.role, 'admin') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'users' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'users' })}
+            >
+              <IconUsers />
+              <span>用户与权限</span>
+            </button>
+          )}
+          {atLeast(me.role, 'admin') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'audit' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'audit' })}
+            >
+              <IconShield />
+              <span>审计日志</span>
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-foot">
+          <div className="user-pill">
+            <button type="button" className="btn-ghost-xs" onClick={() => navigate({ page: 'account' })}>
+              {me.user} · {ROLE_LABEL[me.role]}
+            </button>
+            <button type="button" className="btn-ghost-xs" onClick={logout}>
+              退出
+            </button>
+          </div>
           <div className="health-pill">
             <span className={`status-dot ${health?.status === 'ok' ? '' : 'bad'}`} />
             <span>
@@ -174,6 +226,9 @@ export const App: React.FC = () => {
         )}
         {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
         {route.page === 'alerts' && <AlertsPage onOpenFlow={openFlow} />}
+        {route.page === 'users' && <UsersPage />}
+        {route.page === 'audit' && <AuditPage />}
+        {route.page === 'account' && <AccountPage />}
       </main>
     </div>
   );

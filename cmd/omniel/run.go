@@ -16,6 +16,7 @@ import (
 	"github.com/yaklang/shark/pcaputil"
 
 	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/auth"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/intel"
@@ -45,6 +46,7 @@ type node struct {
 	ln       net.Listener
 	engine   *capture.Engine
 	intel    *intel.Engine
+	auth     *auth.Service
 }
 
 func run(ctx context.Context, cfg Config) error {
@@ -132,10 +134,14 @@ func (n *node) open(ctx context.Context) error {
 		return fmt.Errorf("clickhouse %s (clickhouse.http): %w", ch.HTTP, err)
 	}
 
+	if n.auth, err = auth.Open(cfg.Auth); err != nil {
+		return err
+	}
 	n.ln, err = net.Listen("tcp", cfg.API.Listen)
 	if err != nil {
 		return fmt.Errorf("api.listen: %w", err)
 	}
+	n.ln = n.auth.Listener(n.ln)
 
 	if len(cfg.Intel) > 0 {
 		n.intel, err = intel.New(cfg.Intel, n.alerts)
@@ -205,7 +211,7 @@ func (n *node) serve(ctx context.Context) error {
 		webFS = nil
 	}
 	srv := &http.Server{
-		Handler:           api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS}),
+		Handler:           n.auth.Handler(api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS})),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -311,6 +317,9 @@ func (n *node) close() error {
 	}
 	if n.ln != nil {
 		n.ln.Close()
+	}
+	if n.auth != nil {
+		errs = append(errs, n.auth.Close())
 	}
 	return errors.Join(errs...)
 }
