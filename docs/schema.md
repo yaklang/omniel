@@ -31,9 +31,10 @@ most 65536 per core, then are written incomplete.
 `ORDER BY (toStartOfHour(ts), <table key>, ts)`, every column
 `CODEC(ZSTD(1))` (`ts`: `Delta, ZSTD(1)`), bloom filter skip indexes on
 `community_id` and per-table lookup columns, optional
-`TTL toDateTime(ts) + INTERVAL N DAY` with `ttl_only_drop_parts`. TTL is set
-when a table is created; changing `TTLDays` later needs `ALTER TABLE ...
-MODIFY TTL`.
+`TTL toDateTime(ts) + INTERVAL N DAY` with `ttl_only_drop_parts`. Every start
+sets each table's TTL to `TTLDays` (`clickhouse.ttl_days`): `MODIFY TTL`, or
+`REMOVE TTL` for 0. Existing parts only get their TTL recalculated
+(`materialize_ttl_recalculate_only`), and expired days drop as whole parts.
 
 | table | sort key | extra skip indexes |
 | --- | --- | --- |
@@ -44,6 +45,49 @@ MODIFY TTL`.
 | kerberos | client | src_ip, service |
 | alerts | severity, signature_id | src_ip, dst_ip |
 | others | src_ip, dst_ip | see `schema.Tables` |
+
+## Schema changes
+
+The sink upgrades the database on every start
+(`internal/sink/clickhouse/migrate.go`):
+
+1. Pending versioned migrations run in order and are recorded in
+   `<db>.schema_migrations` (`version`, `name`, `applied_at`).
+2. Every table in `schema.Tables` is created if missing; missing columns are
+   added with `ADD COLUMN IF NOT EXISTS ... AFTER <previous>` so upgraded and
+   fresh tables have the same column order; missing skip indexes are added
+   (they cover new parts only); the TTL is set as above.
+3. Startup fails, naming the column, if a column has another type than its
+   row struct or a column exists that no struct has: inserts name every table
+   column and would fail anyway.
+
+So adding a field to a row struct, a table to `schema.Tables` or an entry to
+`Indexes` needs nothing else. Everything else needs a migration appended to
+`migrations` with the next version. Its `up` sees whatever an older release
+left behind, including nothing on a fresh database, so it checks columns
+(`columnTypes`) before altering them:
+
+- **Remove a column** (or replace it with one of different meaning): drop it,
+  `m.dropColumn(table, column, oldType)`; step 2 adds the replacement.
+  Version 1 does this for `tls.alpn` (offered list, `Array(String)`) and
+  `dnp3.func`.
+- **Rename a column**: `ALTER TABLE t RENAME COLUMN old TO new`, if `old`
+  exists and `new` does not.
+- **Change a type** ClickHouse can cast (wider integer, `String` ↔
+  `LowCardinality(String)`): `ALTER TABLE t MODIFY COLUMN c NewType CODEC(...)`.
+  It rewrites the column in every part as a background mutation; check
+  `system.mutations` on large tables.
+- **Change a type** that needs a conversion: add `c_new` with
+  `DEFAULT <expr of c>`, `MATERIALIZE COLUMN c_new`, wait for the mutation,
+  drop `c`, rename `c_new` to `c`, `MODIFY COLUMN c REMOVE DEFAULT`.
+- **Sort key or partitioning**: cannot be altered. Create the new table
+  under another name, `INSERT INTO new SELECT * FROM old`, then
+  `EXCHANGE TABLES old AND new` and drop the old one; do this for the days
+  worth keeping only.
+
+Rolling back to an older binary after a new column was added stops it at
+startup (the column is not in its schema); drop the column by hand or stay
+on the newer release.
 
 ## Field sources
 

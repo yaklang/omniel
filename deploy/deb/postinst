@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+	getent group omniel >/dev/null || groupadd --system omniel
+	getent passwd omniel >/dev/null ||
+		useradd --system --gid omniel --home-dir /var/lib/omniel --no-create-home --shell /usr/sbin/nologin omniel
+	chgrp omniel /etc/omniel /etc/omniel/omniel.yaml
+	chmod 0750 /etc/omniel
+	chmod 0640 /etc/omniel/omniel.yaml
+	install -d -m 0700 -o omniel -g omniel /var/lib/omniel
+	if command -v setcap >/dev/null; then
+		setcap cap_net_raw,cap_net_admin+ep /usr/bin/omniel
+	fi
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload
+		# Upgrades restart a running sensor; new installs wait for configuration.
+		systemctl try-restart omniel.service
+	fi
+fi

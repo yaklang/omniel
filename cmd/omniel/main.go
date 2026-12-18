@@ -56,7 +56,7 @@ func parseArgs(args []string) (Config, error) {
 	fs.Var(&cfg.PCAP.MaxSize, "pcap-max", "PCAP retention size, e.g. 2TiB (pcap.max_size)")
 	fs.Var((*addrList)(&cfg.ClickHouse.Addr), "clickhouse", "ClickHouse native addresses, comma-separated (clickhouse.addr)")
 	fs.StringVar(&cfg.ClickHouse.HTTP, "clickhouse-http", cfg.ClickHouse.HTTP, "ClickHouse HTTP endpoint for queries (clickhouse.http)")
-	fs.IntVar(&cfg.ClickHouse.TTLDays, "ttl-days", cfg.ClickHouse.TTLDays, "log retention of new tables in days, 0 keeps forever (clickhouse.ttl_days)")
+	fs.IntVar(&cfg.ClickHouse.TTLDays, "ttl-days", cfg.ClickHouse.TTLDays, "log retention in days, 0 keeps forever (clickhouse.ttl_days)")
 	fs.StringVar(&cfg.Detect.Eve, "eve", cfg.Detect.Eve, "Suricata eve.json to follow, empty disables (detect.eve)")
 	fs.StringVar(&cfg.API.Listen, "listen", cfg.API.Listen, "API and web UI address (api.listen)")
 	if err := fs.Parse(args); err != nil {

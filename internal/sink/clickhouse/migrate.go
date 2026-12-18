@@ -1,0 +1,208 @@
+package clickhouse
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/yaklang/omniel/internal/schema"
+)
+
+// Schema upgrades. Tables follow schema.Tables, so most changes need no
+// migration: every start creates missing tables, adds missing columns (in
+// struct order) and skip indexes, and sets every table's TTL to TTLDays.
+//
+// What cannot be derived from the row structs, a column changing type,
+// renamed or removed, is a versioned migration. Pending migrations run once
+// each, in order, before that reconciliation; schema_migrations records
+// them. A migration sees whatever an older omniel left behind, possibly
+// nothing, so it inspects columns before altering them. Startup fails while
+// a column has another type or a column exists that no row struct has:
+// inserts name every table column and would fail. See docs/schema.md.
+
+type migration struct {
+	version uint32
+	name    string
+	up      func(*migrator) error
+}
+
+var migrations = []migration{
+	{1, "tls.alpn holds the negotiated protocol, dnp3.func becomes function", func(m *migrator) error {
+		// Both old columns held values the new ones do not (the offered
+		// ALPN list, the raw function code); there is nothing to convert.
+		if err := m.dropColumn("tls", "alpn", "Array(String)"); err != nil {
+			return err
+		}
+		return m.dropColumn("dnp3", "func", "UInt8")
+	}},
+}
+
+type migrator struct {
+	ctx  context.Context
+	conn driver.Conn
+	db   string
+}
+
+// migrate brings database db to the current schema with ttlDays retention.
+func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int) error {
+	m := &migrator{ctx, conn, db}
+	for _, stmt := range []string{
+		"CREATE DATABASE IF NOT EXISTS " + db,
+		"CREATE TABLE IF NOT EXISTS " + db + ".schema_migrations (version UInt32, name String, applied_at DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY version",
+	} {
+		if err := m.exec(stmt); err != nil {
+			return err
+		}
+	}
+	applied, err := m.applied()
+	if err != nil {
+		return err
+	}
+	for _, mg := range migrations {
+		if applied[mg.version] {
+			continue
+		}
+		if err := mg.up(m); err != nil {
+			return fmt.Errorf("clickhouse: migration %d (%s): %w", mg.version, mg.name, err)
+		}
+		if err := conn.Exec(ctx, "INSERT INTO "+db+".schema_migrations (version, name) VALUES (?, ?)", mg.version, mg.name); err != nil {
+			return fmt.Errorf("clickhouse: record migration %d: %w", mg.version, err)
+		}
+		slog.Info("clickhouse migration applied", "database", db, "version", mg.version, "name", mg.name)
+	}
+	var errs []error
+	for _, t := range schema.Tables {
+		errs = append(errs, m.reconcile(t, ttlDays))
+	}
+	return errors.Join(errs...)
+}
+
+func (m *migrator) exec(stmt string) error {
+	if err := m.conn.Exec(m.ctx, stmt); err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	return nil
+}
+
+func (m *migrator) alter(table, clause string) error {
+	slog.Info("clickhouse schema change", "table", m.db+"."+table, "alter", clause)
+	return m.exec("ALTER TABLE " + m.db + "." + table + " " + clause)
+}
+
+func (m *migrator) applied() (map[uint32]bool, error) {
+	rows, err := m.conn.Query(m.ctx, "SELECT DISTINCT version FROM "+m.db+".schema_migrations")
+	if err != nil {
+		return nil, fmt.Errorf("clickhouse: %w", err)
+	}
+	defer rows.Close()
+	out := map[uint32]bool{}
+	for rows.Next() {
+		var v uint32
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out[v] = true
+	}
+	return out, rows.Err()
+}
+
+// pairs returns name → value pairs of a system table query.
+func (m *migrator) pairs(query string, args ...any) (map[string]string, error) {
+	rows, err := m.conn.Query(m.ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("clickhouse: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+// columnTypes returns the table's column types by name; empty if the table
+// does not exist.
+func (m *migrator) columnTypes(table string) (map[string]string, error) {
+	return m.pairs("SELECT name, type FROM system.columns WHERE database = ? AND table = ?", m.db, table)
+}
+
+// dropColumn drops table.column if it exists with type typ.
+func (m *migrator) dropColumn(table, column, typ string) error {
+	cols, err := m.columnTypes(table)
+	if err != nil || cols[column] != typ {
+		return err
+	}
+	return m.alter(table, "DROP COLUMN "+column)
+}
+
+// reconcile creates t or adds its missing columns and indexes, checks the
+// remaining columns and sets the TTL.
+func (m *migrator) reconcile(t schema.Table, ttlDays int) error {
+	if err := m.exec(createTable(m.db, t, ttlDays)); err != nil {
+		return err
+	}
+	have, err := m.columnTypes(t.Name)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	pos := "FIRST"
+	for _, c := range columns(reflect.TypeOf(t.Row).Elem()) {
+		typ, ok := have[c.name]
+		delete(have, c.name)
+		switch {
+		case !ok:
+			errs = append(errs, m.alter(t.Name, "ADD COLUMN IF NOT EXISTS "+c.def()+" "+pos))
+		case typ != c.typ:
+			errs = append(errs, fmt.Errorf("clickhouse: %s.%s.%s is %s, want %s: needs a migration", m.db, t.Name, c.name, typ, c.typ))
+		}
+		pos = "AFTER " + c.name
+	}
+	for name, typ := range have {
+		errs = append(errs, fmt.Errorf("clickhouse: %s.%s.%s (%s) is not in the schema: needs a migration", m.db, t.Name, name, typ))
+	}
+	idx, err := m.pairs("SELECT name, expr FROM system.data_skipping_indices WHERE database = ? AND table = ?", m.db, t.Name)
+	if err != nil {
+		return err
+	}
+	for _, col := range t.Indexes {
+		if _, ok := idx["idx_"+col]; !ok {
+			errs = append(errs, m.alter(t.Name, "ADD INDEX IF NOT EXISTS "+indexDef(col)))
+		}
+	}
+	return errors.Join(append(errs, m.setTTL(t.Name, ttlDays))...)
+}
+
+var ttlDaysRe = regexp.MustCompile(`TTL toDateTime\(ts\) \+ toIntervalDay\((\d+)\)`)
+
+func (m *migrator) setTTL(table string, ttlDays int) error {
+	var engine string
+	if err := m.conn.QueryRow(m.ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = ?", m.db, table).Scan(&engine); err != nil {
+		return fmt.Errorf("clickhouse: %s.%s: %w", m.db, table, err)
+	}
+	cur := ttlDaysRe.FindStringSubmatch(engine)
+	switch {
+	case ttlDays == 0 && !strings.Contains(engine, " TTL "):
+		return nil
+	case ttlDays == 0:
+		return m.alter(table, "REMOVE TTL")
+	case cur != nil && cur[1] == strconv.Itoa(ttlDays):
+		return nil
+	}
+	// Existing parts only get their TTL recalculated, not rewritten;
+	// ttl_only_drop_parts then drops whole expired parts.
+	if err := m.alter(table, "MODIFY SETTING materialize_ttl_recalculate_only = 1"); err != nil {
+		return err
+	}
+	return m.alter(table, fmt.Sprintf("MODIFY TTL toDateTime(ts) + INTERVAL %d DAY", ttlDays))
+}

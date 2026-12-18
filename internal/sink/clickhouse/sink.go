@@ -28,7 +28,7 @@ type Config struct {
 	Database string   // [omniel]
 	Username string   // [default]
 	Password string
-	TTLDays  int // retention of new tables; 0 keeps data forever
+	TTLDays  int // retention of every table; 0 keeps data forever
 	Cores    int // number of worker cores calling the sink [1]
 
 	BatchRows     int           // rows per table buffer before it is queued [50000]
@@ -78,7 +78,7 @@ var (
 	_ detect.AlertSink   = (*Sink)(nil)
 )
 
-// New connects, creates missing tables and starts the writers.
+// New connects, migrates the schema (see migrate.go) and starts the writers.
 func New(ctx context.Context, cfg Config) (*Sink, error) {
 	cfg = withDefaults(cfg)
 	conn, err := ch.Open(&ch.Options{
@@ -90,11 +90,9 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, stmt := range DDL(cfg.Database, cfg.TTLDays) {
-		if err := conn.Exec(ctx, stmt); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("clickhouse: %w", err)
-		}
+	if err := migrate(ctx, conn, cfg.Database, cfg.TTLDays); err != nil {
+		conn.Close()
+		return nil, err
 	}
 	s := &Sink{cfg: cfg, conn: conn, queue: make(chan batch, cfg.QueueBatches), stop: make(chan struct{}), idle: make(chan struct{})}
 	for range cfg.Cores + 1 {
