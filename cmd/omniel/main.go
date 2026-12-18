@@ -86,7 +86,8 @@ func newLogger(c LogConfig) (*slog.Logger, error) {
 	if err := level.UnmarshalText([]byte(c.Level)); err != nil {
 		return nil, fmt.Errorf("log.level: %w", err)
 	}
-	opts := &slog.HandlerOptions{Level: level}
+	logLevel.Set(level)
+	opts := &slog.HandlerOptions{Level: &logLevel}
 	switch c.Format {
 	case "text", "":
 		return slog.New(slog.NewTextHandler(os.Stderr, opts)), nil

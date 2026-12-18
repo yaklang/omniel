@@ -27,6 +27,10 @@ capture:
   max_other_flows: 1048576     # UDP, ICMP and other IP protocols
   tcp_idle_timeout: 30s        # TCP flow closed after this much silence
   other_idle_timeout: 1m
+  # tcpdump filter applied in the kernel to every core's socket; empty
+  # captures everything. Frames are seen with offloaded VLAN tags stripped.
+  # Can be changed by omniel-manager without a restart.
+  bpf: ""
 
 pcap:
   # Full packet retention. The oldest blocks are deleted when max_size is
@@ -65,3 +69,16 @@ api:
 log:
   level: info                  # debug, info, warn, error
   format: text                 # text or json
+
+manager:
+  # omniel-manager probe endpoint; empty (the default) runs standalone. See
+  # docs/manager.md. With a manager, its configuration is laid over this
+  # file (and the flags); this section always stays local.
+  url: https://manager.example.com:8443
+  name: sensor_a               # [a-z0-9_], default: host name
+  # Needed only for the first start, which enrolls: the token, or
+  # OMNIEL_ENROLL_TOKEN, and the CA fingerprint omniel-manager prints.
+  token: ""
+  ca_sha256: ""
+  state_dir: /var/lib/omniel/agent   # key, certificate, cached config
+  heartbeat: 10s

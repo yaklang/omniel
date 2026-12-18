@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { fetchHealth } from './api';
 import { IconActivity, IconAlert, IconFlows, IconLayers } from './components/Icons';
 import { AlertsPage } from './pages/AlertsPage';
+import { FleetPage } from './pages/FleetPage';
 import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -13,7 +14,8 @@ type Route =
   | { page: 'flows'; protocol?: string }
   | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' }
   | { page: 'protocols' }
-  | { page: 'alerts' };
+  | { page: 'alerts' }
+  | { page: 'fleet' };
 
 function parseLocation(): Route {
   const path = window.location.pathname;
@@ -32,6 +34,9 @@ function parseLocation(): Route {
   if (path === '/alerts') {
     return { page: 'alerts' };
   }
+  if (path === '/fleet') {
+    return { page: 'fleet' };
+  }
   return { page: 'overview' };
 }
 
@@ -47,6 +52,8 @@ function routeToUrl(r: Route): string {
       return '/protocols';
     case 'alerts':
       return '/alerts';
+    case 'fleet':
+      return '/fleet';
   }
 }
 
@@ -79,7 +86,7 @@ export const App: React.FC = () => {
 
   const openFlow = useCallback(
     (cid: string) => {
-      const from = route.page === 'flow-detail' ? route.from : route.page;
+      const from = route.page === 'flow-detail' ? route.from : route.page === 'fleet' ? undefined : route.page;
       navigate({ page: 'flow-detail', communityId: cid, from });
     },
     [navigate, route],
@@ -132,6 +139,16 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
+          {health?.backend === 'manager' && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'fleet' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'fleet' })}
+            >
+              <IconLayers />
+              <span>探针管理</span>
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-foot">
@@ -174,6 +191,7 @@ export const App: React.FC = () => {
         )}
         {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
         {route.page === 'alerts' && <AlertsPage onOpenFlow={openFlow} />}
+        {route.page === 'fleet' && <FleetPage />}
       </main>
     </div>
   );

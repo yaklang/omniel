@@ -1,0 +1,61 @@
+package main
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/yaklang/omniel/internal/agent"
+)
+
+func TestManagedOverlay(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	base.Capture.Cores = 4
+	base.Manager.URL = "https://m:8443"
+
+	next, err := overlay(base, agent.ManagedConfig{Version: 2, YAML: "capture:\n  bpf: tcp port 80\n  cores: 8\ndetect:\n  rules: false\nclickhouse:\n  database: omniel_probe_a\n  addr: [ch:9000]\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Capture.Interface != "eth1" || next.Capture.BPF != "tcp port 80" || next.ClickHouse.Database != "omniel_probe_a" {
+		t.Fatalf("overlay = %+v", next.Capture)
+	}
+	if base.ClickHouse.Addr[0] != "127.0.0.1:9000" {
+		t.Fatal("overlay modified the base config")
+	}
+	want := []string{"capture.bpf", "capture.cores", "clickhouse.addr", "clickhouse.database", "detect.rules"}
+	if got := diff(base, next); !reflect.DeepEqual(got, want) {
+		t.Fatalf("diff = %v, want %v", got, want)
+	}
+
+	for _, doc := range []string{"manager:\n  url: https://evil:1\n", "capture:\n  nosuch: 1\n", "capture:\n  cores: 0\n"} {
+		if _, err := overlay(base, agent.ManagedConfig{YAML: doc}); err == nil {
+			t.Errorf("overlay accepted %q", doc)
+		}
+	}
+}
+
+func TestManagedApplyHotKeys(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	n := &node{rules: &ruleSwitch{}}
+	n.rules.on.Store(true)
+	m := &managed{base: base, run: base, n: n}
+
+	pending, err := m.Apply(agent.ManagedConfig{Version: 2, YAML: "detect:\n  rules: false\nlog:\n  level: debug\ncapture:\n  cores: 2\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.rules.on.Load() || logLevel.Level().String() != "DEBUG" {
+		t.Error("hot keys not applied")
+	}
+	if strings.Join(pending, ",") != "capture.cores" {
+		t.Errorf("pending = %v", pending)
+	}
+	// Reverting the restart-only key clears the pending list.
+	pending, err = m.Apply(agent.ManagedConfig{Version: 3, YAML: "detect:\n  rules: false\n"})
+	if err != nil || len(pending) != 0 || logLevel.Level().String() != "INFO" {
+		t.Errorf("pending = %v, %v, level %v", pending, err, logLevel.Level())
+	}
+}
