@@ -4,6 +4,7 @@ import { IconActivity, IconAlert, IconFlows, IconLayers } from './components/Ico
 import { AlertsPage } from './pages/AlertsPage';
 import { FleetPage } from './pages/FleetPage';
 import { AssetsPage, IconAssets } from './pages/AssetsPage';
+import { FilesPage, IconFiles } from './pages/FilesPage';
 import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -18,14 +19,15 @@ import type { HealthStatus } from './types';
 type Route =
   | { page: 'overview' }
   | { page: 'flows'; protocol?: string }
-  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' }
+  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' | 'files' }
   | { page: 'protocols' }
   | { page: 'alerts' }
   | { page: 'users' }
   | { page: 'audit' }
   | { page: 'account' }
   | { page: 'fleet' }
-  | { page: 'assets' };
+  | { page: 'assets' }
+  | { page: 'files' };
 
 function parseLocation(): Route {
   const path = window.location.pathname;
@@ -53,6 +55,9 @@ function parseLocation(): Route {
   if (path === '/assets') {
     return { page: 'assets' };
   }
+  if (path === '/files') {
+    return { page: 'files' };
+  }
   return { page: 'overview' };
 }
 
@@ -76,6 +81,8 @@ function routeToUrl(r: Route): string {
       return '/fleet';
     case 'assets':
       return '/assets';
+    case 'files':
+      return '/files';
   }
 }
 
@@ -109,11 +116,11 @@ export const App: React.FC = () => {
 
   const openFlow = useCallback(
     (cid: string) => {
-      // Only the overview, flows, protocols and alerts pages open flows.
+      // Only the overview, flows, protocols, alerts and files pages open flows.
       const from =
         route.page === 'flow-detail'
           ? route.from
-          : (route.page as 'overview' | 'flows' | 'protocols' | 'alerts');
+          : (route.page as 'overview' | 'flows' | 'protocols' | 'alerts' | 'files');
       navigate({ page: 'flow-detail', communityId: cid, from });
     },
     [navigate, route],
@@ -178,6 +185,16 @@ export const App: React.FC = () => {
             >
               <IconAssets />
               <span>资产清单</span>
+            </button>
+          )}
+          {atLeast(me.role, 'analyst') && (
+            <button
+              type="button"
+              className={`nav-item ${activeNav === 'files' ? 'active' : ''}`}
+              onClick={() => navigate({ page: 'files' })}
+            >
+              <IconFiles />
+              <span>文件还原</span>
             </button>
           )}
           {atLeast(me.role, 'admin') && (
@@ -253,7 +270,9 @@ export const App: React.FC = () => {
                     ? { page: 'protocols' }
                     : route.from === 'overview'
                       ? { page: 'overview' }
-                      : { page: 'flows' },
+                      : route.from === 'files'
+                        ? { page: 'files' }
+                        : { page: 'flows' },
               )
             }
           />
@@ -265,6 +284,7 @@ export const App: React.FC = () => {
         {route.page === 'account' && <AccountPage />}
         {route.page === 'fleet' && <FleetPage />}
         {route.page === 'assets' && <AssetsPage />}
+        {route.page === 'files' && <FilesPage onOpenFlow={openFlow} />}
       </main>
     </div>
   );

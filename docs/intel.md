@@ -62,8 +62,8 @@ url,http://example.test/path?q=1
   inside encrypted TLS records are unavailable.
 - `ja3`, `ja4`, `ja3s` and `cert_sha256` match TLS hellos and visible
   certificates in the chain. Hex digests use contiguous digits.
-  `md5`, `sha1` and `sha256` are indexed separately for future file recovery
-  via `Engine.LookupFileHash`.
+  `md5`, `sha1` and `sha256` match files rebuilt from traffic, see
+  [files.md](files.md).
 
 Alerts use `source = 'intel'`, medium severity and the event or flow
 Community ID. JSON in `detail` includes the indicator, source metadata,

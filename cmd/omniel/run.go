@@ -52,6 +52,7 @@ type node struct {
 	rules    *ruleSwitch
 	mgr      *managed
 	assets   *asset.Sink
+	files    *fileNode
 }
 
 func run(ctx context.Context, cfg Config) error {
@@ -160,6 +161,9 @@ func (n *node) open(ctx context.Context) error {
 		}
 		n.events = append(n.events, n.intel)
 	}
+	if err := n.openFiles(startCtx); err != nil {
+		return err
+	}
 
 	c := cfg.Capture
 	n.engine, err = capture.Open(capture.Config{
@@ -176,6 +180,7 @@ func (n *node) open(ctx context.Context) error {
 			Events:     n.events,
 			Reassembly: pcaputil.TCPReassemblyOptions{MaxFlows: perCore(c.MaxTCPFlows, c.Cores), IdleTimeout: c.TCPIdle},
 			FlowLimits: pcaputil.FlowRecordLimits{MaxFlows: perCore(c.MaxFlows, c.Cores), IdleTimeout: c.FlowIdle},
+			Shark:      n.fileOptions(),
 		},
 	})
 	switch {
@@ -222,7 +227,7 @@ func (n *node) serve(ctx context.Context) error {
 		webFS = nil
 	}
 	srv := &http.Server{
-		Handler:           n.auth.Handler(api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI()})),
+		Handler:           n.auth.Handler(api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI(), Files: n.filesAPI()})),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	if n.cfg.API.DebugListen != "" {
@@ -231,6 +236,7 @@ func (n *node) serve(ctx context.Context) error {
 			Handler: debugvars.Handler(http.NotFoundHandler(), map[string]func() any{
 				"capture":    func() any { return n.engine.Stats() },
 				"clickhouse": func() any { return n.ch.Stats() },
+				"files":      func() any { return n.files.stats() },
 			}),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -336,6 +342,8 @@ func (n *node) sampleStats(ctx context.Context, stats *liveStats) {
 // close flushes the sinks and the PCAP store. Capture must have stopped.
 func (n *node) close() error {
 	var errs []error
+	// Files alert through the ClickHouse sink: close them first.
+	errs = append(errs, n.files.close())
 	if n.events != nil {
 		slog.Info("flushing logs to ClickHouse")
 		errs = append(errs, n.events.Close())

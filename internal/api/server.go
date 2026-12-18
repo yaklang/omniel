@@ -26,6 +26,8 @@ type ServerConfig struct {
 	BackendName string // Informational label exposed by /api/v1/health.
 	// Assets serves /api/v1/assets (internal/asset); nil disables it.
 	Assets http.Handler
+	// Files serves /api/v1/files (internal/files); nil disables it.
+	Files http.Handler
 }
 
 // Server serves Omniel's REST API and embedded single-page Web UI.
@@ -37,6 +39,7 @@ type Server struct {
 	backendName string
 	mux         *http.ServeMux
 	assets      http.Handler
+	files       http.Handler
 }
 
 // NewServer constructs an HTTP server handler from cfg.
@@ -72,6 +75,7 @@ func NewServer(cfg ServerConfig) *Server {
 		backendName: backendName,
 		mux:         http.NewServeMux(),
 		assets:      cfg.Assets,
+		files:       cfg.Files,
 	}
 	s.registerRoutes()
 	return s
@@ -94,6 +98,10 @@ func (s *Server) registerRoutes() {
 	if s.assets != nil {
 		s.mux.Handle("/api/v1/assets", s.assets)
 		s.mux.Handle("/api/v1/assets/", s.assets)
+	}
+	if s.files != nil {
+		s.mux.Handle("/api/v1/files", s.files)
+		s.mux.Handle("/api/v1/files/", s.files)
 	}
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown API endpoint")

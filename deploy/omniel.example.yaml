@@ -174,3 +174,19 @@ assets:
   networks: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10]
   flush_interval: 10s          # how often collected changes are written
   max_hosts_per_core: 65536    # hosts and services each core buffers between flushes
+
+files:
+  # Files rebuilt from HTTP/1.x, SMB2, FTP and TFTP: one row each in the
+  # ClickHouse table files (names, URI, MIME, sizes, MD5/SHA1/SHA256),
+  # matched against md5/sha1/sha256 intel indicators. See docs/files.md.
+  enabled: true
+  # Keep file contents, one copy per SHA-256, under dir; the oldest are
+  # deleted beyond max_size. Off (the default) records hashes only.
+  store: false
+  dir: /var/lib/omniel/files
+  max_size: 10GiB
+  max_file_size: 16MiB         # larger files are hashed, not stored
+  # Store only these sniffed types; an entry ending in "/" takes a whole
+  # type, e.g. [application/x-dosexec, application/x-elf, image/]. [] stores all.
+  mime: []
+  protocols: []                # http, smb2, ftp, tftp; [] stores all

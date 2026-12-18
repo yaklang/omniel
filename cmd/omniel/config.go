@@ -34,6 +34,7 @@ type Config struct {
 	Auth       auth.Config      `yaml:"auth"`
 	Manager    agent.Config     `yaml:"manager"`
 	Assets     AssetsConfig     `yaml:"assets"`
+	Files      FilesConfig      `yaml:"files"`
 }
 
 type CaptureConfig struct {
@@ -81,6 +82,16 @@ type AssetsConfig struct {
 	Networks      []netip.Prefix `yaml:"networks"`
 	FlushInterval time.Duration  `yaml:"flush_interval"`
 	MaxHosts      int            `yaml:"max_hosts_per_core"`
+}
+
+type FilesConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	Store       bool     `yaml:"store"`
+	Dir         string   `yaml:"dir"`
+	MaxSize     ByteSize `yaml:"max_size"`
+	MaxFileSize ByteSize `yaml:"max_file_size"`
+	MIME        []string `yaml:"mime"`
+	Protocols   []string `yaml:"protocols"`
 }
 
 type APIConfig struct {
@@ -134,6 +145,14 @@ func defaultConfig() Config {
 			FlushInterval: 10 * time.Second,
 			MaxHosts:      1 << 16,
 		},
+		Files: FilesConfig{
+			Enabled:     true,
+			Dir:         "/var/lib/omniel/files",
+			MaxSize:     10 << 30,
+			MaxFileSize: 16 << 20,
+			MIME:        []string{},
+			Protocols:   []string{},
+		},
 	}
 }
 
@@ -171,6 +190,14 @@ func (c *Config) validate() error {
 	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
 	check(c.API.Listen != "", "api.listen is required")
 	check(c.API.DebugListen == "" || isLoopback(c.API.DebugListen), "api.debug_listen must be a loopback address")
+	if f := c.Files; f.Enabled && f.Store {
+		check(f.Dir != "", "files.dir is required with files.store")
+		check(f.MaxFileSize > 0 && f.MaxFileSize <= f.MaxSize, "files.max_file_size must be positive and at most files.max_size")
+		check(f.MaxFileSize < 1<<31, "files.max_file_size must be below 2GiB")
+		for _, p := range f.Protocols {
+			check(p == "http" || p == "smb2" || p == "ftp" || p == "tftp", "files.protocols: %q is not http, smb2, ftp or tftp", p)
+		}
+	}
 	if err := c.Notify.Validate(); err != nil {
 		errs = append(errs, err)
 	}

@@ -73,7 +73,7 @@ func TestExampleConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if def := defaultConfig(); cfg.PCAP != def.PCAP || cfg.Capture.FanoutID != def.Capture.FanoutID || cfg.API != def.API ||
-		!reflect.DeepEqual(cfg.Assets, def.Assets) {
+		!reflect.DeepEqual(cfg.Assets, def.Assets) || !reflect.DeepEqual(cfg.Files, def.Files) {
 		t.Fatalf("example drifted from defaults: %+v", cfg)
 	}
 }

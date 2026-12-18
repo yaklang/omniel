@@ -1,0 +1,306 @@
+package files
+
+import (
+	"bytes"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/yaklang/shark"
+	"github.com/yaklang/shark/pcaputil"
+
+	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/intel"
+)
+
+type sinks struct {
+	mu     sync.Mutex
+	rows   []*Row
+	alerts []*detect.Alert
+}
+
+func (s *sinks) WriteFile(r *Row) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rows = append(s.rows, r)
+	return nil
+}
+
+func (s *sinks) WriteAlert(a *detect.Alert) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.alerts = append(s.alerts, a)
+	return nil
+}
+
+func (s *sinks) signatures() []uint64 {
+	var ids []uint64
+	for _, a := range s.alerts {
+		ids = append(ids, a.SignatureID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// pe is the body of the synthetic download: enough of a DOS header to be
+// sniffed as application/x-dosexec.
+var pe = append([]byte("MZ\x90\x00\x03\x00\x00\x00"), bytes.Repeat([]byte("omniel"), 300)...)
+
+// replayDownload feeds one HTTP GET of /tool.exe from server to client
+// through the production worker.
+func replayDownload(t *testing.T, r *Recorder, client, server net.IP) {
+	t.Helper()
+	opts := append([]shark.CaptureOption{pcaputil.WithCaptureReplayClock()}, r.CaptureOptions()...)
+	w, err := capture.NewWorker(0, capture.Options{Shark: opts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Unix(1800000000, 0)
+	seq := map[bool]uint32{true: 1000, false: 5000}
+	send := func(fromClient bool, flags string, payload []byte) {
+		t.Helper()
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: client, DstIP: server}
+		tcp := &layers.TCP{SrcPort: 41000, DstPort: 80, Seq: seq[fromClient], Ack: seq[!fromClient], Window: 65535,
+			SYN: flags == "S" || flags == "SA", ACK: flags != "S", PSH: len(payload) > 0, FIN: flags == "FA"}
+		if !fromClient {
+			ip.SrcIP, ip.DstIP = server, client
+			tcp.SrcPort, tcp.DstPort = 80, 41000
+		}
+		tcp.SetNetworkLayerForChecksum(ip)
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(payload)); err != nil {
+			t.Fatal(err)
+		}
+		wire := buf.Bytes()
+		w.Feed(wire, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+		ts = ts.Add(time.Millisecond)
+		seq[fromClient] += uint32(len(payload))
+		if tcp.SYN || tcp.FIN {
+			seq[fromClient]++
+		}
+	}
+	send(true, "S", nil)
+	send(false, "SA", nil)
+	send(true, "A", nil)
+	send(true, "PA", []byte("GET /dl/tool.exe HTTP/1.1\r\nHost: files.example\r\n\r\n"))
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", len(pe))
+	send(false, "PA", append([]byte(resp), pe...))
+	send(true, "FA", nil)
+	send(false, "FA", nil)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hashes(b []byte) (string, string) {
+	m, s := md5.Sum(b), sha256.Sum256(b)
+	return hex.EncodeToString(m[:]), hex.EncodeToString(s[:])
+}
+
+func iocEngine(t *testing.T, s *sinks, lines string) *intel.Engine {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ioc.txt")
+	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g, err := intel.New([]intel.Source{{Name: "lab", Path: path}}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+var (
+	lan      = net.IPv4(10, 1, 2, 3)
+	internet = net.IPv4(203, 0, 113, 80) // TEST-NET-3 is global unicast to netip
+)
+
+func TestRecorderStoresAndAlerts(t *testing.T) {
+	md5sum, sha := hashes(pe)
+	s := &sinks{}
+	v, err := OpenVault(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewRecorder(Options{Rows: s, Alerts: s, Vault: v, Policy: Policy{MaxFileSize: 1 << 20},
+		Intel: iocEngine(t, s, "md5 "+md5sum+"\nsha256 "+sha+"\n")})
+	replayDownload(t, r, lan, internet)
+	replayDownload(t, r, lan, internet)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(s.rows) != 2 {
+		t.Fatalf("%d rows", len(s.rows))
+	}
+	got := s.rows[0]
+	want := Row{
+		TS: got.TS, CommunityID: got.CommunityID, Transport: "tcp", Protocol: "http", Direction: "download",
+		SrcIP: got.SrcIP, SrcPort: 80, DstIP: got.DstIP, DstPort: 41000,
+		Filename: "tool.exe", URI: "/dl/tool.exe", Host: "files.example", ContentType: "application/octet-stream",
+		MIME: "application/x-dosexec", DeclaredSize: int64(len(pe)), Size: int64(len(pe)), Complete: true,
+		MD5: md5sum, SHA1: got.SHA1, SHA256: sha, Storage: StorageStored,
+	}
+	if *got != want || got.SrcIP.String() != "203.0.113.80" || got.CommunityID == "" || len(got.SHA1) != 40 {
+		t.Fatalf("row\n got %+v\nwant %+v", *got, want)
+	}
+	if s.rows[1].Storage != StorageDuplicate {
+		t.Errorf("second download: %s", s.rows[1].Storage)
+	}
+	f, err := v.Open(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if stored, _ := os.ReadFile(f.Name()); !bytes.Equal(stored, pe) {
+		t.Error("stored content differs")
+	}
+
+	// Per download: the rule, then the md5 and sha256 indicators.
+	if ids := s.signatures(); !slices.Equal(ids, []uint64{RuleExecutableDownload, RuleExecutableDownload, IntelFileHash, IntelFileHash, IntelFileHash, IntelFileHash}) {
+		t.Fatalf("alerts %v", ids)
+	}
+	for _, a := range s.alerts {
+		if a.CommunityID != got.CommunityID || a.SrcIP != "203.0.113.80" || a.DstIP != "10.1.2.3" || a.AppProto != "http" {
+			t.Errorf("alert endpoints %+v", a)
+		}
+		t.Log(a.Signature, a.Detail)
+	}
+	if st := r.Stats(); st.Files != 2 || st.Stored != 1 || st.Duplicates != 1 || st.Alerts != 6 {
+		t.Errorf("stats %+v", st)
+	}
+}
+
+func TestRecorderHashesOnly(t *testing.T) {
+	s := &sinks{}
+	r := NewRecorder(Options{Rows: s, Alerts: s, Rules: func() bool { return false }})
+	if len(r.CaptureOptions()) != 2 {
+		t.Fatal("capture options")
+	}
+	replayDownload(t, r, lan, internet)
+	// Internal to internal and the reverse direction never fire the rule.
+	r.opt.Rules = nil
+	replayDownload(t, r, lan, net.IPv4(192, 168, 1, 1))
+	replayDownload(t, r, internet, lan)
+	r.Close()
+	if len(s.rows) != 3 || len(s.alerts) != 0 {
+		t.Fatalf("%d rows, alerts %v", len(s.rows), s.signatures())
+	}
+	for _, row := range s.rows {
+		if row.Storage != StorageOff || row.SHA256 == "" {
+			t.Errorf("%+v", row)
+		}
+	}
+}
+
+func TestPolicy(t *testing.T) {
+	p := Policy{MaxFileSize: 100, MIME: []string{"application/x-dosexec", "image/"}, Protocols: []string{"http", "smb2"}}
+	ok := pcaputil.File{Protocol: "http", Complete: true, Size: 10, Content: make([]byte, 10), MIME: "application/x-dosexec"}
+	cases := []struct {
+		edit func(*pcaputil.File)
+		want string
+	}{
+		{func(*pcaputil.File) {}, ""},
+		{func(f *pcaputil.File) { f.MIME = "image/png" }, ""},
+		{func(f *pcaputil.File) { f.MIME = "text/html" }, StoragePolicy},
+		{func(f *pcaputil.File) { f.Protocol = "ftp" }, StoragePolicy},
+		{func(f *pcaputil.File) { f.Complete = false }, StorageIncomplete},
+		{func(f *pcaputil.File) { f.Size, f.Content = 0, nil }, StorageEmpty},
+		{func(f *pcaputil.File) { f.Size = 101 }, StorageTooLarge},
+		{func(f *pcaputil.File) { f.Content, f.ContentTruncated = nil, true }, StorageTooLarge},
+	}
+	for i, c := range cases {
+		f := ok
+		c.edit(&f)
+		if got := p.reason(&f); got != c.want {
+			t.Errorf("case %d: %q, want %q", i, got, c.want)
+		}
+	}
+	if (&Policy{MaxFileSize: 100}).reason(&ok) != "" {
+		t.Error("empty lists select everything")
+	}
+}
+
+func TestVaultEvictsOldest(t *testing.T) {
+	dir := t.TempDir()
+	v, err := OpenVault(dir, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for i := range 3 {
+		b := bytes.Repeat([]byte{byte('a' + i)}, 10)
+		_, sha := hashes(b)
+		if ok, err := v.Put(sha, b); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		keys = append(keys, sha)
+		// Distinct modification times order the files on reopen.
+		os.Chtimes(v.path(sha), time.Now(), time.Unix(int64(1000+i), 0))
+	}
+	if v.Has(keys[0]) || !v.Has(keys[1]) || !v.Has(keys[2]) {
+		t.Fatal("oldest not evicted")
+	}
+	if _, err := os.Stat(v.path(keys[0])); !os.IsNotExist(err) {
+		t.Fatal("evicted file still on disk")
+	}
+	if ok, err := v.Put(keys[2], bytes.Repeat([]byte("c"), 10)); ok || err != nil {
+		t.Fatal("duplicate stored again", err)
+	}
+	os.WriteFile(filepath.Join(dir, keys[1][:2], ".tmp-x"), nil, 0o600)
+
+	// Reopening with less room keeps the newest file only.
+	v, err = OpenVault(dir, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(keys[2]) {
+		t.Fatalf("reopened: %d files, %d bytes", n, used)
+	}
+	if _, err := os.Stat(filepath.Join(dir, keys[1][:2], ".tmp-x")); !os.IsNotExist(err) {
+		t.Error("temporary file left")
+	}
+}
+
+func TestDownload(t *testing.T) {
+	v, err := OpenVault(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sha := hashes(pe)
+	v.Put(sha, pe)
+	get := func(h http.Handler, query string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/files/download?"+query, nil))
+		return w
+	}
+	h := Handler(nil, v)
+	w := get(h, "sha256="+sha)
+	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), pe) || w.Header().Get("Content-Type") != "application/octet-stream" ||
+		w.Header().Get("Content-Disposition") != `attachment; filename="`+sha+`.bin"` {
+		t.Fatalf("%d %v", w.Code, w.Header())
+	}
+	_, missing := hashes([]byte("x"))
+	for _, c := range []struct {
+		h     http.Handler
+		query string
+		code  int
+	}{{h, "sha256=../../etc/passwd", 400}, {h, "sha256=" + missing, 404}, {Handler(nil, nil), "sha256=" + sha, 404}} {
+		if w := get(c.h, c.query); w.Code != c.code {
+			t.Errorf("%s: %d, want %d", c.query, w.Code, c.code)
+		}
+	}
+}

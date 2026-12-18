@@ -26,6 +26,9 @@ const (
 	actionTokenDelete = "token_delete"
 )
 
+// actionFileDownload audits downloads of stored files (internal/files).
+const actionFileDownload = "file_download"
+
 const (
 	auditDetailMax = 512
 	auditTailBytes = 8 << 20 // how far back the API reads
