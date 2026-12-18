@@ -102,24 +102,25 @@ func (m *Mapper) Close() {
 
 // msg is the per-event mapping context handed to protocol functions.
 type msg struct {
-	m      *Mapper
-	e      *shark.Event
-	ts     int64
-	meta   Meta
-	fields map[string]any
-	loaded bool
+	m    *Mapper
+	e    *shark.Event
+	ts   int64
+	meta Meta
 }
 
 func (c *msg) endpoints() bool {
 	src, err1 := netip.ParseAddrPort(c.e.Source)
 	dst, err2 := netip.ParseAddrPort(c.e.Destination)
-	proto := protoNumber(c.e.Transport)
-	if err1 != nil || err2 != nil || proto == 0 {
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	cid := pipeline.CommunityID(c.e.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port())
+	if cid == "" {
 		return false
 	}
 	c.meta = Meta{
 		TS:          c.e.Timestamp.UTC(),
-		CommunityID: CommunityID(proto, src.Addr(), src.Port(), dst.Addr(), dst.Port()),
+		CommunityID: cid,
 		SrcIP:       src.Addr(), SrcPort: src.Port(),
 		DstIP: dst.Addr(), DstPort: dst.Port(),
 		Transport: c.e.Transport,
@@ -127,14 +128,14 @@ func (c *msg) endpoints() bool {
 	return true
 }
 
-// f returns the event's field tree, nil when shark has none (context
-// required, incomplete or malformed messages).
-func (c *msg) f() map[string]any {
-	if !c.loaded {
-		c.fields, _ = c.e.GetFields()
-		c.loaded = true
-	}
-	return c.fields
+// visit runs fn on the event's borrowed field tree; fn does not run when
+// shark has none (context required, incomplete or malformed messages).
+// The tree is only valid inside fn: rows keep values through own.
+func (c *msg) visit(fn func(f map[string]any)) {
+	c.e.VisitFields(func(f map[string]any) error {
+		fn(f)
+		return nil
+	})
 }
 
 // reply is Meta for a row seen first through a reply: endpoints swapped so

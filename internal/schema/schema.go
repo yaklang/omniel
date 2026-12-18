@@ -59,6 +59,7 @@ var Tables = []Table{
 	{"dnp3", &DNP3{}, []string{"src_ip", "dst_ip"}, []string{"community_id"}},
 	{"s7comm", &S7Comm{}, []string{"src_ip", "dst_ip"}, []string{"community_id"}},
 	{"iec104", &IEC104{}, []string{"src_ip", "dst_ip"}, []string{"community_id"}},
+	{"alerts", &Alert{}, []string{"severity", "signature_id"}, []string{"community_id", "src_ip", "dst_ip"}},
 }
 
 // Conn is the closed-flow summary (pipeline.FlowRecord). ts is the first
@@ -118,14 +119,15 @@ type DNS struct {
 }
 
 // TLS is one cleartext handshake: ClientHello through the first
-// non-handshake record.
+// non-handshake record. ALPN is the negotiated protocol, empty for TLS 1.3
+// where it travels in the encrypted extensions.
 type TLS struct {
 	Meta
 	ClientVersion uint16    `ch:"client_version"`
 	Version       uint16    `ch:"version"`
 	Cipher        uint16    `ch:"cipher"`
 	SNI           string    `ch:"sni"`
-	ALPN          []string  `ch:"alpn"`
+	ALPN          string    `ch:"alpn" type:"LowCardinality(String)"`
 	JA3           string    `ch:"ja3"`
 	JA3S          string    `ch:"ja3s"`
 	JA4           string    `ch:"ja4"`
@@ -204,6 +206,7 @@ type LDAP struct {
 	Object     string `ch:"object"`
 	Scope      int8   `ch:"scope"`
 	SASLMech   string `ch:"sasl_mech" type:"LowCardinality(String)"`
+	Filter     string `ch:"filter"`
 	ResultCode int32  `ch:"result_code"`
 	Diagnostic string `ch:"diagnostic"`
 	Entries    uint32 `ch:"entries"`
@@ -217,15 +220,17 @@ type MySQL struct {
 	ServerVersion string `ch:"server_version" type:"LowCardinality(String)"`
 	Success       bool   `ch:"success"`
 	ErrorCode     uint16 `ch:"error_code"`
+	ErrorMsg      string `ch:"error_msg"`
 	Rows          uint64 `ch:"rows"`
 	AffectedRows  uint64 `ch:"affected_rows"`
 }
 
-// PostgreSQL is one decoded message; shark decodes startup, SSL and
-// authentication phases only.
+// PostgreSQL is one decoded message. Query holds the SQL of Query and
+// Parse messages.
 type PostgreSQL struct {
 	Meta
 	Message     string `ch:"message" type:"LowCardinality(String)"`
+	Query       string `ch:"query"`
 	User        string `ch:"user"`
 	Database    string `ch:"database"`
 	Application string `ch:"application" type:"LowCardinality(String)"`
@@ -235,30 +240,40 @@ type PostgreSQL struct {
 // Modbus is one request and its response.
 type Modbus struct {
 	Meta
-	TransID   uint16 `ch:"trans_id"`
-	UnitID    uint8  `ch:"unit_id"`
-	Func      uint8  `ch:"func"`
-	Exception bool   `ch:"exception"`
-	Answered  bool   `ch:"answered"`
+	TransID       uint16 `ch:"trans_id"`
+	UnitID        uint8  `ch:"unit_id"`
+	Func          uint8  `ch:"func"`
+	Address       uint16 `ch:"address"`
+	Quantity      uint16 `ch:"quantity"`
+	Exception     bool   `ch:"exception"`
+	ExceptionCode uint8  `ch:"exception_code"`
+	Answered      bool   `ch:"answered"`
 }
 
-// DNP3 is one link-layer frame.
+// DNP3 is one link-layer frame. Application columns are set when the frame
+// completes an application fragment.
 type DNP3 struct {
 	Meta
 	SrcAddr     uint16 `ch:"src_addr"`
 	DstAddr     uint16 `ch:"dst_addr"`
 	LinkControl uint8  `ch:"link_control"`
 	AppControl  uint8  `ch:"app_control"`
-	Func        uint8  `ch:"func"`
+	Function    string `ch:"function" type:"LowCardinality(String)"`
+	Role        string `ch:"role" type:"LowCardinality(String)"`
+	InReplyTo   string `ch:"in_reply_to" type:"LowCardinality(String)"`
+	IIN1        uint8  `ch:"iin1"`
+	IIN2        uint8  `ch:"iin2"`
 }
 
 // S7Comm is one TPKT/COTP PDU.
 type S7Comm struct {
 	Meta
-	COTPType uint8  `ch:"cotp_type"`
-	ROSCTR   uint8  `ch:"rosctr"`
-	Func     uint8  `ch:"func"`
-	PDURef   uint16 `ch:"pdu_ref"`
+	COTPType   uint8  `ch:"cotp_type"`
+	ROSCTR     uint8  `ch:"rosctr"`
+	Func       uint8  `ch:"func"`
+	PDURef     uint16 `ch:"pdu_ref"`
+	ErrorClass uint8  `ch:"error_class"`
+	ErrorCode  uint8  `ch:"error_code"`
 }
 
 // IEC104 is one APDU.
@@ -268,6 +283,21 @@ type IEC104 struct {
 	TypeID     uint8  `ch:"type_id"`
 	COT        uint8  `ch:"cot"`
 	CommonAddr uint16 `ch:"common_addr"`
+}
+
+// Alert is one detection (detect.Alert). Endpoints are :: when the source
+// reported none.
+type Alert struct {
+	Meta
+	Source      string `ch:"source" type:"LowCardinality(String)"`
+	Type        string `ch:"type" type:"LowCardinality(String)"`
+	SignatureID uint64 `ch:"signature_id"`
+	Signature   string `ch:"signature"`
+	Category    string `ch:"category" type:"LowCardinality(String)"`
+	Severity    uint8  `ch:"severity"`
+	AppProto    string `ch:"app_proto" type:"LowCardinality(String)"`
+	Action      string `ch:"action" type:"LowCardinality(String)"`
+	Detail      string `ch:"detail"`
 }
 
 func (*Conn) Table() string       { return "conn" }
@@ -285,3 +315,4 @@ func (*Modbus) Table() string     { return "modbus" }
 func (*DNP3) Table() string       { return "dnp3" }
 func (*S7Comm) Table() string     { return "s7comm" }
 func (*IEC104) Table() string     { return "iec104" }
+func (*Alert) Table() string      { return "alerts" }

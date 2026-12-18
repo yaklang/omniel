@@ -1,21 +1,17 @@
 package api
 
 import (
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
-	"net/netip"
+	"fmt"
 	"strings"
 
 	"github.com/yaklang/omniel/internal/pipeline"
 )
 
-// Severity levels ordered from most to least severe.
+// Severity names of detect.Alert severities 1, 2 and 3 or more.
 const (
-	SeverityCritical = "critical"
-	SeverityHigh     = "high"
-	SeverityMedium   = "medium"
-	SeverityLow      = "low"
+	SeverityHigh   = "high"
+	SeverityMedium = "medium"
+	SeverityLow    = "low"
 )
 
 // Flow is the JSON representation of a network session aligned with
@@ -93,25 +89,26 @@ type ProtocolLog struct {
 	Fields      map[string]any `json:"fields"`
 }
 
-// Alert represents a threat detection emitted by Suricata or metadata rules.
+// Alert is a stored detect.Alert. ID is derived from its content.
 type Alert struct {
-	ID          string         `json:"id"`
-	TimestampNs int64          `json:"ts_ns"`
-	CommunityID string         `json:"community_id"`
-	Severity    string         `json:"severity"`
-	SeverityNum int            `json:"severity_num"`
-	SignatureID uint64         `json:"signature_id"`
-	Signature   string         `json:"signature"`
-	Category    string         `json:"category"`
-	Source      string         `json:"source"` // "suricata" or "rule"
-	SrcIP       string         `json:"src_ip"`
-	SrcPort     uint16         `json:"src_port"`
-	DstIP       string         `json:"dst_ip"`
-	DstPort     uint16         `json:"dst_port"`
-	Transport   string         `json:"transport"`
-	Protocol    string         `json:"protocol"`
-	Action      string         `json:"action,omitempty"`
-	Metadata    map[string]any `json:"metadata,omitempty"`
+	ID          string `json:"id"`
+	TimestampNs int64  `json:"ts_ns"`
+	CommunityID string `json:"community_id"`
+	Source      string `json:"source"` // "suricata" or "rule"
+	Type        string `json:"type"`   // "alert" or "anomaly"
+	SignatureID uint64 `json:"signature_id"`
+	Signature   string `json:"signature"`
+	Category    string `json:"category"`
+	Severity    string `json:"severity"`     // high, medium, low
+	SeverityNum uint8  `json:"severity_num"` // detect.Alert.Severity, 1 is most severe
+	Transport   string `json:"transport"`
+	SrcIP       string `json:"src_ip"`
+	SrcPort     uint16 `json:"src_port"`
+	DstIP       string `json:"dst_ip"`
+	DstPort     uint16 `json:"dst_port"`
+	AppProto    string `json:"app_proto,omitempty"`
+	Action      string `json:"action,omitempty"`
+	Detail      string `json:"detail,omitempty"`
 }
 
 // FlowDetail joins a session summary with its protocol logs and alerts.
@@ -150,7 +147,8 @@ type ProtocolStat struct {
 	Packets  uint64 `json:"packets"`
 }
 
-// Overview is the payload returned by GET /api/v1/overview.
+// Overview is the payload returned by GET /api/v1/overview. Error is set
+// when the stored part could not be queried; live metrics are still filled.
 type Overview struct {
 	Window        string          `json:"window"`
 	GeneratedAtNs int64           `json:"generated_at_ns"`
@@ -159,6 +157,7 @@ type Overview struct {
 	Protocols     []ProtocolStat  `json:"protocols"`
 	RecentAlerts  []Alert         `json:"recent_alerts"`
 	TopFlows      []Flow          `json:"top_flows"`
+	Error         string          `json:"error,omitempty"`
 }
 
 // FlowFilter defines query parameters for session retrieval.
@@ -221,82 +220,56 @@ type AlertPageResult struct {
 	SeverityCounts map[string]int `json:"severity_counts"`
 }
 
-// CommunityIDv1 computes a standard Corelight Community ID v1 hash (seed=0)
-// for a 5-tuple. Returns empty string if either IP cannot be parsed.
-func CommunityIDv1(transport, srcIP, dstIP string, srcPort, dstPort uint16) string {
-	a, err1 := netip.ParseAddr(srcIP)
-	b, err2 := netip.ParseAddr(dstIP)
-	if err1 != nil || err2 != nil {
-		return ""
-	}
-	a = a.Unmap()
-	b = b.Unmap()
-
-	protoNum := transportNumber(transport)
-	// Canonical ordering: smaller (ip, port) first.
-	if a.Compare(b) > 0 || (a == b && srcPort > dstPort) {
-		a, b = b, a
-		srcPort, dstPort = dstPort, srcPort
-	}
-
-	h := sha1.New()
-	var buf [2]byte
-	// Seed = 0 (2 bytes, big-endian)
-	h.Write(buf[:])
-	h.Write(a.AsSlice())
-	h.Write(b.AsSlice())
-	// Protocol byte + 1-byte padding
-	h.Write([]byte{protoNum, 0})
-	if protoNum == 6 || protoNum == 17 || protoNum == 132 {
-		binary.BigEndian.PutUint16(buf[:], srcPort)
-		h.Write(buf[:])
-		binary.BigEndian.PutUint16(buf[:], dstPort)
-		h.Write(buf[:])
-	}
-	return "1:" + base64.StdEncoding.EncodeToString(h.Sum(nil))
-}
-
-func transportNumber(t string) byte {
-	switch strings.ToLower(t) {
-	case "tcp":
-		return 6
-	case "udp":
-		return 17
-	case "icmp":
-		return 1
-	case "icmpv6":
-		return 58
-	case "sctp":
-		return 132
-	default:
-		return 0
-	}
-}
-
-func severityToNum(s string) int {
-	switch strings.ToLower(s) {
-	case SeverityCritical, "1":
-		return 1
-	case SeverityHigh, "2":
-		return 2
-	case SeverityMedium, "3":
-		return 3
-	case SeverityLow, "4":
-		return 4
-	default:
-		return 4
-	}
-}
-
-func numToSeverity(n int) string {
+func severityName(n uint8) string {
 	switch n {
-	case 1:
-		return SeverityCritical
-	case 2:
+	case 0, 1:
 		return SeverityHigh
-	case 3:
+	case 2:
 		return SeverityMedium
-	default:
-		return SeverityLow
 	}
+	return SeverityLow
+}
+
+// severityNum is the inverse of severityName, 0 for unknown names.
+func severityNum(name string) uint8 {
+	switch strings.ToLower(name) {
+	case SeverityHigh:
+		return 1
+	case SeverityMedium:
+		return 2
+	case SeverityLow:
+		return 3
+	}
+	return 0
+}
+
+// summaryColumns are the protocol log columns shown as the one-line summary.
+var summaryColumns = map[string][]string{
+	"http":       {"method", "host", "uri", "status_code"},
+	"dns":        {"query", "qtype", "rcode", "answers"},
+	"tls":        {"sni", "version", "ja4", "subject"},
+	"ssh":        {"client", "server"},
+	"smb":        {"command", "resource", "file_name", "status"},
+	"kerberos":   {"request", "reply", "client", "service", "error_code"},
+	"ntlm":       {"msg_type", "domain", "user", "workstation"},
+	"ldap":       {"opcode", "object", "filter", "result_code"},
+	"mysql":      {"command", "arg", "error_code", "error_msg"},
+	"postgresql": {"message", "user", "database", "query"},
+	"modbus":     {"func", "address", "quantity", "exception_code"},
+	"dnp3":       {"function", "role", "in_reply_to"},
+	"s7comm":     {"rosctr", "func", "error_class"},
+	"iec104":     {"apci", "type_id", "cot", "common_addr"},
+}
+
+// summarize joins the non-zero summary columns as key=value.
+func summarize(protocol string, fields map[string]any) string {
+	var parts []string
+	for _, k := range summaryColumns[protocol] {
+		v := fields[k]
+		if a, ok := v.([]any); v == nil || v == "" || v == "0" || v == 0.0 || ok && len(a) == 0 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+	}
+	return strings.Join(parts, " ")
 }

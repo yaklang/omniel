@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // MockStore is an in-memory Store populated with realistic enterprise
@@ -346,15 +349,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityCritical, SeverityNum: 1, SignatureID: 2048912,
+					SeverityNum: 1, SignatureID: 2048912,
 					Signature: "ET MALWARE Observed Sliver C2 JA3 Fingerprint (TLS 1.3 Beacon)",
 					Category:  "Command and Control", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{
-						"mitre_tactic":    "TA0011",
-						"mitre_technique": "T1071.001",
-						"ja3":             "72a589da586844d7f0818ce684948eea",
-						"beacon_interval": "15.2s",
-					},
+					Detail: "mitre_tactic=TA0011 mitre_technique=T1071.001 ja3=72a589da586844d7f0818ce684948eea beacon_interval=15.2s",
 				},
 			},
 		},
@@ -392,23 +390,16 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityCritical, SeverityNum: 1, SignatureID: 2029441,
+					SeverityNum: 1, SignatureID: 2029441,
 					Signature: "ET WEB_SPECIFIC_APPS SQL Injection UNION SELECT Attempt in JSON Auth Body",
 					Category:  "Web Application Attack", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{
-						"http_uri":    "/api/v2/auth/login",
-						"http_method": "POST",
-						"matched_sql": "UNION SELECT NULL,version()",
-					},
+					Detail: "http_uri=/api/v2/auth/login http_method=POST matched_sql=UNION SELECT NULL,version()",
 				},
 				{
-					Severity: SeverityHigh, SeverityNum: 2, SignatureID: 900104,
+					SeverityNum: 1, SignatureID: 900104,
 					Signature: "Omniel Rule: Automated Scanner User-Agent (sqlmap) Targeting Internal Portal",
 					Category:  "Reconnaissance", Source: "rule", Action: "alert",
-					Metadata: map[string]any{
-						"rule_id":    "OMN-HTTP-004",
-						"user_agent": "sqlmap/1.8.11#stable",
-					},
+					Detail: "rule_id=OMN-HTTP-004 user_agent=sqlmap/1.8.11#stable",
 				},
 			},
 		},
@@ -423,9 +414,9 @@ func (s *MockStore) seed() {
 						"dialect":    "SMB 3.1.1",
 						"session_id": "0x0000180000000041",
 						"auth": map[string]any{
-							"mechanism": "NTLMSSP",
-							"domain":    "ROYALSEC",
-							"username":  "svc_deploy",
+							"mechanism":   "NTLMSSP",
+							"domain":      "ROYALSEC",
+							"username":    "svc_deploy",
 							"workstation": "WKSTN-FIN-044",
 						},
 						"operations": []map[string]any{
@@ -438,14 +429,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityCritical, SeverityNum: 1, SignatureID: 2027165,
+					SeverityNum: 1, SignatureID: 2027165,
 					Signature: "ET POLICY PsExec Service Binary Written to ADMIN$ Share (Lateral Movement)",
 					Category:  "Lateral Movement", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{
-						"share":           "ADMIN$",
-						"filename":        "PSEXESVC.exe",
-						"mitre_technique": "T1570",
-					},
+					Detail: "share=ADMIN$ filename=PSEXESVC.exe mitre_technique=T1570",
 				},
 			},
 		},
@@ -475,13 +462,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityHigh, SeverityNum: 2, SignatureID: 900201,
+					SeverityNum: 1, SignatureID: 900201,
 					Signature: "Omniel Rule: High-Entropy DNS TXT Tunneling Suspected",
 					Category:  "Exfiltration", Source: "rule", Action: "alert",
-					Metadata: map[string]any{
-						"qname":         "a9f4c081e7b2d10984aa11f0c321.exfil.ns-telemetry.org",
-						"label_entropy": 4.31,
-					},
+					Detail: "qname=a9f4c081e7b2d10984aa11f0c321.exfil.ns-telemetry.org label_entropy=4.31",
 				},
 			},
 		},
@@ -509,10 +493,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityHigh, SeverityNum: 2, SignatureID: 2001219,
+					SeverityNum: 1, SignatureID: 2001219,
 					Signature: "ET SCAN Potential SSH Brute Force Scan (14 Failed Attempts in 14s)",
 					Category:  "Attempted Administrator Privilege Gain", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{"hassh": "ec7378c1a92f5a8dde7e8b7a1ddf33d1", "attempts": 14},
+					Detail: "hassh=ec7378c1a92f5a8dde7e8b7a1ddf33d1 attempts=14",
 				},
 			},
 		},
@@ -553,10 +537,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityMedium, SeverityNum: 3, SignatureID: 900310,
+					SeverityNum: 2, SignatureID: 900310,
 					Signature: "Omniel Rule: Cleartext MySQL Query Accessing Sensitive Column (api_token)",
 					Category:  "Policy Violation", Source: "rule", Action: "alert",
-					Metadata: map[string]any{"database": "customer_prod", "table": "users", "column": "api_token"},
+					Detail: "database=customer_prod table=users column=api_token",
 				},
 			},
 		},
@@ -579,10 +563,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityHigh, SeverityNum: 2, SignatureID: 2036042,
+					SeverityNum: 1, SignatureID: 2036042,
 					Signature: "ET EXPLOIT Unauthenticated Redis CONFIG GET Enumeration",
 					Category:  "Attempted Information Leak", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{"command": "CONFIG GET dir"},
+					Detail: "command=CONFIG GET dir",
 				},
 			},
 		},
@@ -594,12 +578,12 @@ func (s *MockStore) seed() {
 				{
 					Protocol: "quic", Summary: "QUIC v1 (RFC 9000) SNI=storage.googleapis.com ALPN=h3",
 					Fields: map[string]any{
-						"version":   "0x00000001",
-						"sni":       "storage.googleapis.com",
-						"alpn":      "h3",
-						"dcid_len":  8,
-						"scid_len":  8,
-						"spin_bit":  true,
+						"version":  "0x00000001",
+						"sni":      "storage.googleapis.com",
+						"alpn":     "h3",
+						"dcid_len": 8,
+						"scid_len": 8,
+						"spin_bit": true,
 					},
 				},
 			},
@@ -718,10 +702,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityHigh, SeverityNum: 2, SignatureID: 2034188,
+					SeverityNum: 1, SignatureID: 2034188,
 					Signature: "ET HUNTING PowerShell Downloading .ps1 Script Directly from Raw IP",
 					Category:  "Malware Delivery", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{"uri": "/stage2/loader.ps1", "dst_ip": "45.142.212.19"},
+					Detail: "uri=/stage2/loader.ps1 dst_ip=45.142.212.19",
 				},
 			},
 		},
@@ -789,10 +773,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityMedium, SeverityNum: 3, SignatureID: 2031902,
+					SeverityNum: 2, SignatureID: 2031902,
 					Signature: "ET SCAN Sensitive Dotfile (/.env) Probing Against Edge Gateway",
 					Category:  "Web Application Attack", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{"uri": "/.env", "status": 404},
+					Detail: "uri=/.env status=404",
 				},
 			},
 		},
@@ -842,10 +826,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityLow, SeverityNum: 4, SignatureID: 900412,
+					SeverityNum: 3, SignatureID: 900412,
 					Signature: "Omniel Rule: Workstation Bypassed Internal AdGuard DNS (Direct 8.8.8.8 Query)",
 					Category:  "Policy Violation", Source: "rule", Action: "alert",
-					Metadata: map[string]any{"resolver": "8.8.8.8", "qname": "download.free-crack-tools.xyz"},
+					Detail: "resolver=8.8.8.8 qname=download.free-crack-tools.xyz",
 				},
 			},
 		},
@@ -921,10 +905,10 @@ func (s *MockStore) seed() {
 			},
 			alerts: []Alert{
 				{
-					Severity: SeverityLow, SeverityNum: 4, SignatureID: 2018412,
+					SeverityNum: 3, SignatureID: 2018412,
 					Signature: "ET SCAN ZGrab Automated CMS Path Enumeration",
 					Category:  "Reconnaissance", Source: "suricata", Action: "alert",
-					Metadata: map[string]any{"uri": "/wp-login.php"},
+					Detail: "uri=/wp-login.php",
 				},
 			},
 		},
@@ -935,7 +919,7 @@ func (s *MockStore) seed() {
 	for _, sd := range seeds {
 		last := now.Add(-sd.ago)
 		first := last.Add(-sd.dur)
-		cid := CommunityIDv1(sd.trans, sd.srcIP, sd.dstIP, sd.srcPort, sd.dstPort)
+		cid := pipeline.CommunityID(sd.trans, netip.MustParseAddr(sd.srcIP), netip.MustParseAddr(sd.dstIP), sd.srcPort, sd.dstPort)
 		fl := Flow{
 			CommunityID:         cid,
 			Transport:           sd.trans,
@@ -984,7 +968,9 @@ func (s *MockStore) seed() {
 			al.DstIP = sd.dstIP
 			al.DstPort = sd.dstPort
 			al.Transport = sd.trans
-			al.Protocol = sd.proto
+			al.AppProto = sd.proto
+			al.Type = "alert"
+			al.Severity = severityName(al.SeverityNum)
 			s.alerts = append(s.alerts, al)
 		}
 	}
@@ -1079,7 +1065,7 @@ func matchAlert(a Alert, f AlertFilter) bool {
 	if f.EndNs > 0 && a.TimestampNs > f.EndNs {
 		return false
 	}
-	if f.Severity != "" && !strings.EqualFold(a.Severity, numToSeverity(severityToNum(f.Severity))) {
+	if f.Severity != "" && !strings.EqualFold(a.Severity, f.Severity) {
 		return false
 	}
 	if f.CommunityID != "" && a.CommunityID != f.CommunityID {
@@ -1155,9 +1141,8 @@ func sliceBounds(total, page, pageSize int) (int, int) {
 
 func emptySeverityCounts() map[string]int {
 	return map[string]int{
-		SeverityCritical: 0,
-		SeverityHigh:     0,
-		SeverityMedium:   0,
-		SeverityLow:      0,
+		SeverityHigh:   0,
+		SeverityMedium: 0,
+		SeverityLow:    0,
 	}
 }

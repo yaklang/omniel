@@ -9,67 +9,28 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yaklang/omniel/internal/schema"
 )
 
-// ClickHouseSchema concentrates every ClickHouse table and column assumption
-// in one place so aligning with internal/sink/clickhouse DDL only touches
-// this file.
-//
-// Assumed DDL (derived from docs/architecture.md and pipeline.FlowRecord):
-//
-//	flows (
-//	    community_id String, transport LowCardinality(String),
-//	    src_ip String, dst_ip String, src_port UInt16, dst_port UInt16,
-//	    vlan UInt16, first_seen_ns Int64, last_seen_ns Int64,
-//	    packets_c2s UInt64, packets_s2c UInt64,
-//	    bytes_c2s UInt64, bytes_s2c UInt64,
-//	    tcp_flags_c2s UInt8, tcp_flags_s2c UInt8,
-//	    close_reason LowCardinality(String),
-//	    application_protocol LowCardinality(String)
-//	)
-//
-//	protocol_logs (
-//	    id String, ts_ns Int64, community_id String,
-//	    protocol LowCardinality(String), transport LowCardinality(String),
-//	    src_ip String, src_port UInt16, dst_ip String, dst_port UInt16,
-//	    summary String, fields_json String
-//	)
-//
-//	alerts (
-//	    id String, ts_ns Int64, community_id String,
-//	    severity LowCardinality(String), severity_num UInt8,
-//	    signature_id UInt64, signature String, category LowCardinality(String),
-//	    source LowCardinality(String),
-//	    src_ip String, src_port UInt16, dst_ip String, dst_port UInt16,
-//	    transport LowCardinality(String), protocol LowCardinality(String),
-//	    action LowCardinality(String), metadata_json String
-//	)
-//
-//	capture_stats (
-//	    ts_ns Int64, bps Float64, pps Float64,
-//	    dropped_packets UInt64, active_flows UInt64, capture_cores UInt16
-//	)
+// ClickHouseSchema names the tables written by internal/sink/clickhouse
+// (DDL generated from internal/schema). Flows come from the conn table,
+// alerts from the alerts table and protocol logs from every other table
+// in schema.Tables.
 type ClickHouseSchema struct {
-	Database     string
-	FlowsTable   string
-	ProtoTable   string
-	AlertsTable  string
-	StatsTable   string
+	Database    string
+	ConnTable   string
+	AlertsTable string
 }
 
-// DefaultClickHouseSchema returns the assumed table layout under database "omniel".
+// DefaultClickHouseSchema returns the sink's table layout under database "omniel".
 func DefaultClickHouseSchema() ClickHouseSchema {
-	return ClickHouseSchema{
-		Database:    "omniel",
-		FlowsTable:  "flows",
-		ProtoTable:  "protocol_logs",
-		AlertsTable: "alerts",
-		StatsTable:  "capture_stats",
-	}
+	return ClickHouseSchema{Database: "omniel", ConnTable: "conn", AlertsTable: "alerts"}
 }
 
 func (s ClickHouseSchema) table(name string) string {
@@ -78,6 +39,17 @@ func (s ClickHouseSchema) table(name string) string {
 	}
 	return s.Database + "." + name
 }
+
+// protocolTables are the per-protocol log tables.
+var protocolTables = func() []string {
+	var out []string
+	for _, t := range schema.Tables {
+		if t.Name != "conn" && t.Name != "alerts" {
+			out = append(out, t.Name)
+		}
+	}
+	return out
+}()
 
 // ClickHouseConfig configures the HTTP ClickHouse query backend.
 type ClickHouseConfig struct {
@@ -109,17 +81,11 @@ func NewClickHouseStore(cfg ClickHouseConfig) (*ClickHouseStore, error) {
 	if schema.Database == "" {
 		schema.Database = def.Database
 	}
-	if schema.FlowsTable == "" {
-		schema.FlowsTable = def.FlowsTable
-	}
-	if schema.ProtoTable == "" {
-		schema.ProtoTable = def.ProtoTable
+	if schema.ConnTable == "" {
+		schema.ConnTable = def.ConnTable
 	}
 	if schema.AlertsTable == "" {
 		schema.AlertsTable = def.AlertsTable
-	}
-	if schema.StatsTable == "" {
-		schema.StatsTable = def.StatsTable
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -159,53 +125,28 @@ func (s *ClickHouseStore) Health(ctx context.Context) error {
 // QueryFlows searches flows with filter and pagination.
 func (s *ClickHouseStore) QueryFlows(ctx context.Context, f FlowFilter) (PageResult[Flow], error) {
 	page, pageSize := normalizePage(f.Page, f.PageSize)
-	where, params := buildFlowWhere(f)
-
-	var countRows []struct {
-		Total flexInt64 `json:"total"`
-	}
-	countSQL := fmt.Sprintf("SELECT count() AS total FROM %s %s FORMAT JSONEachRow", s.schema.table(s.schema.FlowsTable), where)
-	if err := s.queryRows(ctx, countSQL, params, &countRows); err != nil {
+	where, params, err := buildFlowWhere(f)
+	if err != nil {
 		return PageResult[Flow]{}, err
 	}
-	total := 0
-	if len(countRows) > 0 {
-		total = int(countRows[0].Total)
+	conn := s.schema.table(s.schema.ConnTable)
+	total, err := s.count(ctx, "SELECT count() AS total FROM "+conn+" "+where, params)
+	if err != nil {
+		return PageResult[Flow]{}, err
 	}
-
-	orderExpr := flowOrderClause(f.SortBy, f.SortOrder)
-	offset := (page - 1) * pageSize
-	dataParams := cloneParams(params)
-	dataParams["limit"] = strconv.Itoa(pageSize)
-	dataParams["offset"] = strconv.Itoa(offset)
-
-	dataSQL := fmt.Sprintf(`
-SELECT
-	community_id, transport, src_ip, dst_ip, src_port, dst_port, vlan,
-	first_seen_ns, last_seen_ns,
-	packets_c2s, packets_s2c, bytes_c2s, bytes_s2c,
-	tcp_flags_c2s, tcp_flags_s2c, close_reason, application_protocol
-FROM %s
-%s
-ORDER BY %s
-LIMIT {limit:UInt32} OFFSET {offset:UInt32}
-FORMAT JSONEachRow`, s.schema.table(s.schema.FlowsTable), where, orderExpr)
-
+	params["limit"] = strconv.Itoa(pageSize)
+	params["offset"] = strconv.Itoa((page - 1) * pageSize)
 	var raw []chFlowRow
-	if err := s.queryRows(ctx, dataSQL, dataParams, &raw); err != nil {
+	err = s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s LIMIT {limit:UInt32} OFFSET {offset:UInt32} FORMAT JSONEachRow",
+		connColumns, conn, where, flowOrderClause(f.SortBy, f.SortOrder)), params, &raw)
+	if err != nil {
 		return PageResult[Flow]{}, err
 	}
 	items := make([]Flow, len(raw))
 	for i, r := range raw {
 		items[i] = r.toFlow()
 	}
-
-	return PageResult[Flow]{
-		Items:    items,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
-	}, nil
+	return PageResult[Flow]{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
 // GetFlow loads a single session by Community ID along with its protocol logs and alerts.
@@ -213,28 +154,16 @@ func (s *ClickHouseStore) GetFlow(ctx context.Context, communityID string) (*Flo
 	if communityID == "" {
 		return nil, ErrInvalidQuery
 	}
-	params := map[string]string{"cid": communityID}
-	flowSQL := fmt.Sprintf(`
-SELECT
-	community_id, transport, src_ip, dst_ip, src_port, dst_port, vlan,
-	first_seen_ns, last_seen_ns,
-	packets_c2s, packets_s2c, bytes_c2s, bytes_s2c,
-	tcp_flags_c2s, tcp_flags_s2c, close_reason, application_protocol
-FROM %s
-WHERE community_id = {cid:String}
-ORDER BY last_seen_ns DESC
-LIMIT 1
-FORMAT JSONEachRow`, s.schema.table(s.schema.FlowsTable))
-
 	var rows []chFlowRow
-	if err := s.queryRows(ctx, flowSQL, params, &rows); err != nil {
+	err := s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s WHERE community_id = {cid:String} ORDER BY %s DESC LIMIT 1 FORMAT JSONEachRow",
+		connColumns, s.schema.table(s.schema.ConnTable), lastSeenExpr), map[string]string{"cid": communityID}, &rows)
+	if err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
 		return nil, ErrNotFound
 	}
 	flow := rows[0].toFlow()
-
 	protos, err := s.QueryProtocols(ctx, ProtocolFilter{CommunityID: communityID, Page: 1, PageSize: 200})
 	if err != nil {
 		return nil, err
@@ -244,238 +173,372 @@ FORMAT JSONEachRow`, s.schema.table(s.schema.FlowsTable))
 		return nil, err
 	}
 	flow.AlertCount = alerts.Total
-	return &FlowDetail{
-		Flow:      flow,
-		Protocols: protos.Items,
-		Alerts:    alerts.Items,
-	}, nil
+	return &FlowDetail{Flow: flow, Protocols: protos.Items, Alerts: alerts.Items}, nil
 }
 
-// QueryProtocols queries decoded protocol logs.
+// QueryProtocols searches the per-protocol log tables. Each row's
+// non-common columns are returned as Fields.
 func (s *ClickHouseStore) QueryProtocols(ctx context.Context, f ProtocolFilter) (PageResult[ProtocolLog], error) {
 	page, pageSize := normalizePage(f.Page, f.PageSize)
-	where, params := buildProtocolWhere(f)
-
-	var countRows []struct {
-		Total flexInt64 `json:"total"`
+	union, params, err := s.protocolUnion(f)
+	if err != nil || union == "" {
+		return PageResult[ProtocolLog]{Items: []ProtocolLog{}, Page: page, PageSize: pageSize}, err
 	}
-	countSQL := fmt.Sprintf("SELECT count() AS total FROM %s %s FORMAT JSONEachRow", s.schema.table(s.schema.ProtoTable), where)
-	if err := s.queryRows(ctx, countSQL, params, &countRows); err != nil {
+	total, err := s.count(ctx, "SELECT count() AS total FROM ("+union+")", params)
+	if err != nil {
 		return PageResult[ProtocolLog]{}, err
 	}
-	total := 0
-	if len(countRows) > 0 {
-		total = int(countRows[0].Total)
-	}
-
-	dataParams := cloneParams(params)
-	dataParams["limit"] = strconv.Itoa(pageSize)
-	dataParams["offset"] = strconv.Itoa((page - 1) * pageSize)
-
-	dataSQL := fmt.Sprintf(`
-SELECT id, ts_ns, community_id, protocol, transport, src_ip, src_port, dst_ip, dst_port, summary, fields_json
-FROM %s
-%s
-ORDER BY ts_ns DESC
-LIMIT {limit:UInt32} OFFSET {offset:UInt32}
-FORMAT JSONEachRow`, s.schema.table(s.schema.ProtoTable), where)
-
+	params["limit"] = strconv.Itoa(pageSize)
+	params["offset"] = strconv.Itoa((page - 1) * pageSize)
 	var raw []chProtocolRow
-	if err := s.queryRows(ctx, dataSQL, dataParams, &raw); err != nil {
+	err = s.queryRows(ctx, `SELECT hex(cityHash64(protocol, ts, community_id, fields)) AS id, protocol,
+	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, transport,
+	toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, fields
+FROM (`+union+`)
+ORDER BY ts DESC
+LIMIT {limit:UInt32} OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, params, &raw)
+	if err != nil {
 		return PageResult[ProtocolLog]{}, err
 	}
 	items := make([]ProtocolLog, len(raw))
 	for i, r := range raw {
 		items[i] = r.toProtocolLog()
 	}
-	return PageResult[ProtocolLog]{
-		Items:    items,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
-	}, nil
+	return PageResult[ProtocolLog]{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
+}
+
+// protocolUnion selects the common columns plus a JSON object of the
+// table's own columns from every matching table. It is "" when the
+// protocol filter names no table.
+func (s *ClickHouseStore) protocolUnion(f ProtocolFilter) (string, map[string]string, error) {
+	where, params, err := buildProtocolWhere(f)
+	if err != nil {
+		return "", nil, err
+	}
+	var parts []string
+	for _, t := range protocolTables {
+		if f.Protocol != "" && !strings.EqualFold(f.Protocol, t) {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("SELECT '%s' AS protocol, ts, community_id, transport, src_ip, src_port, dst_ip, dst_port, "+
+			"formatRowNoNewline('JSONEachRow', * EXCEPT (ts, community_id, transport, src_ip, src_port, dst_ip, dst_port)) AS fields FROM %s %s",
+			t, s.schema.table(t), where))
+	}
+	return strings.Join(parts, "\nUNION ALL\n"), params, nil
 }
 
 // QueryAlerts queries detection alerts with severity breakdown.
 func (s *ClickHouseStore) QueryAlerts(ctx context.Context, f AlertFilter) (AlertPageResult, error) {
 	page, pageSize := normalizePage(f.Page, f.PageSize)
-	where, params := buildAlertWhere(f)
-
-	var countRows []struct {
-		Total flexInt64 `json:"total"`
-	}
-	countSQL := fmt.Sprintf("SELECT count() AS total FROM %s %s FORMAT JSONEachRow", s.schema.table(s.schema.AlertsTable), where)
-	if err := s.queryRows(ctx, countSQL, params, &countRows); err != nil {
+	alerts := s.schema.table(s.schema.AlertsTable)
+	where, params, err := buildAlertWhere(f)
+	if err != nil {
 		return AlertPageResult{}, err
 	}
-	total := 0
-	if len(countRows) > 0 {
-		total = int(countRows[0].Total)
+	total, err := s.count(ctx, "SELECT count() AS total FROM "+alerts+" "+where, params)
+	if err != nil {
+		return AlertPageResult{}, err
 	}
 
-	sevSQL := fmt.Sprintf("SELECT severity, count() AS cnt FROM %s %s GROUP BY severity FORMAT JSONEachRow", s.schema.table(s.schema.AlertsTable), where)
+	// The breakdown ignores the severity filter so the UI can show every bucket.
+	sevFilter := f
+	sevFilter.Severity = ""
+	sevWhere, sevParams, _ := buildAlertWhere(sevFilter)
 	var sevRows []struct {
-		Severity string    `json:"severity"`
+		Severity uint8     `json:"sev"`
 		Count    flexInt64 `json:"cnt"`
 	}
-	if err := s.queryRows(ctx, sevSQL, params, &sevRows); err != nil {
+	if err := s.queryRows(ctx, "SELECT least(severity, 3) AS sev, count() AS cnt FROM "+alerts+" "+sevWhere+" GROUP BY sev FORMAT JSONEachRow", sevParams, &sevRows); err != nil {
 		return AlertPageResult{}, err
 	}
 	sevCounts := emptySeverityCounts()
 	for _, r := range sevRows {
-		sevCounts[strings.ToLower(r.Severity)] = int(r.Count)
+		sevCounts[severityName(r.Severity)] += int(r.Count)
 	}
 
-	dataParams := cloneParams(params)
-	dataParams["limit"] = strconv.Itoa(pageSize)
-	dataParams["offset"] = strconv.Itoa((page - 1) * pageSize)
-
-	dataSQL := fmt.Sprintf(`
-SELECT id, ts_ns, community_id, severity, severity_num, signature_id, signature, category,
-       source, src_ip, src_port, dst_ip, dst_port, transport, protocol, action, metadata_json
-FROM %s
-%s
-ORDER BY ts_ns DESC
-LIMIT {limit:UInt32} OFFSET {offset:UInt32}
-FORMAT JSONEachRow`, s.schema.table(s.schema.AlertsTable), where)
-
+	params["limit"] = strconv.Itoa(pageSize)
+	params["offset"] = strconv.Itoa((page - 1) * pageSize)
 	var raw []chAlertRow
-	if err := s.queryRows(ctx, dataSQL, dataParams, &raw); err != nil {
+	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail)) AS id,
+	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, source, type, signature_id, signature, category, severity,
+	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail
+FROM `+alerts+` `+where+`
+ORDER BY ts DESC
+LIMIT {limit:UInt32} OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, params, &raw)
+	if err != nil {
 		return AlertPageResult{}, err
 	}
 	items := make([]Alert, len(raw))
 	for i, r := range raw {
 		items[i] = r.toAlert()
 	}
-
 	return AlertPageResult{
-		PageResult: PageResult[Alert]{
-			Items:    items,
-			Total:    total,
-			Page:     page,
-			PageSize: pageSize,
-		},
+		PageResult:     PageResult[Alert]{Items: items, Total: total, Page: page, PageSize: pageSize},
 		SeverityCounts: sevCounts,
 	}, nil
 }
 
-// QueryOverview aggregates throughput timeline, protocol breakdown and recent alerts.
+// QueryOverview aggregates closed flows and alerts of the window. Live
+// rates (bps, pps, drops, active flows) come from the StatsProvider; the
+// timeline spreads each flow's bytes over its first-seen bucket.
 func (s *ClickHouseStore) QueryOverview(ctx context.Context, window time.Duration) (Overview, error) {
 	if window <= 0 {
 		window = time.Hour
 	}
 	now := time.Now().UTC()
 	startNs := now.Add(-window).UnixNano()
+	step := max(int64(window/time.Second)/60, 1)
+	conn := s.schema.table(s.schema.ConnTable)
 	params := map[string]string{"start_ns": strconv.FormatInt(startNs, 10)}
 
-	// 1. Timeline from capture_stats
-	statsSQL := fmt.Sprintf(`
-SELECT ts_ns, bps, pps, dropped_packets, active_flows, capture_cores
-FROM %s
-WHERE ts_ns >= {start_ns:Int64}
-ORDER BY ts_ns ASC
-FORMAT JSONEachRow`, s.schema.table(s.schema.StatsTable))
-	var statRows []struct {
-		TsNs           flexInt64  `json:"ts_ns"`
-		BPS            float64    `json:"bps"`
-		PPS            float64    `json:"pps"`
-		DroppedPackets flexUint64 `json:"dropped_packets"`
-		ActiveFlows    flexUint64 `json:"active_flows"`
-		CaptureCores   int        `json:"capture_cores"`
+	var points []struct {
+		TsNs    flexInt64  `json:"ts_ns"`
+		Bytes   flexUint64 `json:"bytes"`
+		Packets flexUint64 `json:"packets"`
 	}
-	if err := s.queryRows(ctx, statsSQL, params, &statRows); err != nil {
+	err := s.queryRows(ctx, fmt.Sprintf(`SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL %d SECOND)) * 1000000000 AS ts_ns,
+	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets
+FROM %s WHERE ts >= fromUnixTimestamp64Nano({start_ns:Int64})
+GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
+	if err != nil {
 		return Overview{}, err
 	}
-
-	timeline := make([]TimelinePoint, len(statRows))
-	var metrics LiveMetrics
-	metrics.AlertsBySeverity = emptySeverityCounts()
-	var totalDropped uint64
-	for i, r := range statRows {
+	timeline := make([]TimelinePoint, len(points))
+	for i, p := range points {
 		timeline[i] = TimelinePoint{
-			TimestampNs:    int64(r.TsNs),
-			BPS:            r.BPS,
-			PPS:            r.PPS,
-			DroppedPackets: uint64(r.DroppedPackets),
-		}
-		totalDropped += uint64(r.DroppedPackets)
-	}
-	if len(statRows) > 0 {
-		last := statRows[len(statRows)-1]
-		metrics.BPS = last.BPS
-		metrics.PPS = last.PPS
-		metrics.ActiveFlows = uint64(last.ActiveFlows)
-		metrics.CaptureCores = last.CaptureCores
-		metrics.DroppedPackets = totalDropped
-		if last.PPS > 0 {
-			estTotalPkts := last.PPS * window.Seconds()
-			if estTotalPkts > 0 {
-				metrics.DropRate = float64(totalDropped) / estTotalPkts
-			}
+			TimestampNs: int64(p.TsNs),
+			BPS:         float64(p.Bytes) * 8 / float64(step),
+			PPS:         float64(p.Packets) / float64(step),
 		}
 	}
 
-	// 2. Protocol distribution
-	protoSQL := fmt.Sprintf(`
-SELECT
-	if(application_protocol = '', transport, application_protocol) AS protocol,
-	count() AS flows,
-	sum(bytes_c2s + bytes_s2c) AS bytes,
-	sum(packets_c2s + packets_s2c) AS packets
-FROM %s
-WHERE last_seen_ns >= {start_ns:Int64}
-GROUP BY protocol
-ORDER BY bytes DESC
-LIMIT 12
-FORMAT JSONEachRow`, s.schema.table(s.schema.FlowsTable))
 	var protoRows []struct {
 		Protocol string     `json:"protocol"`
 		Flows    flexUint64 `json:"flows"`
 		Bytes    flexUint64 `json:"bytes"`
 		Packets  flexUint64 `json:"packets"`
 	}
-	if err := s.queryRows(ctx, protoSQL, params, &protoRows); err != nil {
+	err = s.queryRows(ctx, `SELECT if(app_proto = '', transport, app_proto) AS protocol, count() AS flows,
+	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets
+FROM `+conn+` WHERE ts >= fromUnixTimestamp64Nano({start_ns:Int64})
+GROUP BY protocol ORDER BY bytes DESC LIMIT 12 FORMAT JSONEachRow`, params, &protoRows)
+	if err != nil {
 		return Overview{}, err
 	}
+	metrics := LiveMetrics{AlertsBySeverity: emptySeverityCounts()}
 	protocols := make([]ProtocolStat, len(protoRows))
 	for i, r := range protoRows {
-		protocols[i] = ProtocolStat{
-			Protocol: r.Protocol,
-			Flows:    uint64(r.Flows),
-			Bytes:    uint64(r.Bytes),
-			Packets:  uint64(r.Packets),
-		}
+		protocols[i] = ProtocolStat{Protocol: r.Protocol, Flows: uint64(r.Flows), Bytes: uint64(r.Bytes), Packets: uint64(r.Packets)}
 		metrics.TotalFlows += uint64(r.Flows)
 	}
 
-	// 3. Recent alerts & top flows
-	alertsRes, err := s.QueryAlerts(ctx, AlertFilter{StartNs: startNs, Page: 1, PageSize: 8})
+	alerts, err := s.QueryAlerts(ctx, AlertFilter{StartNs: startNs, Page: 1, PageSize: 8})
 	if err != nil {
 		return Overview{}, err
 	}
-	metrics.AlertsTotal = alertsRes.Total
-	metrics.AlertsBySeverity = alertsRes.SeverityCounts
+	metrics.AlertsTotal = alerts.Total
+	metrics.AlertsBySeverity = alerts.SeverityCounts
 
-	topFlowsRes, err := s.QueryFlows(ctx, FlowFilter{
-		StartNs:   startNs,
-		SortBy:    "bytes",
-		SortOrder: "desc",
-		Page:      1,
-		PageSize:  6,
-	})
+	top, err := s.QueryFlows(ctx, FlowFilter{StartNs: startNs, SortBy: "bytes", SortOrder: "desc", Page: 1, PageSize: 6})
 	if err != nil {
 		return Overview{}, err
 	}
-
 	return Overview{
 		Window:        window.String(),
 		GeneratedAtNs: now.UnixNano(),
 		Metrics:       metrics,
 		Timeline:      timeline,
 		Protocols:     protocols,
-		RecentAlerts:  alertsRes.Items,
-		TopFlows:      topFlowsRes.Items,
+		RecentAlerts:  alerts.Items,
+		TopFlows:      top.Items,
 	}, nil
+}
+
+func (s *ClickHouseStore) count(ctx context.Context, sql string, params map[string]string) (int, error) {
+	var rows []struct {
+		Total flexInt64 `json:"total"`
+	}
+	if err := s.queryRows(ctx, sql+" FORMAT JSONEachRow", params, &rows); err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	return int(rows[0].Total), nil
+}
+
+// conn columns as Flow fields. IPv6 columns are renamed so filters on
+// src_ip/dst_ip still see the column, not the string alias.
+const (
+	lastSeenExpr = "(toUnixTimestamp64Nano(ts) + duration_ns)"
+	connColumns  = `community_id, transport, toString(src_ip) AS src_addr, toString(dst_ip) AS dst_addr, src_port, dst_port, vlan,
+	toUnixTimestamp64Nano(ts) AS first_seen_ns, ` + lastSeenExpr + ` AS last_seen_ns,
+	orig_pkts, resp_pkts, orig_bytes, resp_bytes, orig_flags, resp_flags, close_reason, app_proto`
+)
+
+// where collects AND-ed conditions with their parameters.
+type where struct {
+	conds  []string
+	params map[string]string
+}
+
+func (w *where) add(cond, name, value string) {
+	w.conds = append(w.conds, cond)
+	if w.params == nil {
+		w.params = map[string]string{}
+	}
+	w.params[name] = value
+}
+
+// ip adds an endpoint condition; addresses are matched as stored (IPv6,
+// IPv4 mapped).
+func (w *where) ip(cond, name, value string) error {
+	a, err := netip.ParseAddr(value)
+	if err != nil {
+		return fmt.Errorf("%w: %s %q", ErrInvalidQuery, name, value)
+	}
+	w.add(cond, name, netip.AddrFrom16(a.As16()).String())
+	return nil
+}
+
+func (w *where) time(start, end int64) {
+	if start > 0 {
+		w.add("ts >= fromUnixTimestamp64Nano({start_ns:Int64})", "start_ns", strconv.FormatInt(start, 10))
+	}
+	if end > 0 {
+		w.add("ts <= fromUnixTimestamp64Nano({end_ns:Int64})", "end_ns", strconv.FormatInt(end, 10))
+	}
+}
+
+func (w *where) build() (string, map[string]string, error) {
+	if w.params == nil {
+		w.params = map[string]string{}
+	}
+	if len(w.conds) == 0 {
+		return "", w.params, nil
+	}
+	return "WHERE " + strings.Join(w.conds, " AND "), w.params, nil
+}
+
+func buildFlowWhere(f FlowFilter) (string, map[string]string, error) {
+	var w where
+	if f.StartNs > 0 {
+		w.add(lastSeenExpr+" >= {start_ns:Int64}", "start_ns", strconv.FormatInt(f.StartNs, 10))
+	}
+	if f.EndNs > 0 {
+		w.add("ts <= fromUnixTimestamp64Nano({end_ns:Int64})", "end_ns", strconv.FormatInt(f.EndNs, 10))
+	}
+	if err := endpoints(&w, f.IP, f.SrcIP, f.DstIP); err != nil {
+		return "", nil, err
+	}
+	if f.Port > 0 {
+		w.add("(src_port = {port:UInt16} OR dst_port = {port:UInt16})", "port", strconv.Itoa(int(f.Port)))
+	}
+	if f.SrcPort > 0 {
+		w.add("src_port = {src_port:UInt16}", "src_port", strconv.Itoa(int(f.SrcPort)))
+	}
+	if f.DstPort > 0 {
+		w.add("dst_port = {dst_port:UInt16}", "dst_port", strconv.Itoa(int(f.DstPort)))
+	}
+	if f.Protocol != "" {
+		w.add("lower(app_proto) = lower({protocol:String})", "protocol", f.Protocol)
+	}
+	if f.Transport != "" {
+		w.add("lower(transport) = lower({transport:String})", "transport", f.Transport)
+	}
+	if f.CommunityID != "" {
+		w.add("community_id = {cid:String}", "cid", f.CommunityID)
+	}
+	if f.Query != "" {
+		w.add("(positionCaseInsensitive(toString(src_ip), {q:String}) > 0 OR positionCaseInsensitive(toString(dst_ip), {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0 OR positionCaseInsensitive(app_proto, {q:String}) > 0)", "q", f.Query)
+	}
+	return w.build()
+}
+
+func endpoints(w *where, ip, src, dst string) error {
+	if ip != "" {
+		if err := w.ip("(src_ip = {ip:IPv6} OR dst_ip = {ip:IPv6})", "ip", ip); err != nil {
+			return err
+		}
+	}
+	if src != "" {
+		if err := w.ip("src_ip = {src_ip:IPv6}", "src_ip", src); err != nil {
+			return err
+		}
+	}
+	if dst != "" {
+		return w.ip("dst_ip = {dst_ip:IPv6}", "dst_ip", dst)
+	}
+	return nil
+}
+
+func buildProtocolWhere(f ProtocolFilter) (string, map[string]string, error) {
+	var w where
+	w.time(f.StartNs, f.EndNs)
+	if f.CommunityID != "" {
+		w.add("community_id = {cid:String}", "cid", f.CommunityID)
+	}
+	if err := endpoints(&w, f.IP, "", ""); err != nil {
+		return "", nil, err
+	}
+	if f.Query != "" {
+		w.add("(positionCaseInsensitive(fields, {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0)", "q", f.Query)
+	}
+	return w.build()
+}
+
+func buildAlertWhere(f AlertFilter) (string, map[string]string, error) {
+	var w where
+	w.time(f.StartNs, f.EndNs)
+	if f.Severity != "" {
+		n := severityNum(f.Severity)
+		if n == 0 {
+			return "", nil, fmt.Errorf("%w: severity %q", ErrInvalidQuery, f.Severity)
+		}
+		w.add("least(severity, 3) = {severity:UInt8}", "severity", strconv.Itoa(int(n)))
+	}
+	if f.CommunityID != "" {
+		w.add("community_id = {cid:String}", "cid", f.CommunityID)
+	}
+	if err := endpoints(&w, f.IP, "", ""); err != nil {
+		return "", nil, err
+	}
+	if f.Source != "" {
+		w.add("lower(source) = lower({source:String})", "source", f.Source)
+	}
+	if f.Category != "" {
+		w.add("lower(category) = lower({category:String})", "category", f.Category)
+	}
+	if f.Query != "" {
+		w.add("(positionCaseInsensitive(signature, {q:String}) > 0 OR positionCaseInsensitive(category, {q:String}) > 0 OR positionCaseInsensitive(detail, {q:String}) > 0 OR positionCaseInsensitive(toString(src_ip), {q:String}) > 0 OR positionCaseInsensitive(toString(dst_ip), {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0)", "q", f.Query)
+	}
+	return w.build()
+}
+
+func flowOrderClause(sortBy, order string) string {
+	dir := "DESC"
+	if strings.EqualFold(order, "asc") {
+		dir = "ASC"
+	}
+	switch strings.ToLower(sortBy) {
+	case "first_seen":
+		return "ts " + dir
+	case "bytes":
+		return "(orig_bytes + resp_bytes) " + dir
+	case "packets":
+		return "(orig_pkts + resp_pkts) " + dir
+	default:
+		return lastSeenExpr + " " + dir
+	}
+}
+
+// hostIP turns a stored IPv6 column back into the address as captured:
+// IPv4 unmapped, "::" (no address) empty.
+func hostIP(s string) string {
+	a, err := netip.ParseAddr(s)
+	if err != nil || a.IsUnspecified() {
+		return ""
+	}
+	return a.Unmap().String()
 }
 
 func (s *ClickHouseStore) queryRows(ctx context.Context, sql string, params map[string]string, dst any) error {
@@ -538,162 +601,6 @@ func decodeJSONEachRow(r io.Reader, dst any) error {
 	return json.Unmarshal(buf.Bytes(), dst)
 }
 
-func buildFlowWhere(f FlowFilter) (string, map[string]string) {
-	var conds []string
-	params := map[string]string{}
-	if f.StartNs > 0 {
-		conds = append(conds, "last_seen_ns >= {start_ns:Int64}")
-		params["start_ns"] = strconv.FormatInt(f.StartNs, 10)
-	}
-	if f.EndNs > 0 {
-		conds = append(conds, "first_seen_ns <= {end_ns:Int64}")
-		params["end_ns"] = strconv.FormatInt(f.EndNs, 10)
-	}
-	if f.IP != "" {
-		conds = append(conds, "(src_ip = {ip:String} OR dst_ip = {ip:String})")
-		params["ip"] = f.IP
-	}
-	if f.SrcIP != "" {
-		conds = append(conds, "src_ip = {src_ip:String}")
-		params["src_ip"] = f.SrcIP
-	}
-	if f.DstIP != "" {
-		conds = append(conds, "dst_ip = {dst_ip:String}")
-		params["dst_ip"] = f.DstIP
-	}
-	if f.Port > 0 {
-		conds = append(conds, "(src_port = {port:UInt16} OR dst_port = {port:UInt16})")
-		params["port"] = strconv.Itoa(int(f.Port))
-	}
-	if f.SrcPort > 0 {
-		conds = append(conds, "src_port = {src_port:UInt16}")
-		params["src_port"] = strconv.Itoa(int(f.SrcPort))
-	}
-	if f.DstPort > 0 {
-		conds = append(conds, "dst_port = {dst_port:UInt16}")
-		params["dst_port"] = strconv.Itoa(int(f.DstPort))
-	}
-	if f.Protocol != "" {
-		conds = append(conds, "lower(application_protocol) = lower({protocol:String})")
-		params["protocol"] = f.Protocol
-	}
-	if f.Transport != "" {
-		conds = append(conds, "lower(transport) = lower({transport:String})")
-		params["transport"] = f.Transport
-	}
-	if f.CommunityID != "" {
-		conds = append(conds, "community_id = {cid:String}")
-		params["cid"] = f.CommunityID
-	}
-	if f.Query != "" {
-		conds = append(conds, "(positionCaseInsensitive(src_ip, {q:String}) > 0 OR positionCaseInsensitive(dst_ip, {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0 OR positionCaseInsensitive(application_protocol, {q:String}) > 0)")
-		params["q"] = f.Query
-	}
-	if len(conds) == 0 {
-		return "", params
-	}
-	return "WHERE " + strings.Join(conds, " AND "), params
-}
-
-func buildProtocolWhere(f ProtocolFilter) (string, map[string]string) {
-	var conds []string
-	params := map[string]string{}
-	if f.StartNs > 0 {
-		conds = append(conds, "ts_ns >= {start_ns:Int64}")
-		params["start_ns"] = strconv.FormatInt(f.StartNs, 10)
-	}
-	if f.EndNs > 0 {
-		conds = append(conds, "ts_ns <= {end_ns:Int64}")
-		params["end_ns"] = strconv.FormatInt(f.EndNs, 10)
-	}
-	if f.Protocol != "" {
-		conds = append(conds, "lower(protocol) = lower({protocol:String})")
-		params["protocol"] = f.Protocol
-	}
-	if f.CommunityID != "" {
-		conds = append(conds, "community_id = {cid:String}")
-		params["cid"] = f.CommunityID
-	}
-	if f.IP != "" {
-		conds = append(conds, "(src_ip = {ip:String} OR dst_ip = {ip:String})")
-		params["ip"] = f.IP
-	}
-	if f.Query != "" {
-		conds = append(conds, "(positionCaseInsensitive(summary, {q:String}) > 0 OR positionCaseInsensitive(fields_json, {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0)")
-		params["q"] = f.Query
-	}
-	if len(conds) == 0 {
-		return "", params
-	}
-	return "WHERE " + strings.Join(conds, " AND "), params
-}
-
-func buildAlertWhere(f AlertFilter) (string, map[string]string) {
-	var conds []string
-	params := map[string]string{}
-	if f.StartNs > 0 {
-		conds = append(conds, "ts_ns >= {start_ns:Int64}")
-		params["start_ns"] = strconv.FormatInt(f.StartNs, 10)
-	}
-	if f.EndNs > 0 {
-		conds = append(conds, "ts_ns <= {end_ns:Int64}")
-		params["end_ns"] = strconv.FormatInt(f.EndNs, 10)
-	}
-	if f.Severity != "" {
-		conds = append(conds, "lower(severity) = lower({severity:String})")
-		params["severity"] = numToSeverity(severityToNum(f.Severity))
-	}
-	if f.CommunityID != "" {
-		conds = append(conds, "community_id = {cid:String}")
-		params["cid"] = f.CommunityID
-	}
-	if f.IP != "" {
-		conds = append(conds, "(src_ip = {ip:String} OR dst_ip = {ip:String})")
-		params["ip"] = f.IP
-	}
-	if f.Source != "" {
-		conds = append(conds, "lower(source) = lower({source:String})")
-		params["source"] = f.Source
-	}
-	if f.Category != "" {
-		conds = append(conds, "lower(category) = lower({category:String})")
-		params["category"] = f.Category
-	}
-	if f.Query != "" {
-		conds = append(conds, "(positionCaseInsensitive(signature, {q:String}) > 0 OR positionCaseInsensitive(category, {q:String}) > 0 OR positionCaseInsensitive(src_ip, {q:String}) > 0 OR positionCaseInsensitive(dst_ip, {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0)")
-		params["q"] = f.Query
-	}
-	if len(conds) == 0 {
-		return "", params
-	}
-	return "WHERE " + strings.Join(conds, " AND "), params
-}
-
-func flowOrderClause(sortBy, order string) string {
-	dir := "DESC"
-	if strings.EqualFold(order, "asc") {
-		dir = "ASC"
-	}
-	switch strings.ToLower(sortBy) {
-	case "first_seen":
-		return "first_seen_ns " + dir
-	case "bytes":
-		return "(bytes_c2s + bytes_s2c) " + dir
-	case "packets":
-		return "(packets_c2s + packets_s2c) " + dir
-	default:
-		return "last_seen_ns " + dir
-	}
-}
-
-func cloneParams(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in)+2)
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
 // ClickHouse JSONEachRow encodes Int64/UInt64 as JSON strings by default.
 type flexInt64 int64
 
@@ -752,131 +659,120 @@ func (f *flexUint64) UnmarshalJSON(b []byte) error {
 }
 
 type chFlowRow struct {
-	CommunityID         string     `json:"community_id"`
-	Transport           string     `json:"transport"`
-	SrcIP               string     `json:"src_ip"`
-	DstIP               string     `json:"dst_ip"`
-	SrcPort             uint16     `json:"src_port"`
-	DstPort             uint16     `json:"dst_port"`
-	VLAN                uint16     `json:"vlan"`
-	FirstSeenNs         flexInt64  `json:"first_seen_ns"`
-	LastSeenNs          flexInt64  `json:"last_seen_ns"`
-	PacketsC2S          flexUint64 `json:"packets_c2s"`
-	PacketsS2C          flexUint64 `json:"packets_s2c"`
-	BytesC2S            flexUint64 `json:"bytes_c2s"`
-	BytesS2C            flexUint64 `json:"bytes_s2c"`
-	TCPFlagsC2S         uint8      `json:"tcp_flags_c2s"`
-	TCPFlagsS2C         uint8      `json:"tcp_flags_s2c"`
-	CloseReason         string     `json:"close_reason"`
-	ApplicationProtocol string     `json:"application_protocol"`
+	CommunityID string     `json:"community_id"`
+	Transport   string     `json:"transport"`
+	SrcIP       string     `json:"src_addr"`
+	DstIP       string     `json:"dst_addr"`
+	SrcPort     uint16     `json:"src_port"`
+	DstPort     uint16     `json:"dst_port"`
+	VLAN        uint16     `json:"vlan"`
+	FirstSeenNs flexInt64  `json:"first_seen_ns"`
+	LastSeenNs  flexInt64  `json:"last_seen_ns"`
+	OrigPkts    flexUint64 `json:"orig_pkts"`
+	RespPkts    flexUint64 `json:"resp_pkts"`
+	OrigBytes   flexUint64 `json:"orig_bytes"`
+	RespBytes   flexUint64 `json:"resp_bytes"`
+	OrigFlags   uint8      `json:"orig_flags"`
+	RespFlags   uint8      `json:"resp_flags"`
+	CloseReason string     `json:"close_reason"`
+	AppProto    string     `json:"app_proto"`
 }
 
 func (r chFlowRow) toFlow() Flow {
-	dur := int64(r.LastSeenNs) - int64(r.FirstSeenNs)
-	if dur < 0 {
-		dur = 0
-	}
 	return Flow{
 		CommunityID:         r.CommunityID,
 		Transport:           r.Transport,
-		SrcIP:               r.SrcIP,
-		DstIP:               r.DstIP,
+		SrcIP:               hostIP(r.SrcIP),
+		DstIP:               hostIP(r.DstIP),
 		SrcPort:             r.SrcPort,
 		DstPort:             r.DstPort,
 		VLAN:                r.VLAN,
 		FirstSeenNs:         int64(r.FirstSeenNs),
 		LastSeenNs:          int64(r.LastSeenNs),
-		DurationNs:          dur,
-		PacketsC2S:          uint64(r.PacketsC2S),
-		PacketsS2C:          uint64(r.PacketsS2C),
-		TotalPackets:        uint64(r.PacketsC2S) + uint64(r.PacketsS2C),
-		BytesC2S:            uint64(r.BytesC2S),
-		BytesS2C:            uint64(r.BytesS2C),
-		TotalBytes:          uint64(r.BytesC2S) + uint64(r.BytesS2C),
-		TCPFlagsC2S:         r.TCPFlagsC2S,
-		TCPFlagsS2C:         r.TCPFlagsS2C,
+		DurationNs:          int64(r.LastSeenNs) - int64(r.FirstSeenNs),
+		PacketsC2S:          uint64(r.OrigPkts),
+		PacketsS2C:          uint64(r.RespPkts),
+		TotalPackets:        uint64(r.OrigPkts) + uint64(r.RespPkts),
+		BytesC2S:            uint64(r.OrigBytes),
+		BytesS2C:            uint64(r.RespBytes),
+		TotalBytes:          uint64(r.OrigBytes) + uint64(r.RespBytes),
+		TCPFlagsC2S:         r.OrigFlags,
+		TCPFlagsS2C:         r.RespFlags,
 		CloseReason:         r.CloseReason,
-		ApplicationProtocol: r.ApplicationProtocol,
+		ApplicationProtocol: r.AppProto,
 	}
 }
 
 type chProtocolRow struct {
 	ID          string          `json:"id"`
+	Protocol    string          `json:"protocol"`
 	TimestampNs flexInt64       `json:"ts_ns"`
 	CommunityID string          `json:"community_id"`
-	Protocol    string          `json:"protocol"`
 	Transport   string          `json:"transport"`
-	SrcIP       string          `json:"src_ip"`
+	SrcIP       string          `json:"src_addr"`
 	SrcPort     uint16          `json:"src_port"`
-	DstIP       string          `json:"dst_ip"`
+	DstIP       string          `json:"dst_addr"`
 	DstPort     uint16          `json:"dst_port"`
-	Summary     string          `json:"summary"`
-	FieldsJSON  json.RawMessage `json:"fields_json"`
+	FieldsJSON  json.RawMessage `json:"fields"`
 }
 
 func (r chProtocolRow) toProtocolLog() ProtocolLog {
+	fields := parseJSONMap(r.FieldsJSON)
 	return ProtocolLog{
 		ID:          r.ID,
 		TimestampNs: int64(r.TimestampNs),
 		CommunityID: r.CommunityID,
 		Protocol:    r.Protocol,
 		Transport:   r.Transport,
-		SrcIP:       r.SrcIP,
+		SrcIP:       hostIP(r.SrcIP),
 		SrcPort:     r.SrcPort,
-		DstIP:       r.DstIP,
+		DstIP:       hostIP(r.DstIP),
 		DstPort:     r.DstPort,
-		Summary:     r.Summary,
-		Fields:      parseJSONMap(r.FieldsJSON),
+		Summary:     summarize(r.Protocol, fields),
+		Fields:      fields,
 	}
 }
 
 type chAlertRow struct {
-	ID           string          `json:"id"`
-	TimestampNs  flexInt64       `json:"ts_ns"`
-	CommunityID  string          `json:"community_id"`
-	Severity     string          `json:"severity"`
-	SeverityNum  int             `json:"severity_num"`
-	SignatureID  flexUint64      `json:"signature_id"`
-	Signature    string          `json:"signature"`
-	Category     string          `json:"category"`
-	Source       string          `json:"source"`
-	SrcIP        string          `json:"src_ip"`
-	SrcPort      uint16          `json:"src_port"`
-	DstIP        string          `json:"dst_ip"`
-	DstPort      uint16          `json:"dst_port"`
-	Transport    string          `json:"transport"`
-	Protocol     string          `json:"protocol"`
-	Action       string          `json:"action"`
-	MetadataJSON json.RawMessage `json:"metadata_json"`
+	ID          string     `json:"id"`
+	TimestampNs flexInt64  `json:"ts_ns"`
+	CommunityID string     `json:"community_id"`
+	Source      string     `json:"source"`
+	Type        string     `json:"type"`
+	SignatureID flexUint64 `json:"signature_id"`
+	Signature   string     `json:"signature"`
+	Category    string     `json:"category"`
+	Severity    uint8      `json:"severity"`
+	Transport   string     `json:"transport"`
+	SrcIP       string     `json:"src_addr"`
+	SrcPort     uint16     `json:"src_port"`
+	DstIP       string     `json:"dst_addr"`
+	DstPort     uint16     `json:"dst_port"`
+	AppProto    string     `json:"app_proto"`
+	Action      string     `json:"action"`
+	Detail      string     `json:"detail"`
 }
 
 func (r chAlertRow) toAlert() Alert {
-	sev := strings.ToLower(r.Severity)
-	sevNum := r.SeverityNum
-	if sev == "" {
-		sev = numToSeverity(sevNum)
-	}
-	if sevNum == 0 {
-		sevNum = severityToNum(sev)
-	}
 	return Alert{
 		ID:          r.ID,
 		TimestampNs: int64(r.TimestampNs),
 		CommunityID: r.CommunityID,
-		Severity:    sev,
-		SeverityNum: sevNum,
+		Source:      r.Source,
+		Type:        r.Type,
 		SignatureID: uint64(r.SignatureID),
 		Signature:   r.Signature,
 		Category:    r.Category,
-		Source:      r.Source,
-		SrcIP:       r.SrcIP,
-		SrcPort:     r.SrcPort,
-		DstIP:       r.DstIP,
-		DstPort:     r.DstPort,
+		Severity:    severityName(r.Severity),
+		SeverityNum: r.Severity,
 		Transport:   r.Transport,
-		Protocol:    r.Protocol,
+		SrcIP:       hostIP(r.SrcIP),
+		SrcPort:     r.SrcPort,
+		DstIP:       hostIP(r.DstIP),
+		DstPort:     r.DstPort,
+		AppProto:    r.AppProto,
 		Action:      r.Action,
-		Metadata:    parseJSONMap(r.MetadataJSON),
+		Detail:      r.Detail,
 	}
 }
 

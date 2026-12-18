@@ -7,6 +7,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/shark"
 )
@@ -51,11 +52,23 @@ func TestSinkRoundTrip(t *testing.T) {
 	if err := s.WriteFlow(2, flow); err == nil {
 		t.Fatal("core outside the configured range accepted")
 	}
+	alert := &detect.Alert{
+		TsNs: flow.LastSeenNs, CommunityID: flow.CommunityID, Source: detect.SourceRule, Type: detect.TypeAlert,
+		SignatureID: 9100003, Signature: "OMNIEL TLS ClientHello on non-standard port", Category: "Suspicious encrypted channel",
+		Severity: detect.SeverityLow, Transport: "tcp", SrcIP: "127.0.0.1", SrcPort: 59262, DstIP: "127.0.0.1", DstPort: 18443,
+		AppProto: "tls", Detail: "port 18443",
+	}
+	if err := s.WriteAlert(alert); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteAlert(&detect.Alert{TsNs: flow.LastSeenNs, Source: detect.SourceSuricata, Type: detect.TypeAnomaly, Signature: "decoder.ipv4.trunc_pkt", Severity: detect.SeverityLow}); err != nil {
+		t.Fatal(err)
+	}
 	conn := s.conn
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if st := s.Stats(); st.Rows != 2 || st.DroppedRows+st.FailedRows != 0 {
+	if st := s.Stats(); st.Rows != 4 || st.DroppedRows+st.FailedRows != 0 {
 		t.Fatalf("stats %+v", st)
 	}
 
@@ -81,5 +94,16 @@ func TestSinkRoundTrip(t *testing.T) {
 	}
 	if dur != 100_000_000 || reason != "fin" || ts.UnixNano() != flow.FirstSeenNs {
 		t.Fatalf("conn row: %d %s %v", dur, reason, ts)
+	}
+	var sig, detail, dst string
+	var sid uint64
+	var sev uint8
+	row = conn.QueryRow(ctx, "SELECT signature_id, signature, severity, detail, community_id, toString(dst_ip), ts FROM "+db+".alerts WHERE source = 'rule'")
+	if err := row.Scan(&sid, &sig, &sev, &detail, &cid, &dst, &ts); err != nil {
+		t.Fatal(err)
+	}
+	if sid != alert.SignatureID || sig != alert.Signature || sev != alert.Severity || detail != alert.Detail ||
+		cid != alert.CommunityID || dst != "::ffff:127.0.0.1" || ts.UnixNano() != alert.TsNs {
+		t.Fatalf("alert row: %d %s %d %s %s %s %v", sid, sig, sev, detail, cid, dst, ts)
 	}
 }

@@ -1,4 +1,4 @@
-export type Severity = 'critical' | 'high' | 'medium' | 'low';
+export type Severity = 'high' | 'medium' | 'low';
 
 export interface Flow {
   community_id: string;
@@ -42,20 +42,21 @@ export interface Alert {
   id: string;
   ts_ns: number;
   community_id: string;
-  severity: Severity;
-  severity_num: number;
+  source: string;
+  type: string;
   signature_id: number;
   signature: string;
   category: string;
-  source: string;
+  severity: Severity;
+  severity_num: number;
+  transport: string;
   src_ip: string;
   src_port: number;
   dst_ip: string;
   dst_port: number;
-  transport: string;
-  protocol: string;
+  app_proto?: string;
   action?: string;
-  metadata?: Record<string, unknown>;
+  detail?: string;
 }
 
 export interface FlowDetail {
@@ -98,6 +99,7 @@ export interface Overview {
   protocols: ProtocolStat[];
   recent_alerts: Alert[];
   top_flows: Flow[];
+  error?: string;
 }
 
 export interface PageResult<T> {

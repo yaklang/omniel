@@ -180,15 +180,11 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, onB
                     SID {al.signature_id} · {al.source} · {formatTimeNs(al.ts_ns)}
                   </span>
                 </div>
-                {al.metadata && Object.keys(al.metadata).length > 0 && (
+                {al.detail && (
                   <div className="event-card-body">
                     <div className="kv-inline">
                       <span className="kv-tag">category={al.category}</span>
-                      {Object.entries(al.metadata).map(([k, v]) => (
-                        <span key={k} className="kv-tag">
-                          {k}={typeof v === 'object' ? JSON.stringify(v) : String(v)}
-                        </span>
-                      ))}
+                      <span className="kv-tag">{al.detail}</span>
                     </div>
                   </div>
                 )}

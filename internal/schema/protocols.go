@@ -1,11 +1,9 @@
 package schema
 
 import (
-	"encoding/binary"
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf16"
 )
 
 // protocols maps shark protocol names to their mapping functions.
@@ -27,13 +25,14 @@ var protocols = map[string]func(*msg){
 }
 
 // HTTP requests carry shark's transaction id; responses point back to it.
-func mapHTTP(c *msg) {
-	message := get(c.f(), "Message")
+func mapHTTP(c *msg) { c.visit(func(f map[string]any) { httpMessage(c, get(f, "Message")) }) }
+
+func httpMessage(c *msg, message any) {
 	if req, ok := get(message, "HTTP Request").(map[string]any); ok {
 		line, h := get(req, "FirstLine"), strs(get(req, "Headers"))
 		c.keep(c.e.TransactionID, &HTTP{
 			Meta:   c.meta,
-			Method: str(get(line, "Method")), URI: str(get(line, "Path")), Version: str(get(line, "Version")),
+			Method: own(get(line, "Method")), URI: own(get(line, "Path")), Version: own(get(line, "Version")),
 			Host: header(h, "Host"), UserAgent: header(h, "User-Agent"), Referrer: header(h, "Referer"),
 			ReqContentType: header(h, "Content-Type"),
 			ReqBodyLen:     uint64(len(str(get(req, "Body", "Octets")))),
@@ -52,10 +51,10 @@ func mapHTTP(c *msg) {
 	}
 	line, h := get(resp, "FirstLine"), strs(get(resp, "Headers"))
 	if r.Version == "" {
-		r.Version = str(get(line, "Version"))
+		r.Version = own(get(line, "Version"))
 	}
 	r.StatusCode = uint16(atoi(str(get(line, "Status"))))
-	r.StatusMsg = str(get(line, "Message"))
+	r.StatusMsg = own(get(line, "Message"))
 	r.RespContentType = header(h, "Content-Type")
 	r.Server = header(h, "Server")
 	r.Location = header(h, "Location")
@@ -64,11 +63,9 @@ func mapHTTP(c *msg) {
 }
 
 // A DNS response repeats the question, so it alone can fill a row.
-func mapDNS(c *msg) {
-	f := c.f()
-	if f == nil {
-		return
-	}
+func mapDNS(c *msg) { c.visit(func(f map[string]any) { dnsMessage(c, f) }) }
+
+func dnsMessage(c *msg, f map[string]any) {
 	if !boolean(f["Response"]) {
 		r := &DNS{Meta: c.meta}
 		dnsHeader(r, f)
@@ -100,7 +97,7 @@ func dnsHeader(r *DNS, f map[string]any) {
 	r.Opcode = uint8(num(f["Opcode"]))
 	r.RD = uint16(num(f["Flags"]))&0x0100 != 0
 	if q := list(f["Questions"]); len(q) > 0 {
-		r.Query = str(get(q[0], "Name"))
+		r.Query = own(get(q[0], "Name"))
 		r.QType = uint16(num(get(q[0], "Type")))
 		r.QClass = uint16(num(get(q[0], "Class")))
 	}
@@ -108,7 +105,7 @@ func dnsHeader(r *DNS, f map[string]any) {
 
 func dnsValue(rr any) string {
 	for _, k := range []string{"Address", "Target", "Exchange", "MNAME", "Text"} {
-		if v := str(get(rr, k)); v != "" {
+		if v := own(get(rr, k)); v != "" {
 			return v
 		}
 	}
@@ -118,7 +115,8 @@ func dnsValue(rr any) string {
 // A TLS row opens with the first handshake record and closes with the
 // first non-handshake record of the connection, after which nothing of the
 // handshake is in cleartext that shark reports. Every record is an event,
-// so the session view is read instead of GetFields' deep copy.
+// so the session view is read instead of GetFields' deep copy. The
+// ClientHello legacy version is the first JA3 field.
 func mapTLS(c *msg) {
 	f := c.e.Session
 	if f == nil {
@@ -142,17 +140,17 @@ func mapTLS(c *msg) {
 	if sni := str(f["SNI"]); sni != "" {
 		r.SNI = sni
 	}
+	if alpn := str(f["ALPN"]); alpn != "" {
+		r.ALPN = alpn
+	}
 	for _, hm := range msgs {
 		switch num(get(hm, "Type")) {
 		case 1:
-			if h, err := parseHello(c.e.Raw, 1); err == nil {
-				r.ClientVersion, r.ALPN, r.JA3, r.JA4 = h.version, h.alpn, h.JA3(), h.JA4()
-			}
+			r.JA3, r.JA4 = str(f["JA3"]), str(f["JA4"])
+			r.ClientVersion = uint16(atoi(str(f["JA3 String"])))
 		case 2:
 			r.Version, r.Cipher = uint16(num(f["Negotiated Version"])), uint16(num(f["Cipher Suite"]))
-			if h, err := parseHello(c.e.Raw, 2); err == nil {
-				r.JA3S = h.JA3S()
-			}
+			r.JA3S = str(f["JA3S"])
 		case 11:
 			certs := list(get(hm, "Certificates"))
 			if len(certs) == 0 {
@@ -242,43 +240,18 @@ func mapSMB(c *msg) {
 }
 
 func mapNTLM(c *msg, carrier string, auth map[string]any) {
-	token, _ := auth["Mechanism Token"].([]byte)
 	if mech, ok := auth["Mechanism"].(map[string]any); ok {
 		auth = mech
 	}
 	if str(auth["Protocol"]) != "NTLMSSP" {
 		return
 	}
-	r := &NTLM{
-		Meta: c.meta, Carrier: carrier,
-		MsgType: str(auth["Message Name"]), Domain: utf16le(auth["Domain Bytes"]),
+	c.emit(&NTLM{
+		Meta: c.meta, Carrier: carrier, MsgType: str(auth["Message Name"]),
+		Domain: str(auth["Domain"]), User: str(auth["User Name"]), Workstation: str(auth["Workstation"]),
 		TargetName: str(auth["Target Name"]), Challenge: str(auth["Server Challenge"]),
 		Flags: uint32(num(auth["Negotiate Flags"])),
-	}
-	if r.MsgType == "AUTHENTICATE" {
-		r.Domain, r.User, r.Workstation = ntlmIdentity(token)
-	}
-	c.emit(r)
-}
-
-// ntlmIdentity reads the domain, user and workstation security buffers of
-// an NTLMSSP AUTHENTICATE message, which shark keeps only as token bytes.
-func ntlmIdentity(t []byte) (domain, user, host string) {
-	if len(t) < 64 || string(t[:8]) != "NTLMSSP\x00" || binary.LittleEndian.Uint32(t[8:]) != 3 {
-		return "", "", ""
-	}
-	unicode := binary.LittleEndian.Uint32(t[60:])&1 != 0
-	field := func(at int) string {
-		n, off := int(binary.LittleEndian.Uint16(t[at:])), int(binary.LittleEndian.Uint32(t[at+4:]))
-		if off+n > len(t) {
-			return ""
-		}
-		if unicode {
-			return decodeUTF16(t[off : off+n])
-		}
-		return string(t[off : off+n])
-	}
-	return field(28), field(36), field(44)
+	})
 }
 
 // Kerberos requests and replies pair per connection; shark's semantic
@@ -317,34 +290,37 @@ func mapKerberos(c *msg) {
 	c.emit(r)
 }
 
-// LDAP operations pair by message id; search entries are counted on the
-// open search.
+// LDAP operations pair by message id; shark counts search entries.
 func mapLDAP(c *msg) {
 	s := c.e.Session
 	name, id := str(s["Message Name"]), num(s["Message ID"])
-	body, _ := get(c.f(), "LDAPMessage", name).(map[string]any)
 	switch {
 	case name == "UnbindRequest" || name == "AbandonRequest":
 		c.emit(&LDAP{Meta: c.meta, MessageID: id, Opcode: name, ResultCode: -1})
 	case strings.HasSuffix(name, "Request"):
-		r := &LDAP{Meta: c.meta, MessageID: id, Opcode: name, ResultCode: -1, Scope: -1, SASLMech: str(s["SASL Mechanism"])}
-		r.Object = first(str(get(body, "Directory Name Encoding", "Directory Name")), str(get(body, "Base Object Encoding", "Base Object")))
-		if v, ok := get(body, "Scope Encoding", "Scope").(uint32); ok {
-			r.Scope = int8(v)
+		r := &LDAP{
+			Meta: c.meta, MessageID: id, Opcode: name, ResultCode: -1, Scope: -1,
+			SASLMech: str(s["SASL Mechanism"]), Filter: str(s["Filter String"]),
 		}
+		c.visit(func(f map[string]any) {
+			body := get(f, "LDAPMessage", name)
+			r.Object = own(first(str(get(body, "Directory Name Encoding", "Directory Name")), str(get(body, "Base Object Encoding", "Base Object"))))
+			if v, ok := get(body, "Scope Encoding", "Scope").(uint32); ok {
+				r.Scope = int8(v)
+			}
+		})
 		c.keep(id, r)
 	case name == "SearchResultEntry" || name == "SearchResultReference":
-		if r, _ := c.take("ldap", id).(*LDAP); r != nil {
-			r.Entries++
-			c.keep(id, r)
-		}
 	case name != "":
 		r, _ := c.take("ldap", id).(*LDAP)
 		if r == nil {
 			r = &LDAP{Meta: c.reply(), MessageID: id, Opcode: name, Scope: -1}
 		}
-		r.ResultCode = int32(num(get(body, "Result Code Encoding", "Result Code")))
-		r.Diagnostic = str(get(body, "Diagnostic Message Encoding", "Diagnostic Message"))
+		r.ResultCode = int32(num(s["Result Code"]))
+		r.Entries = uint32(num(s["Entries Returned"]))
+		c.visit(func(f map[string]any) {
+			r.Diagnostic = own(get(f, "LDAPMessage", name, "Diagnostic Message Encoding", "Diagnostic Message"))
+		})
 		c.emit(r)
 	}
 }
@@ -358,7 +334,10 @@ func mapMySQL(c *msg) {
 		return
 	}
 	id := num(c.e.Session["Transaction ID"])
-	pkt := get(c.f(), "Classic Packet")
+	pkt := func(key string) (v string) {
+		c.visit(func(f map[string]any) { v = own(get(f, "Classic Packet", key)) })
+		return v
+	}
 	r, _ := c.take("mysql", id).(*MySQL)
 	switch layout {
 	case "greeting":
@@ -367,10 +346,10 @@ func mapMySQL(c *msg) {
 		if r == nil {
 			r = &MySQL{Meta: c.meta, Command: "login"}
 		}
-		r.Arg = str(get(pkt, "User Name"))
+		r.Arg = pkt("User Name")
 		c.keep(id, r)
 	case "command":
-		c.keep(id, &MySQL{Meta: c.meta, Command: str(meta["Command Name"]), Arg: str(get(pkt, "Query Bytes"))})
+		c.keep(id, &MySQL{Meta: c.meta, Command: str(meta["Command Name"]), Arg: pkt("Query Bytes")})
 	case "auth-switch", "auth-response", "auth-more-data":
 		if r != nil {
 			c.keep(id, r)
@@ -381,12 +360,15 @@ func mapMySQL(c *msg) {
 		}
 		r.ErrorCode = uint16(num(meta["Error Code"]))
 		r.Success = r.ErrorCode == 0 && !strings.HasPrefix(layout, "err")
+		if !r.Success {
+			r.ErrorMsg = pkt("Error Message")
+		}
 		r.Rows, r.AffectedRows = num(meta["Row Count"]), num(meta["Affected Rows"])
 		c.emit(r)
 	}
 }
 
-// Shark decodes the PostgreSQL startup, SSL and authentication phases.
+// One row per PostgreSQL message; Query and Parse carry the SQL.
 func mapPostgreSQL(c *msg) {
 	meta, _ := c.e.Metadata.(map[string]any)
 	name := str(meta["Message Name"])
@@ -397,6 +379,9 @@ func mapPostgreSQL(c *msg) {
 		return
 	}
 	r := &PostgreSQL{Meta: c.meta, Message: name, AuthMethod: strings.Join(strs(meta["Mechanisms"]), ",")}
+	if name == "Query" || name == "Parse" {
+		c.visit(func(f map[string]any) { r.Query = own(get(f, "Message", "Query Bytes")) })
+	}
 	for _, p := range list(meta["Parameters"]) {
 		switch v := str(get(p, "Value")); str(get(p, "Name")) {
 		case "user":
@@ -410,81 +395,64 @@ func mapPostgreSQL(c *msg) {
 	c.emit(r)
 }
 
-// Modbus pairs by transaction id: the first frame is the request.
+// Modbus pairs by transaction id; shark tells requests from responses.
 func mapModbus(c *msg) {
-	f := c.f()
-	if f == nil {
+	s := c.e.Session
+	if s == nil {
 		return
 	}
-	id := num(f["Transaction ID"])
-	fn := uint8(num(f["Function Code"]))
-	if r, _ := c.take("modbus", id).(*Modbus); r != nil {
-		r.Answered, r.Exception = true, fn&0x80 != 0
-		c.emit(r)
+	id, fn := num(s["Transaction ID"]), uint8(num(s["Function Code"]))
+	if str(s["Role"]) != "response" {
+		c.keep(id, &Modbus{
+			Meta: c.meta, TransID: uint16(id), UnitID: uint8(num(s["Unit ID"])), Func: fn,
+			Address: uint16(num(s["Address"])), Quantity: uint16(num(s["Quantity"])),
+		})
 		return
 	}
-	c.keep(id, &Modbus{Meta: c.meta, TransID: uint16(id), UnitID: uint8(num(f["Unit ID"])), Func: fn})
+	r, _ := c.take("modbus", id).(*Modbus)
+	if r == nil {
+		r = &Modbus{Meta: c.reply(), TransID: uint16(id), UnitID: uint8(num(s["Unit ID"])), Func: fn &^ 0x80}
+	}
+	r.Answered, r.Exception = true, boolean(s["Exception"])
+	r.ExceptionCode = uint8(num(s["Exception Code"]))
+	c.emit(r)
 }
 
-// Shark decodes the DNP3 link layer; application control and function code
-// come from the first transport segment when it starts a fragment.
 func mapDNP3(c *msg) {
-	f := c.f()
-	if f == nil {
+	s := c.e.Session
+	if s == nil {
 		return
 	}
-	r := &DNP3{
-		Meta: c.meta, SrcAddr: uint16(num(f["Source"])), DstAddr: uint16(num(f["Destination"])),
-		LinkControl: uint8(num(f["Control"])),
-	}
-	if td, _ := f["Transport Data"].([]byte); len(td) >= 3 && td[0]&0x40 != 0 {
-		r.AppControl, r.Func = td[1], td[2]
-	}
-	c.emit(r)
+	c.emit(&DNP3{
+		Meta: c.meta, SrcAddr: uint16(num(s["Source"])), DstAddr: uint16(num(s["Destination"])),
+		LinkControl: uint8(num(s["Control"])), AppControl: uint8(num(s["Application Control"])),
+		Function: str(s["Function"]), Role: str(s["Role"]), InReplyTo: str(s["In Reply To"]),
+		IIN1: uint8(num(s["IIN1"])), IIN2: uint8(num(s["IIN2"])),
+	})
 }
 
-// Shark stops at TPKT; the COTP header and S7 header are read from its
-// COTP bytes.
 func mapS7Comm(c *msg) {
-	f := c.f()
-	cotp, _ := f["COTP"].([]byte)
-	if len(cotp) < 2 {
+	s := c.e.Session
+	if s == nil {
 		return
 	}
-	r := &S7Comm{Meta: c.meta, COTPType: cotp[1]}
-	if s7 := cotp[min(int(cotp[0])+1, len(cotp)):]; len(s7) >= 10 && s7[0] == 0x32 {
-		r.ROSCTR, r.PDURef = s7[1], binary.BigEndian.Uint16(s7[4:])
-		param := 10
-		if r.ROSCTR == 2 || r.ROSCTR == 3 {
-			param = 12
-		}
-		if len(s7) > param && binary.BigEndian.Uint16(s7[6:]) > 0 {
-			r.Func = s7[param]
-		}
-	}
-	c.emit(r)
+	c.emit(&S7Comm{
+		Meta: c.meta, COTPType: uint8(num(s["COTP Type"])), ROSCTR: uint8(num(s["ROSCTR"])),
+		Func: uint8(num(s["Function"])), PDURef: uint16(num(s["PDU Reference"])),
+		ErrorClass: uint8(num(s["Error Class"])), ErrorCode: uint8(num(s["Error Code"])),
+	})
 }
 
-// IEC 104 APCI format comes from the control field; type, cause and common
-// address from the ASDU header.
 func mapIEC104(c *msg) {
-	f := c.f()
-	ctl, _ := f["Control"].([]byte)
-	if len(ctl) < 1 {
+	s := c.e.Session
+	format := str(s["Format"])
+	if format == "" {
 		return
 	}
-	r := &IEC104{Meta: c.meta, APCI: "I"}
-	switch {
-	case ctl[0]&1 == 0:
-	case ctl[0]&3 == 1:
-		r.APCI = "S"
-	default:
-		r.APCI = "U"
-	}
-	if asdu, _ := f["ASDU"].([]byte); len(asdu) >= 6 {
-		r.TypeID, r.COT, r.CommonAddr = asdu[0], asdu[2]&0x3f, binary.LittleEndian.Uint16(asdu[4:])
-	}
-	c.emit(r)
+	c.emit(&IEC104{
+		Meta: c.meta, APCI: format, TypeID: uint8(num(s["TypeID"])), COT: uint8(num(s["COT"])),
+		CommonAddr: uint16(num(get(s, "ASDU", "Common Address"))),
+	})
 }
 
 func first(vs ...string) string {
@@ -502,22 +470,4 @@ func atoi(s string) uint64 {
 		n = n*10 + uint64(s[i]-'0')
 	}
 	return n
-}
-
-// utf16le decodes shark's NTLM byte strings, which are UTF-16LE unless the
-// OEM code page was negotiated.
-func utf16le(v any) string {
-	b, _ := v.([]byte)
-	if len(b)%2 != 0 || len(b) >= 2 && b[1] != 0 {
-		return string(b)
-	}
-	return decodeUTF16(b)
-}
-
-func decodeUTF16(b []byte) string {
-	u := make([]uint16, len(b)/2)
-	for i := range u {
-		u[i] = binary.LittleEndian.Uint16(b[2*i:])
-	}
-	return string(utf16.Decode(u))
 }

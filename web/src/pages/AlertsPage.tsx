@@ -8,7 +8,7 @@ interface AlertsPageProps {
   onOpenFlow: (cid: string) => void;
 }
 
-const SEVERITIES: Severity[] = ['critical', 'high', 'medium', 'low'];
+const SEVERITIES: Severity[] = ['high', 'medium', 'low'];
 
 export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
   const [severity, setSeverity] = useState('');
@@ -178,7 +178,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                     <td>
                       <div style={{ fontWeight: 500 }}>{al.signature}</div>
                       <div className="mono text-muted" style={{ fontSize: 11 }}>
-                        SID {al.signature_id} · {al.protocol.toUpperCase()}
+                        SID {al.signature_id} · {(al.app_proto || al.type).toUpperCase()}
                       </div>
                     </td>
                     <td>

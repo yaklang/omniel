@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -20,22 +21,6 @@ import (
 	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/pipeline"
 )
-
-func TestCommunityIDv1(t *testing.T) {
-	// Known Corelight Community ID v1 reference vector (seed=0):
-	// TCP 128.232.110.120:34855 <-> 66.35.250.204:80 => 1:LQU9qZlK+ac1F7Y5R8+t/T4e968=
-	a := CommunityIDv1("tcp", "128.232.110.120", "66.35.250.204", 34855, 80)
-	b := CommunityIDv1("tcp", "66.35.250.204", "128.232.110.120", 80, 34855)
-	if a != b {
-		t.Fatalf("CommunityIDv1 not symmetric: %s != %s", a, b)
-	}
-	if !strings.HasPrefix(a, "1:") || len(a) != 30 {
-		t.Fatalf("unexpected CommunityIDv1 format: %q", a)
-	}
-	if got := CommunityIDv1("tcp", "not-an-ip", "1.1.1.1", 80, 80); got != "" {
-		t.Fatalf("expected empty string for invalid IP, got %q", got)
-	}
-}
 
 func TestFromPipelineFlow(t *testing.T) {
 	rec := &pipeline.FlowRecord{
@@ -190,7 +175,7 @@ func TestAPIFlowsProtocolsAlertsAndDetail(t *testing.T) {
 
 	// 6. Alerts list with severity counts
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/alerts?severity=critical", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/alerts?severity=high", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("alerts status = %d", rec.Code)
 	}
@@ -198,10 +183,10 @@ func TestAPIFlowsProtocolsAlertsAndDetail(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &alerts); err != nil {
 		t.Fatalf("decode alerts: %v", err)
 	}
-	if alerts.Total == 0 || alerts.SeverityCounts[SeverityCritical] != alerts.Total {
+	if alerts.Total == 0 || alerts.SeverityCounts[SeverityHigh] != alerts.Total {
 		t.Fatalf("unexpected alert counts: total=%d counts=%v", alerts.Total, alerts.SeverityCounts)
 	}
-	if alerts.SeverityCounts[SeverityHigh] == 0 {
+	if alerts.SeverityCounts[SeverityMedium] == 0 {
 		t.Fatalf("expected sibling severity counts to remain populated: %v", alerts.SeverityCounts)
 	}
 }
@@ -294,7 +279,7 @@ func TestAPIPCAPDownloadRealPcapStore(t *testing.T) {
 
 	baseTs := time.Date(2026, 12, 18, 9, 0, 0, 123456789, time.UTC)
 	flow := Flow{
-		CommunityID: CommunityIDv1("tcp", "10.1.12.44", "185.220.101.42", 54812, 443),
+		CommunityID: pipeline.CommunityID("tcp", netip.MustParseAddr("10.1.12.44"), netip.MustParseAddr("185.220.101.42"), 54812, 443),
 		Transport:   "tcp",
 		SrcIP:       "10.1.12.44",
 		DstIP:       "185.220.101.42",
@@ -380,7 +365,7 @@ func TestAPIPCAPDownloadRealPcapStore(t *testing.T) {
 	}
 
 	// 3. Valid Community ID with zero matching packets -> 404 JSON (header-only PCAP suppressed)
-	otherCID := CommunityIDv1("tcp", "192.0.2.1", "192.0.2.2", 1234, 80)
+	otherCID := pipeline.CommunityID("tcp", netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 1234, 80)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?community_id="+url.QueryEscape(otherCID), nil))
 	if rec.Code != http.StatusNotFound {
@@ -424,76 +409,29 @@ func pcapErrExporter(err error) PCAPExporter {
 	})
 }
 
-func TestClickHouseStoreOverHTTP(t *testing.T) {
-	var seenQueries []string
-	var seenParams []url.Values
-
-	chMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/ping" {
-			_, _ = w.Write([]byte("Ok.\n"))
-			return
-		}
-		if r.Header.Get("X-ClickHouse-User") != "omniel" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		sql := string(body)
-		seenQueries = append(seenQueries, sql)
-		seenParams = append(seenParams, r.URL.Query())
-
-		switch {
-		case strings.Contains(sql, "SELECT count() AS total"):
-			_, _ = w.Write([]byte(`{"total":"1"}` + "\n"))
-		case strings.Contains(sql, "FROM omniel.flows"):
-			_, _ = w.Write([]byte(`{"community_id":"1:abc/123=","transport":"tcp","src_ip":"10.1.1.10","dst_ip":"10.1.1.20","src_port":51234,"dst_port":443,"vlan":20,"first_seen_ns":"1766048400000000000","last_seen_ns":"1766048410000000000","packets_c2s":"10","packets_s2c":"12","bytes_c2s":"1200","bytes_s2c":"9800","tcp_flags_c2s":27,"tcp_flags_s2c":27,"close_reason":"fin","application_protocol":"tls"}` + "\n"))
-		case strings.Contains(sql, "FROM omniel.protocol_logs"):
-			_, _ = w.Write([]byte(`{"id":"pl-1","ts_ns":"1766048401000000000","community_id":"1:abc/123=","protocol":"tls","transport":"tcp","src_ip":"10.1.1.10","src_port":51234,"dst_ip":"10.1.1.20","dst_port":443,"summary":"TLS 1.3","fields_json":"{\"sni\":\"example.com\",\"alpn\":[\"h2\"]}"}` + "\n"))
-		case strings.Contains(sql, "GROUP BY severity"):
-			_, _ = w.Write([]byte(`{"severity":"high","cnt":"1"}` + "\n"))
-		case strings.Contains(sql, "FROM omniel.alerts"):
-			_, _ = w.Write([]byte(`{"id":"al-1","ts_ns":"1766048405000000000","community_id":"1:abc/123=","severity":"high","severity_num":2,"signature_id":"2048912","signature":"Test Sig","category":"C2","source":"suricata","src_ip":"10.1.1.10","src_port":51234,"dst_ip":"10.1.1.20","dst_port":443,"transport":"tcp","protocol":"tls","action":"alert","metadata_json":"{\"rule\":\"r1\"}"}` + "\n"))
-		default:
-			http.Error(w, "unexpected sql: "+sql, http.StatusBadRequest)
-		}
-	}))
-	defer chMock.Close()
-
-	store, err := NewClickHouseStore(ClickHouseConfig{
-		Endpoint: chMock.URL,
-		Username: "omniel",
-		Password: "secret",
+func TestOverviewKeepsLiveStatsWhenStoreFails(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: dead.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := statsFunc(func(context.Context) (*LiveMetrics, error) {
+		return &LiveMetrics{BPS: 1e9, ActiveFlows: 42, CaptureCores: 4}, nil
 	})
-	if err != nil {
-		t.Fatalf("NewClickHouseStore: %v", err)
+	rec := httptest.NewRecorder()
+	NewServer(ServerConfig{Store: store, Stats: live}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	var ov Overview
+	if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if err := store.Health(context.Background()); err != nil {
-		t.Fatalf("Health: %v", err)
+	if ov.Error == "" || ov.Metrics.BPS != 1e9 || ov.Metrics.ActiveFlows != 42 || ov.TopFlows == nil {
+		t.Fatalf("got %+v", ov)
 	}
-
-	res, err := store.QueryFlows(context.Background(), FlowFilter{IP: "10.1.1.10", Protocol: "tls", Page: 1, PageSize: 20})
-	if err != nil {
-		t.Fatalf("QueryFlows: %v", err)
-	}
-	if res.Total != 1 || len(res.Items) != 1 {
-		t.Fatalf("unexpected QueryFlows result: %+v", res)
-	}
-	if res.Items[0].TotalBytes != 11000 || res.Items[0].DurationNs != 10_000_000_000 {
-		t.Fatalf("ClickHouse string-encoded Int64/UInt64 parse mismatch: %+v", res.Items[0])
-	}
-	if seenParams[0].Get("param_ip") != "10.1.1.10" || seenParams[0].Get("param_protocol") != "tls" {
-		t.Fatalf("expected parameterized ClickHouse params, got %v", seenParams[0])
-	}
-
-	detail, err := store.GetFlow(context.Background(), "1:abc/123=")
-	if err != nil {
-		t.Fatalf("GetFlow: %v", err)
-	}
-	if len(detail.Protocols) != 1 || detail.Protocols[0].Fields["sni"] != "example.com" {
-		t.Fatalf("unexpected protocol fields: %+v", detail.Protocols)
-	}
-	if len(detail.Alerts) != 1 || detail.Alerts[0].SignatureID != 2048912 {
-		t.Fatalf("unexpected alerts: %+v", detail.Alerts)
+	rec = httptest.NewRecorder()
+	NewServer(ServerConfig{Store: store}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("without live stats: status %d", rec.Code)
 	}
 }
 

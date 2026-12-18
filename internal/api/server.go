@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yaklang/omniel/internal/pcapstore"
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // ServerConfig wires the data backends and optional embedded web assets.
@@ -118,8 +119,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	ov, err := s.store.QueryOverview(r.Context(), win)
 	if err != nil {
-		writeStoreError(w, err)
-		return
+		if s.stats == nil {
+			writeStoreError(w, err)
+			return
+		}
+		// Live counters stay useful while the store is down.
+		ov = Overview{
+			Window: win.String(), GeneratedAtNs: time.Now().UnixNano(), Error: err.Error(),
+			Metrics:  LiveMetrics{AlertsBySeverity: emptySeverityCounts()},
+			Timeline: []TimelinePoint{}, Protocols: []ProtocolStat{}, RecentAlerts: []Alert{}, TopFlows: []Flow{},
+		}
 	}
 	if s.stats != nil {
 		if snap, err := s.stats.LiveSnapshot(r.Context()); err == nil && snap != nil {
@@ -503,8 +512,8 @@ func parseIPProto(raw string) (uint8, error) {
 	if raw == "" {
 		return 6, nil // default TCP
 	}
-	if n := transportNumber(raw); n != 0 {
-		return n, nil
+	if n := pipeline.IPProtocol(raw); n != 0 {
+		return uint8(n), nil
 	}
 	v, err := strconv.ParseUint(raw, 10, 8)
 	if err != nil {

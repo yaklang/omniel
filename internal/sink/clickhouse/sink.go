@@ -2,18 +2,21 @@
 // pipeline.EventSink: each core maps events into rows and buffers them per
 // table; full or aged buffers go through a bounded queue to insert workers.
 // A core waits at most MaxBlock for queue space, then drops the batch.
+// It also implements detect.AlertSink with one more buffer of its own.
 package clickhouse
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/omniel/internal/schema"
 	"github.com/yaklang/shark"
@@ -57,11 +60,11 @@ type core struct {
 	seen   time.Time // wall time of the last event
 }
 
-// Sink is a pipeline.EventSink writing to ClickHouse.
+// Sink is a pipeline.EventSink and detect.AlertSink writing to ClickHouse.
 type Sink struct {
 	cfg   Config
 	conn  driver.Conn
-	cores []*core
+	cores []*core // Cores worker cores, then the alert buffer
 	queue chan batch
 	stop  chan struct{}
 	idle  chan struct{} // closed when the ticker has returned
@@ -70,7 +73,10 @@ type Sink struct {
 	rows, batches, dropped, failed atomic.Uint64
 }
 
-var _ pipeline.EventSink = (*Sink)(nil)
+var (
+	_ pipeline.EventSink = (*Sink)(nil)
+	_ detect.AlertSink   = (*Sink)(nil)
+)
 
 // New connects, creates missing tables and starts the writers.
 func New(ctx context.Context, cfg Config) (*Sink, error) {
@@ -91,7 +97,7 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		}
 	}
 	s := &Sink{cfg: cfg, conn: conn, queue: make(chan batch, cfg.QueueBatches), stop: make(chan struct{}), idle: make(chan struct{})}
-	for range cfg.Cores {
+	for range cfg.Cores + 1 {
 		c := &core{bufs: map[string][]schema.Row{}}
 		c.mapper = schema.NewMapper(func(r schema.Row) { s.buffer(c, r) })
 		c.mapper.Timeout = cfg.PairTimeout
@@ -136,8 +142,8 @@ func withDefaults(c Config) Config {
 }
 
 func (s *Sink) core(i int) (*core, error) {
-	if i < 0 || i >= len(s.cores) {
-		return nil, fmt.Errorf("clickhouse: core %d outside 0..%d", i, len(s.cores)-1)
+	if i < 0 || i >= s.cfg.Cores {
+		return nil, fmt.Errorf("clickhouse: core %d outside 0..%d", i, s.cfg.Cores-1)
 	}
 	return s.cores[i], nil
 }
@@ -165,6 +171,30 @@ func (s *Sink) WriteFlow(i int, f *pipeline.FlowRecord) error {
 	c.mapper.Flow(f)
 	c.mu.Unlock()
 	return nil
+}
+
+// WriteAlert stores an alert. It is safe for concurrent use.
+func (s *Sink) WriteAlert(a *detect.Alert) error {
+	c := s.cores[s.cfg.Cores]
+	c.mu.Lock()
+	s.buffer(c, &schema.Alert{
+		Meta: schema.Meta{
+			TS: time.Unix(0, a.TsNs).UTC(), CommunityID: a.CommunityID, Transport: a.Transport,
+			SrcIP: addr(a.SrcIP), SrcPort: a.SrcPort, DstIP: addr(a.DstIP), DstPort: a.DstPort,
+		},
+		Source: a.Source, Type: a.Type, SignatureID: a.SignatureID, Signature: a.Signature,
+		Category: a.Category, Severity: a.Severity, AppProto: a.AppProto, Action: a.Action, Detail: a.Detail,
+	})
+	c.mu.Unlock()
+	return nil
+}
+
+func addr(s string) netip.Addr {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.IPv6Unspecified()
+	}
+	return a
 }
 
 // buffer runs under c.mu.

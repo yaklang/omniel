@@ -77,8 +77,6 @@ export function shortCID(cid: string): string {
 
 export function severityLabel(sev: string): string {
   switch (sev) {
-    case 'critical':
-      return '严重';
     case 'high':
       return '高危';
     case 'medium':

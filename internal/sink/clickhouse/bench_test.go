@@ -10,6 +10,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/omniel/internal/schema"
 )
 
@@ -29,16 +30,9 @@ func (g *gen) meta(dport uint16, transport string) schema.Meta {
 	dst := netip.AddrFrom4([4]byte{byte(1 + g.r.IntN(223)), byte(g.r.IntN(16)), byte(g.r.IntN(16)), byte(g.r.IntN(200))})
 	sport := uint16(32768 + g.r.IntN(28000))
 	return schema.Meta{
-		TS: g.ts, CommunityID: schema.CommunityID(protoOf(transport), src, sport, dst, dport),
+		TS: g.ts, CommunityID: pipeline.CommunityID(transport, src, dst, sport, dport),
 		SrcIP: src, SrcPort: sport, DstIP: dst, DstPort: dport, Transport: transport,
 	}
-}
-
-func protoOf(t string) uint8 {
-	if t == "udp" {
-		return schema.ProtoUDP
-	}
-	return schema.ProtoTCP
 }
 
 func pool(n int, f func(i int) string) []string {
@@ -91,7 +85,7 @@ func (g *gen) row(table string) schema.Row {
 	case "tls":
 		i := g.r.IntN(len(domains))
 		return &schema.TLS{Meta: g.meta(443, "tcp"), ClientVersion: 0x0303, Version: 0x0304, Cipher: 0x1301, SNI: domains[i],
-			ALPN: []string{"h2", "http/1.1"}, JA3: g.pick(ja3s), JA3S: ja3s[i%len(ja3s)], JA4: g.pick(ja4s), CertSHA256: certs[i],
+			ALPN: "h2", JA3: g.pick(ja3s), JA3S: ja3s[i%len(ja3s)], JA4: g.pick(ja4s), CertSHA256: certs[i],
 			Subject: "CN=" + domains[i], Issuer: "CN=Example CA R3,O=Example", Serial: certs[i][:20], SAN: []string{domains[i], "*." + domains[i]},
 			NotBefore: time.Unix(1790000000, 0), NotAfter: time.Unix(1797000000, 0), ChainLen: 3, Established: true}
 	}

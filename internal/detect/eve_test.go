@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 func TestParseEve(t *testing.T) {
@@ -53,9 +55,8 @@ func TestParseEve(t *testing.T) {
 		if a.SrcPort == 0 {
 			continue
 		}
-		src := netip.AddrPortFrom(netip.MustParseAddr(a.SrcIP), a.SrcPort)
-		dst := netip.AddrPortFrom(netip.MustParseAddr(a.DstIP), a.DstPort)
-		if id := communityID(a.Transport, src, dst); id != a.CommunityID {
+		src, dst := netip.MustParseAddr(a.SrcIP), netip.MustParseAddr(a.DstIP)
+		if id := pipeline.CommunityID(a.Transport, src, dst, a.SrcPort, a.DstPort); id != a.CommunityID {
 			t.Errorf("community id %s, suricata %s", id, a.CommunityID)
 		}
 	}

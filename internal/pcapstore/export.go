@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"errors"
 	"io"
 	"os"
 	"slices"
-	"strings"
 
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
@@ -38,12 +36,11 @@ func (q Query) id() (digest, error) {
 		}
 		return t.id(), nil
 	}
-	raw, ok := strings.CutPrefix(q.CommunityID, "1:")
-	buf, err := base64.StdEncoding.Strict().DecodeString(raw)
-	if !ok || err != nil || len(buf) != len(digest{}) {
+	id, ok := parseCommunityID(q.CommunityID)
+	if !ok {
 		return digest{}, ErrInvalidQuery
 	}
-	return digest(buf), nil
+	return id, nil
 }
 
 type export struct {

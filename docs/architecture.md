@@ -19,6 +19,9 @@ API ◄── ClickHouse queries + PCAP retrieval ──► Web UI
   `EventSink` and `FlowRecord`. Change them only with agreement from every
   package that implements or calls them.
 - Community ID v1 joins flows, protocol logs, stored packets and alerts.
+  Every package computes it with shark (`pcaputil.CommunityID`, wrapped by
+  `pipeline.CommunityID` for transport names; pcapstore indexes
+  `pcaputil.CommunityIDHash`).
 - Timestamps are Unix nanoseconds in UTC.
 - Sinks are called serially per core and must copy any bytes they keep.
 
@@ -29,7 +32,7 @@ API ◄── ClickHouse queries + PCAP retrieval ──► Web UI
 | `internal/capture` | AF_PACKET fanout, per-core workers, shark wiring, capture stats |
 | `internal/pcapstore` | Time-block PCAP ring, flow index, retrieval by Community ID / 5-tuple and time |
 | `internal/schema` | Normalized log schema per protocol, mapping from shark fields |
-| `internal/sink/clickhouse` | DDL, batched writer implementing `EventSink` |
+| `internal/sink/clickhouse` | DDL, batched writer implementing `EventSink` and `detect.AlertSink` |
 | `internal/detect` | Suricata eve.json ingestion and metadata rules |
 | `internal/api`, `web/` | Query API and web UI |
 | `cmd/omniel` | Single binary wiring the above, see [deploy.md](deploy.md) |
