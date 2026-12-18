@@ -178,7 +178,7 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
-          {atLeast(me.role, 'analyst') && health?.backend !== 'manager' && (
+          {atLeast(me.role, 'analyst') && (
             <button
               type="button"
               className={`nav-item ${activeNav === 'assets' ? 'active' : ''}`}
@@ -286,7 +286,7 @@ export const App: React.FC = () => {
         {route.page === 'audit' && <AuditPage />}
         {route.page === 'account' && <AccountPage />}
         {route.page === 'fleet' && <FleetPage />}
-        {route.page === 'assets' && <AssetsPage />}
+        {route.page === 'assets' && <AssetsPage manager={health?.backend === 'manager'} />}
         {route.page === 'files' && <FilesPage onOpenFlow={openFlow} />}
       </main>
     </div>

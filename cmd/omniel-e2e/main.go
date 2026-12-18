@@ -13,7 +13,7 @@
 //     with tcpreplay, then logins and roles, live overview, flows, protocol
 //     tables, built-in rule, intel and Suricata alerts, webhook
 //     notifications, assets, PCAP retrieval and the audit log;
-//   - managed: omniel-manager and one enrolled probe, cross-probe queries,
+//   - managed: omniel-manager and two enrolled probes, cross-probe queries,
 //     PCAP retrieval through the manager and a configuration change that
 //     the probe applies without restart.
 //

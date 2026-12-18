@@ -30,7 +30,7 @@ type probeView struct {
 	} `json:"heartbeat"`
 }
 
-// managed runs omniel-manager with one enrolled probe: cross-probe queries,
+// managed runs omniel-manager with two successive probes: cross-probe queries,
 // PCAP retrieval through the manager and a hot configuration change.
 func (e *env) managed(ctx context.Context) {
 	s := e.s
@@ -65,33 +65,8 @@ func (e *env) managed(ctx context.Context) {
 		return
 	}
 
-	over := e.sensorConfig("probe", portProbeAPI)
-	over["manager"] = map[string]any{"url": "https://" + e.addr(portManagerAgent), "name": probeName, "token": token,
-		"ca_sha256": info.CA, "state_dir": e.path("probe/agent"), "heartbeat": "2s"}
-	if err := e.writeEve(e.path("probe/eve.json")); !s.check("probe eve.json", err) {
-		return
-	}
-	pcfg, err := e.probeConfig("probe.yaml", over)
-	if !s.check("probe config", err) {
-		return
-	}
-	probe, err := e.start("probe", e.o.bin+"/omniel", "-config", pcfg)
-	if !s.check("start probe", err) {
-		return
-	}
-	var pv probeView
-	if !s.check("probe enrolled and online", eventually(ctx, 30*time.Second, func() error {
-		if err := probe.running(); err != nil {
-			return err
-		}
-		if err := admin.get("/api/v1/fleet/probes/"+probeName, &pv); err != nil {
-			return err
-		}
-		if pv.Status != "online" || pv.Heartbeat == nil || pv.Heartbeat.Config.Version != pv.DesiredVersion || !pv.Heartbeat.ClickHouse.OK {
-			return fmt.Errorf("status %s, desired %d, heartbeat %+v", pv.Status, pv.DesiredVersion, pv.Heartbeat)
-		}
-		return nil
-	})) {
+	probe := e.startManagedProbe(ctx, admin, probeName, token, info.CA)
+	if probe == nil {
 		return
 	}
 	if !s.check("tcpreplay sample", e.replay(ctx)) {
@@ -123,7 +98,42 @@ func (e *env) managed(ctx context.Context) {
 
 	e.checkHotReload(ctx, admin)
 	s.check("probe stops cleanly", errors.Join(probe.stop(30*time.Second), logErrors(probe.log)))
+	e.checkFleetAssets(ctx, admin, token, info.CA)
 	s.check("manager stops cleanly", errors.Join(mgr.stop(15*time.Second), logErrors(mgr.log)))
+}
+
+func (e *env) startManagedProbe(ctx context.Context, admin *client, name, token, ca string) *proc {
+	s := e.s
+	over := e.sensorConfig(name, portProbeAPI)
+	over["manager"] = map[string]any{"url": "https://" + e.addr(portManagerAgent), "name": name, "token": token,
+		"ca_sha256": ca, "state_dir": e.path(name + "/agent"), "heartbeat": "2s"}
+	if err := e.writeEve(e.path(name + "/eve.json")); !s.check("probe eve.json", err) {
+		return nil
+	}
+	pcfg, err := e.probeConfig(name+".yaml", over)
+	if !s.check("probe config", err) {
+		return nil
+	}
+	probe, err := e.start(name, e.o.bin+"/omniel", "-config", pcfg)
+	if !s.check("start probe", err) {
+		return nil
+	}
+	var pv probeView
+	if !s.check(name+" enrolled and online", eventually(ctx, 30*time.Second, func() error {
+		if err := probe.running(); err != nil {
+			return err
+		}
+		if err := admin.get("/api/v1/fleet/probes/"+name, &pv); err != nil {
+			return err
+		}
+		if pv.Status != "online" || pv.Heartbeat == nil || pv.Heartbeat.Config.Version != pv.DesiredVersion || !pv.Heartbeat.ClickHouse.OK {
+			return fmt.Errorf("status %s, desired %d, heartbeat %+v", pv.Status, pv.DesiredVersion, pv.Heartbeat)
+		}
+		return nil
+	})) {
+		return nil
+	}
+	return probe
 }
 
 // checkHotReload pushes a global configuration with a capture filter that

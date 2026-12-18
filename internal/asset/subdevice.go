@@ -17,8 +17,8 @@ type SubDevice struct {
 	IP        netip.Addr `ch:"ip"` // the router
 	Network   uint16     `ch:"network"`
 	MAC       string     `ch:"mac"` // as shark formats it, e.g. "1d" for MS/TP
-	FirstSeen time.Time  `ch:"first_seen"`
-	LastSeen  time.Time  `ch:"last_seen"`
+	FirstSeen time.Time  `ch:"first_seen" json:"first_seen"`
+	LastSeen  time.Time  `ch:"last_seen" json:"last_seen"`
 	Identity  []string   `ch:"identity"`
 }
 
@@ -106,15 +106,23 @@ func (s *Store) insertSubDevices(ctx context.Context, subs []*SubDevice) error {
 	return b.Send()
 }
 
-// SubDevices returns the devices behind the given routers (IPv4 or IPv6
-// text).
-func (s *Store) SubDevices(ctx context.Context, ips []string) ([]SubDevice, error) {
-	if len(ips) == 0 {
+// SubDeviceRow is a sub-device as queried, with its probe database on
+// the manager.
+type SubDeviceRow struct {
+	SubDevice
+	Database string `json:"_database"`
+}
+
+// SubDevices returns the devices behind exactly the hosts on this page.
+func (s *Store) SubDevices(ctx context.Context, hosts []HostRow) ([]SubDeviceRow, error) {
+	if len(hosts) == 0 {
 		return nil, nil
 	}
-	var out []SubDevice
-	q := "SELECT * FROM " + s.db + ".asset_subdevices FINAL WHERE ip IN (?) ORDER BY ip, network, mac"
-	if err := s.conn.Select(ctx, &out, q, ips); err != nil {
+	in, params := s.hostsIn(hosts)
+	var out []SubDeviceRow
+	source := s.sourceColumn()
+	q := "SELECT *" + source + " FROM " + s.db + ".asset_subdevices FINAL WHERE " + in + " ORDER BY ip, network, mac"
+	if err := s.selectRows(ctx, q, params, &out); err != nil {
 		return nil, err
 	}
 	for i := range out {

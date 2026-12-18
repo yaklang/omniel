@@ -12,6 +12,7 @@ import (
 
 // AssetJSON is an asset as the API serves it.
 type AssetJSON struct {
+	Probe       string        `json:"probe,omitempty"`
 	IP          string        `json:"ip"`
 	Hostnames   []string      `json:"hostnames"`
 	MACs        []string      `json:"macs"`
@@ -57,8 +58,8 @@ type pageJSON struct {
 
 // Handler serves
 //
-//	GET /api/v1/assets?net=&service=&ics=1&q=&page=&page_size=
-//	GET /api/v1/assets/detail?ip=
+//	GET /api/v1/assets?probe=&net=&service=&ics=1&q=&page=&page_size=
+//	GET /api/v1/assets/detail?probe=&ip=
 func Handler(s *Store) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/assets", s.handleList)
@@ -72,6 +73,7 @@ func (s *Store) handleList(w http.ResponseWriter, r *http.Request) {
 	size := min(positive(q.Get("page_size"), 25), 200)
 	ics, _ := strconv.ParseBool(q.Get("ics"))
 	hosts, total, err := s.List(r.Context(), Filter{
+		Probe:   strings.TrimSpace(q.Get("probe")),
 		Network: strings.TrimSpace(q.Get("net")),
 		Service: strings.ToLower(strings.TrimSpace(q.Get("service"))),
 		ICS:     ics,
@@ -92,12 +94,15 @@ func (s *Store) handleList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Store) handleDetail(w http.ResponseWriter, r *http.Request) {
-	ip, err := netip.ParseAddr(r.URL.Query().Get("ip"))
+	q := r.URL.Query()
+	ip, err := netip.ParseAddr(q.Get("ip"))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip: " + err.Error()})
 		return
 	}
-	hosts, _, err := s.List(r.Context(), Filter{Network: ip.Unmap().String(), Limit: 1})
+	hosts, _, err := s.List(r.Context(), Filter{
+		Probe: strings.TrimSpace(q.Get("probe")), Network: ip.Unmap().String(), Limit: 1,
+	})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -114,26 +119,28 @@ func (s *Store) handleDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items[0])
 }
 
-func (s *Store) withServices(r *http.Request, hosts []Host) ([]AssetJSON, error) {
-	ips := make([]string, len(hosts))
-	for i, h := range hosts {
-		ips[i] = h.IP.String()
-	}
-	svcs, err := s.Services(r.Context(), ips)
+func (s *Store) withServices(r *http.Request, hosts []HostRow) ([]AssetJSON, error) {
+	svcs, err := s.Services(r.Context(), hosts)
 	if err != nil {
 		return nil, err
 	}
-	subs, err := s.SubDevices(r.Context(), ips)
+	type hostKey struct {
+		db string
+		ip netip.Addr
+	}
+	byHost := map[hostKey][]ServiceJSON{}
+	subs, err := s.SubDevices(r.Context(), hosts)
 	if err != nil {
 		return nil, err
 	}
-	subsByIP := map[netip.Addr][]SubDeviceJSON{}
+	subsByHost := map[hostKey][]SubDeviceJSON{}
 	for _, d := range subs {
-		subsByIP[d.IP] = append(subsByIP[d.IP], subDeviceJSON(d))
+		key := hostKey{d.Database, d.IP}
+		subsByHost[key] = append(subsByHost[key], subDeviceJSON(d.SubDevice))
 	}
-	byIP := map[netip.Addr][]ServiceJSON{}
 	for _, v := range svcs {
-		byIP[v.IP] = append(byIP[v.IP], ServiceJSON{
+		key := hostKey{v.Database, v.IP}
+		byHost[key] = append(byHost[key], ServiceJSON{
 			Transport: v.Transport, Port: v.Port,
 			Protocols:   nonNil(v.Protocols),
 			Software:    nonNil(addAll(nil, v.Software)),
@@ -149,12 +156,14 @@ func (s *Store) withServices(r *http.Request, hosts []Host) ([]AssetJSON, error)
 		os, osSource := GuessOS(hints, claims)
 		domains, device := summarize(claims)
 		out[i] = AssetJSON{
-			IP: h.IP.String(), Hostnames: nonNil(addAll(nil, h.Hostnames)), MACs: nonNil(h.MACs),
+			Probe: strings.TrimPrefix(h.Database, s.probePrefix),
+			IP:    h.IP.String(), Hostnames: nonNil(addAll(nil, h.Hostnames)), MACs: nonNil(h.MACs),
 			OS: os, OSHints: nonNil(hints), OSSource: osSource, Domains: nonNil(domains), Device: device, Claims: nonNil(claims),
 			ICS: nonNil(h.ICS), VLANs: nonNil(h.VLANs),
 			FirstSeenNs: h.FirstSeen.UnixNano(), LastSeenNs: h.LastSeen.UnixNano(), Flows: h.Flows,
 			PacketsOut: h.PacketsOut, PacketsIn: h.PacketsIn, BytesOut: h.BytesOut, BytesIn: h.BytesIn,
-			Services: nonNil(byIP[h.IP]), SubDevices: nonNil(subsByIP[h.IP]),
+			Services:   nonNil(byHost[hostKey{h.Database, h.IP}]),
+			SubDevices: nonNil(subsByHost[hostKey{h.Database, h.IP}]),
 		}
 		slices.Sort(out[i].ICS)
 	}
