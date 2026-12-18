@@ -18,6 +18,7 @@ import (
 	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 	"github.com/yaklang/omniel/web"
@@ -40,6 +41,7 @@ type node struct {
 	store  *api.ClickHouseStore
 	ln     net.Listener
 	engine *capture.Engine
+	intel  *intel.Engine
 }
 
 func run(ctx context.Context, cfg Config) error {
@@ -124,6 +126,14 @@ func (n *node) open(ctx context.Context) error {
 		return fmt.Errorf("api.listen: %w", err)
 	}
 
+	if len(cfg.Intel) > 0 {
+		n.intel, err = intel.New(cfg.Intel, n.ch)
+		if err != nil {
+			return err
+		}
+		n.events = append(n.events, n.intel)
+	}
+
 	c := cfg.Capture
 	n.engine, err = capture.Open(capture.Config{
 		Interface:    c.Interface,
@@ -194,6 +204,13 @@ func (n *node) serve(ctx context.Context) error {
 	}()
 
 	var bg sync.WaitGroup
+	if n.intel != nil {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			n.intel.Run(ctx)
+		}()
+	}
 	if n.cfg.Detect.Eve != "" {
 		bg.Add(1)
 		go func() {

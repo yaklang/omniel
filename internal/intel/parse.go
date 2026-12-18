@@ -1,0 +1,168 @@
+package intel
+
+import (
+	"bufio"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (s Source) parse(r io.Reader) (*index, error) {
+	x := new(index)
+	base := Indicator{Type: s.Type, Source: s.Name, Confidence: s.Confidence, Tags: s.Tags, Expires: s.Expires}
+	switch s.Format {
+	case "csv":
+		return x, x.readCSV(r, base)
+	case "stix":
+		return x, x.readSTIX(r, base)
+	}
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		i := base
+		i.Value = line
+		if i.Type == "" {
+			sep := strings.IndexAny(line, " \t")
+			if sep < 0 {
+				return nil, fmt.Errorf("line %d: expected type and value", n)
+			}
+			i.Type, i.Value = line[:sep], line[sep+1:]
+		}
+		if err := x.add(i); err != nil {
+			return nil, fmt.Errorf("line %d: %w", n, err)
+		}
+	}
+	return x, sc.Err()
+}
+
+// A fixed type reads column one (e.g. SSLBL JA3). Mixed feeds have
+// type,value[,source,confidence,tags,expires] with an optional header.
+func (x *index) readCSV(r io.Reader, base Indicator) error {
+	c := csv.NewReader(r)
+	c.Comment = '#'
+	c.FieldsPerRecord = -1
+	c.TrimLeadingSpace = true
+	c.ReuseRecord = true
+	for n := 1; ; n++ {
+		row, err := c.Read()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n == 1 && (base.Type != "" && row[0] == "value" || base.Type == "" && row[0] == "type") {
+			continue
+		}
+		i := base
+		if i.Type != "" {
+			i.Value = row[0]
+		} else {
+			if len(row) < 2 || len(row) > 6 {
+				return fmt.Errorf("row %d: expected 2 to 6 columns", n)
+			}
+			i.Type, i.Value = row[0], row[1]
+			if len(row) > 2 && row[2] != "" {
+				i.Source = row[2]
+			}
+			if len(row) > 3 && row[3] != "" {
+				i.Confidence, err = strconv.Atoi(row[3])
+				if err != nil {
+					return fmt.Errorf("row %d: invalid confidence", n)
+				}
+			}
+			if len(row) > 4 && row[4] != "" {
+				i.Tags = strings.Split(row[4], "|")
+			}
+			if len(row) > 5 && row[5] != "" {
+				i.Expires, err = time.Parse(time.RFC3339Nano, row[5])
+				if err != nil {
+					return fmt.Errorf("row %d: invalid expiry", n)
+				}
+			}
+		}
+		if err := x.add(i); err != nil {
+			return fmt.Errorf("row %d: %w", n, err)
+		}
+	}
+}
+
+type stixObject struct {
+	Type        string       `json:"type"`
+	Objects     []stixObject `json:"objects"`
+	PatternType string       `json:"pattern_type"`
+	Pattern     string       `json:"pattern"`
+	Revoked     bool         `json:"revoked"`
+	Confidence  *int         `json:"confidence"`
+	Labels      []string     `json:"labels"`
+	ValidFrom   time.Time    `json:"valid_from"`
+	ValidUntil  time.Time    `json:"valid_until"`
+}
+
+// Anchor the entire comparison. Extracting one clause of AND/OR would
+// silently change the indicator's meaning.
+var comparison = regexp.MustCompile(`^\s*\[\s*([a-z0-9-]+:(?:value|hashes\.(?:[A-Z0-9-]+|'[A-Z0-9-]+')))\s*=\s*'([^'\\]+)'\s*\]\s*$`)
+var stixTypes = map[string]string{
+	"ipv4-addr:value": "ip", "ipv6-addr:value": "ip", "domain-name:value": "domain", "url:value": "url",
+	"file:hashes.MD5": "md5", "file:hashes.SHA-1": "sha1", "file:hashes.SHA-256": "sha256",
+	"x509-certificate:hashes.SHA-256": "cert_sha256",
+}
+
+func (x *index) readSTIX(r io.Reader, base Indicator) error {
+	dec := json.NewDecoder(r)
+	var doc stixObject
+	if err := dec.Decode(&doc); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("trailing STIX data")
+	}
+	objects := doc.Objects
+	switch doc.Type {
+	case "indicator":
+		objects = []stixObject{doc}
+	case "bundle":
+		if objects == nil {
+			return errors.New("missing STIX objects")
+		}
+	default:
+		return errors.New("expected STIX bundle or indicator")
+	}
+	for n, o := range objects {
+		if o.Type != "indicator" || o.Revoked {
+			continue
+		}
+		m := comparison.FindStringSubmatch(o.Pattern)
+		if m == nil || o.PatternType != "stix" {
+			return fmt.Errorf("object %d: unsupported STIX pattern", n)
+		}
+		i := base
+		i.Type, i.Value = stixTypes[strings.ReplaceAll(m[1], "'", "")], m[2]
+		if i.Type == "" {
+			return fmt.Errorf("object %d: unsupported STIX property", n)
+		}
+		if o.Confidence != nil {
+			i.Confidence = *o.Confidence
+		}
+		if o.Labels != nil {
+			i.Tags = o.Labels
+		}
+		i.ValidFrom = o.ValidFrom
+		if !o.ValidUntil.IsZero() {
+			i.Expires = o.ValidUntil
+		}
+		if err := x.add(i); err != nil {
+			return fmt.Errorf("object %d: %w", n, err)
+		}
+	}
+	return nil
+}

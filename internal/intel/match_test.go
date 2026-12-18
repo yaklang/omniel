@@ -1,0 +1,150 @@
+package intel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/yaklang/shark"
+
+	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/pipeline"
+)
+
+type recorder struct {
+	alerts []*detect.Alert
+	err    error
+}
+
+func (r *recorder) WriteAlert(a *detect.Alert) error {
+	r.alerts = append(r.alerts, a)
+	return r.err
+}
+
+func fixture(t *testing.T) (*Engine, *recorder) {
+	t.Helper()
+	r := new(recorder)
+	g, err := New([]Source{
+		{Name: "mixed", Path: "testdata/local.csv", Format: "csv", Confidence: 55, Tags: []string{"default"}},
+		{Name: "ip", Path: "testdata/addresses.txt", Type: "ip"},
+		{Name: "bundle", Path: "testdata/bundle.json", Format: "stix"},
+	}, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, r
+}
+
+func (r *recorder) check(t *testing.T, want ...string) {
+	t.Helper()
+	var fields []string
+	for _, a := range r.alerts {
+		var d struct {
+			Indicator
+			Field, Observed string
+		}
+		if err := json.Unmarshal([]byte(a.Detail), &d); err != nil {
+			t.Fatal(err)
+		}
+		if a.Source != "intel" || a.Type != "alert" || a.SignatureID == 0 || d.Source == "" || d.Value == "" || d.Observed == "" {
+			t.Fatalf("bad alert %+v", a)
+		}
+		fields = append(fields, d.Field)
+	}
+	if !slices.Equal(fields, want) {
+		t.Fatalf("got %v, want %v", fields, want)
+	}
+	r.alerts = nil
+}
+
+func TestTLSCapture(t *testing.T) {
+	g, r := fixture(t)
+	f, err := os.Open("../schema/testdata/tls13-sni.pcap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := shark.Analyze(context.Background(), f, func(e *shark.Event) error { return g.WriteEvent(0, e) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range r.alerts {
+		if a.CommunityID != "1:Sn7PCqJ+A7jFwVox49YIJjZDaZ8=" || a.AppProto != "tls" || a.TsNs == 0 || a.SrcIP != "127.0.0.1" {
+			t.Fatalf("bad metadata %+v", a)
+		}
+	}
+	r.check(t, "sni", "ja3", "ja4", "ja3s")
+}
+
+func TestFlowAndDNS(t *testing.T) {
+	g, r := fixture(t)
+	flow := pipeline.FlowRecord{CommunityID: "cid", LastSeenNs: 17, SrcIP: "::ffff:192.0.2.42", DstIP: "2001:db8:1::42", DstPort: 53}
+	if err := g.WriteFlow(0, &flow); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range r.alerts {
+		if a.CommunityID != "cid" || a.TsNs != 17 || a.DstPort != 53 {
+			t.Fatalf("bad flow %+v", a)
+		}
+	}
+	r.check(t, "src_ip", "src_ip", "dst_ip")
+	e := &shark.Event{Protocol: "dns", Status: "decoded", Fields: map[string]any{
+		"Response": false, "Questions": []map[string]any{{"Name": "notomniel.test"}, {"Name": "X.Sub.omniel.test."}, {"Name": "example.org"}},
+	}}
+	if err := g.WriteEvent(1, e); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.alerts) != 1 {
+		t.Fatalf("got %d alerts", len(r.alerts))
+	}
+	var i Indicator
+	if err := json.Unmarshal([]byte(r.alerts[0].Detail), &i); err != nil || i.Source != "local" || i.Confidence != 85 || i.Expires.Year() != 2099 || !slices.Equal(i.Tags, []string{"fixture", "test"}) {
+		t.Fatal(r.alerts[0].Detail)
+	}
+	r.check(t, "query")
+	e.Fields["Response"] = true
+	e.Fields["Answers"] = []map[string]any{{"Address": "192.0.2.16"}, {"Target": "example.org"}, {"Address": "2001:db8::1"}}
+	g.WriteEvent(1, e)
+	r.check(t, "answer", "answer")
+	r.err = errors.New("sink failure")
+	if err := g.WriteEvent(1, e); !errors.Is(err, r.err) {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTP(t *testing.T) {
+	g, r := fixture(t)
+	line := map[string]any{"Path": "/a?b=2"}
+	req := map[string]any{"FirstLine": line, "Headers": []any{"User-Agent: omniel", "hOsT: SuB.Omniel.test.:80"}}
+	e := &shark.Event{Protocol: "http", Status: "decoded", Fields: map[string]any{"Message": map[string]any{"HTTP Request": req}}}
+	g.WriteEvent(0, e)
+	r.check(t, "host", "url")
+	line["Path"] = "/A?b=2"
+	g.WriteEvent(0, e)
+	r.check(t, "host")
+	e.Fields = map[string]any{"Host": "example.org", "Request URI": "https://example.org/Case"}
+	g.WriteEvent(0, e)
+	r.check(t, "url")
+	e.Status = "error"
+	g.WriteEvent(0, e)
+	r.check(t)
+}
+
+func TestCertAndFileHashes(t *testing.T) {
+	g, r := fixture(t)
+	msgs := []map[string]any{{"Type": byte(11), "Certificates": []map[string]any{{"SHA256": strings.Repeat("a", 64)}, {"SHA256": strings.Repeat("b", 64)}}}}
+	g.WriteEvent(0, &shark.Event{Protocol: "tls", Status: "decoded", Session: map[string]any{"Handshake Messages": msgs}})
+	r.check(t, "cert_sha256")
+	for alg, d := range map[string]string{"md5": "0149f47eabf9a20d0893e2a44e5a6323", "sha1": strings.Repeat("A", 40), "sha256": strings.Repeat("A", 64)} {
+		hits := g.LookupFileHash(alg, d)
+		if len(hits) != 1 || hits[0].Type != alg || hits[0].Source != "bundle" {
+			t.Fatalf("%s: %+v", alg, hits)
+		}
+	}
+	if len(g.LookupFileHash("sha256", strings.Repeat("b", 64))) != 0 {
+		t.Fatal("certificate matched a file")
+	}
+}

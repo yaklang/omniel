@@ -1,0 +1,8 @@
+type,value,source,confidence,tags,expires
+domain,Omniel.test.,local,85,fixture|test,2099-01-01T00:00:00Z
+url,http://sub.omniel.test/a?b=2
+url,https://example.org:443/Case
+ja3,0149F47EABF9A20D0893E2A44E5A6323
+ja4,t13d3112h2_e8f1e7e78f70_b26ce05bbdd6
+ja3s,15af977ce25de452b96affa2addb1036
+domain,example.org,expired,100,obsolete,2000-01-01T00:00:00Z

@@ -1,0 +1,13 @@
+{
+  "type": "bundle",
+  "objects": [
+    {"type": "identity", "name": "example"},
+    {"type": "indicator", "spec_version": "2.1", "pattern_type": "stix", "pattern": "[ipv6-addr:value = '2001:db8:1::/48']", "confidence": 70, "labels": ["sample"], "valid_from": "2020-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z"},
+    {"type": "indicator", "pattern_type": "stix", "pattern": "[domain-name:value = 'example.org']", "valid_from": "2099-01-01T00:00:00Z"},
+    {"type": "indicator", "pattern_type": "stix", "pattern": "[domain-name:value = 'example.org']", "revoked": true},
+    {"type": "indicator", "pattern_type": "stix", "pattern": "[file:hashes.'SHA-256' = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']"},
+    {"type": "indicator", "pattern_type": "stix", "pattern": "[file:hashes.MD5 = '0149f47eabf9a20d0893e2a44e5a6323']"},
+    {"type": "indicator", "pattern_type": "stix", "pattern": "[file:hashes.'SHA-1' = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']"},
+    {"type": "indicator", "pattern_type": "stix", "pattern": "[x509-certificate:hashes.'SHA-256' = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb']"}
+  ]
+}
