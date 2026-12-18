@@ -102,3 +102,22 @@ notify:
   #     facility: 16           # 0..23 (16 = local0)
   #     app_name: omniel
   #     framing: newline       # tcp only: newline or octet
+
+# Optional threat intelligence. Disabled by default. See docs/intel.md for
+# local file formats, expiry and feed terms. Uncomment only desired feeds.
+# intel:
+#   - name: local
+#     path: /etc/omniel/intel.csv
+#     format: csv
+#     interval: 1m
+#   - name: feodo
+#     url: https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt
+#     type: ip
+#     tags: [botnet, c2]
+#     interval: 5m
+#   - name: sslbl-ja3
+#     url: https://sslbl.abuse.ch/blacklist/ja3_fingerprints.csv
+#     format: csv
+#     type: ja3
+#     tags: [sslbl]
+#     interval: 12h

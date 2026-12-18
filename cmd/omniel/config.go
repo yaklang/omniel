@@ -14,6 +14,7 @@ import (
 
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/notify"
+	"github.com/yaklang/omniel/internal/intel"
 )
 
 // Config is the YAML configuration file. See deploy/omniel.example.yaml.
@@ -25,6 +26,7 @@ type Config struct {
 	Notify     notify.Config    `yaml:"notify"`
 	API        APIConfig        `yaml:"api"`
 	Log        LogConfig        `yaml:"log"`
+	Intel      []intel.Source   `yaml:"intel"`
 }
 
 type CaptureConfig struct {

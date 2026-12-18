@@ -1,0 +1,232 @@
+package intel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/yaklang/omniel/internal/detect"
+)
+
+type Source struct {
+	Name       string        `yaml:"name"`
+	Path       string        `yaml:"path"`
+	URL        string        `yaml:"url"`
+	Format     string        `yaml:"format"`
+	Type       string        `yaml:"type"`
+	Interval   time.Duration `yaml:"interval"`
+	Confidence int           `yaml:"confidence"`
+	Tags       []string      `yaml:"tags"`
+	Expires    time.Time     `yaml:"expires"`
+}
+
+func (s Source) validate() error {
+	if s.Name == "" || (s.Path == "") == (s.URL == "") {
+		return errors.New("need a name and exactly one of path or url")
+	}
+	if s.URL != "" {
+		u, err := url.Parse(s.URL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return errors.New("invalid HTTP(S) source URL")
+		}
+	}
+	if s.Format != "" && s.Format != "text" && s.Format != "csv" && s.Format != "stix" {
+		return errors.New("format must be text, csv or stix")
+	}
+	if s.Type != "" && (!knownType(s.Type) || s.Format == "stix") {
+		return errors.New("invalid fixed type for this format")
+	}
+	if s.Interval < 0 || s.Confidence < 0 || s.Confidence > 100 {
+		return errors.New("invalid interval or confidence")
+	}
+	return nil
+}
+
+type feed struct {
+	Source
+	current        atomic.Pointer[index]
+	file           os.FileInfo
+	etag, modified string
+}
+
+type Engine struct {
+	feeds []*feed
+	sink  detect.AlertSink
+}
+
+// New loads local feeds before capture. Run fetches remote feeds so a
+// network outage cannot hold up sensor startup.
+func New(sources []Source, sink detect.AlertSink) (*Engine, error) {
+	if sink == nil {
+		return nil, errors.New("intel: missing alert sink")
+	}
+	g := &Engine{sink: sink}
+	names := make(map[string]bool)
+	for n, s := range sources {
+		if err := s.validate(); err != nil {
+			return nil, fmt.Errorf("intel[%d]: %w", n, err)
+		}
+		if names[s.Name] {
+			return nil, fmt.Errorf("intel: duplicate feed %q", s.Name)
+		}
+		names[s.Name] = true
+		if s.Interval == 0 {
+			s.Interval = 5 * time.Minute
+		}
+		s.Tags = slices.Clone(s.Tags)
+		f := &feed{Source: s}
+		if s.Path != "" {
+			if err := f.local(); err != nil {
+				return nil, fmt.Errorf("intel %s: %w", s.Name, err)
+			}
+		}
+		g.feeds = append(g.feeds, f)
+	}
+	return g, nil
+}
+
+// Run refreshes sources independently until cancellation. Only the refresh
+// goroutine owns a feed's validators. Readers see immutable indexes.
+func (g *Engine) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, f := range g.feeds {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f.run(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+func (f *feed) run(ctx context.Context) {
+	delay := f.Interval
+	if f.URL != "" {
+		delay = 0
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	client := &http.Client{Timeout: time.Minute}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			var err error
+			if f.Path != "" {
+				err = f.local()
+			} else {
+				err = f.fetch(ctx, client)
+			}
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("intel refresh failed, keeping previous indicators", "source", f.Name, "err", err)
+			}
+			timer.Reset(f.Interval)
+		}
+	}
+}
+
+func (f *feed) local() error {
+	file, err := os.Open(f.Path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if prev := f.file; prev != nil && os.SameFile(info, prev) && info.Size() == prev.Size() && info.ModTime() == prev.ModTime() {
+		return nil
+	}
+	x, err := f.parse(file)
+	if err != nil {
+		return err
+	}
+	f.file = info
+	f.publish(x)
+	return nil
+}
+
+func (f *feed) fetch(ctx context.Context, c *http.Client) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.URL, nil)
+	if err != nil {
+		return errors.New("invalid feed request")
+	}
+	if f.etag != "" {
+		req.Header.Set("If-None-Match", f.etag)
+	}
+	if f.modified != "" {
+		req.Header.Set("If-Modified-Since", f.modified)
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		// Avoid logging credentials in feed URLs.
+		var u *url.Error
+		if errors.As(err, &u) {
+			return u.Err
+		}
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotModified && f.current.Load() != nil {
+		return nil
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", res.StatusCode)
+	}
+	r := &io.LimitedReader{R: res.Body, N: (256 << 20) + 1}
+	x, err := f.parse(r)
+	if err != nil {
+		return err
+	}
+	if r.N == 0 {
+		return errors.New("feed exceeds 256 MiB")
+	}
+	f.etag, f.modified = res.Header.Get("ETag"), res.Header.Get("Last-Modified")
+	f.publish(x)
+	return nil
+}
+
+func (f *feed) publish(x *index) {
+	f.current.Store(x)
+	slog.Info("intel feed loaded", "source", f.Name, "indicators", x.count)
+}
+
+// LookupFileHash is for callers that have recovered complete files.
+// Certificate and JA3 hashes have separate namespaces.
+func (g *Engine) LookupFileHash(algorithm, digest string) []Indicator {
+	algorithm = strings.ToLower(algorithm)
+	switch algorithm {
+	case "md5", "sha1", "sha256":
+	default:
+		return nil
+	}
+	digest = strings.ToLower(digest)
+	now := time.Now()
+	var hits []Indicator
+	for _, f := range g.feeds {
+		x := f.current.Load()
+		if x == nil {
+			continue
+		}
+		for e := x.hashes[algorithm][digest]; e != nil; e = e.next {
+			if e.active(now) {
+				i := e.Indicator
+				i.Tags = slices.Clone(i.Tags)
+				hits = append(hits, i)
+			}
+		}
+	}
+	return hits
+}

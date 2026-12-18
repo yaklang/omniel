@@ -1,0 +1,261 @@
+package intel
+
+import (
+	"encoding/json"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/yaklang/shark"
+
+	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/pipeline"
+)
+
+var _ pipeline.EventSink = (*Engine)(nil)
+
+func (g *Engine) Close() error { return nil }
+
+type match struct {
+	sink  detect.AlertSink
+	event *shark.Event
+	flow  *pipeline.FlowRecord
+	err   error
+}
+
+func (g *Engine) WriteFlow(_ int, f *pipeline.FlowRecord) error {
+	m := match{sink: g.sink, flow: f}
+	for _, feed := range g.feeds {
+		x := feed.current.Load()
+		if x == nil || !x.hasIP() {
+			continue
+		}
+		m.ip(x, "src_ip", f.SrcIP)
+		m.ip(x, "dst_ip", f.DstIP)
+	}
+	return m.err
+}
+
+func (g *Engine) WriteEvent(_ int, e *shark.Event) error {
+	if e.Status != "decoded" {
+		return nil
+	}
+	m := match{sink: g.sink, event: e}
+	switch e.Protocol {
+	case "tls":
+		for _, f := range g.feeds {
+			if x := f.current.Load(); x != nil {
+				m.tls(x, e.Session)
+			}
+		}
+	case "dns", "http":
+		// Visit synchronously. Only the JSON evidence outlives the visit.
+		e.VisitFields(func(fields map[string]any) error {
+			for _, f := range g.feeds {
+				x := f.current.Load()
+				if x == nil {
+					continue
+				}
+				if e.Protocol == "dns" {
+					m.dns(x, fields)
+				} else {
+					m.http(x, fields)
+				}
+			}
+			return nil
+		})
+	}
+	return m.err
+}
+
+func (x *index) hasIP() bool { return x.hosts != nil || x.v4 != nil || x.v6 != nil }
+
+func (m *match) ip(x *index, field, v string) {
+	addr, err := netip.ParseAddr(v)
+	if err != nil {
+		return
+	}
+	addr = addr.Unmap()
+	if e := x.hosts[addr]; e != nil {
+		m.emit(e, field, v)
+	}
+	n := x.v6
+	if addr.Is4() {
+		n = x.v4
+	}
+	for n != nil && n.prefix.Contains(addr) {
+		if n.head != nil {
+			m.emit(n.head, field, v)
+		}
+		if n.prefix.IsSingleIP() {
+			break
+		}
+		n = n.child[bit(addr.As16(), 128-addr.BitLen()+n.prefix.Bits())]
+	}
+}
+
+func (m *match) domain(x *index, field, v string) {
+	if !x.hasDomains || len(v) > 254 {
+		return
+	}
+	m.suffix(x, field, v, domain(v))
+}
+
+func (m *match) suffix(x *index, field, v, name string) {
+	for name != "" && len(name) < len(x.domains) {
+		if e := x.domains[len(name)][name]; e != nil {
+			m.emit(e, field, v)
+		}
+		_, name, _ = strings.Cut(name, ".")
+	}
+}
+
+func str(v any) string         { s, _ := v.(string); return s }
+func obj(v any) map[string]any { f, _ := v.(map[string]any); return f }
+
+func (m *match) dns(x *index, f map[string]any) {
+	if f["Response"] != true {
+		questions, _ := f["Questions"].([]map[string]any)
+		for _, q := range questions {
+			m.domain(x, "query", str(q["Name"]))
+		}
+	} else if x.hasIP() {
+		answers, _ := f["Answers"].([]map[string]any)
+		for _, a := range answers {
+			if addr := str(a["Address"]); addr != "" {
+				m.ip(x, "answer", addr)
+			}
+		}
+	}
+}
+
+func (m *match) tls(x *index, s map[string]any) {
+	// SNI persists on later records. Use the current handshake message
+	// to avoid alerting again on every encrypted record.
+	msgs, _ := s["Handshake Messages"].([]map[string]any)
+	for _, msg := range msgs {
+		switch msg["Type"] {
+		case byte(1), 1:
+			m.domain(x, "sni", str(s["SNI"]))
+			m.fingerprint(x, "ja3", str(s["JA3"]))
+			m.fingerprint(x, "ja4", str(s["JA4"]))
+		case byte(2), 2:
+			m.fingerprint(x, "ja3s", str(s["JA3S"]))
+		case byte(11), 11:
+			certs, _ := msg["Certificates"].([]map[string]any)
+			for _, cert := range certs {
+				m.fingerprint(x, "cert_sha256", str(cert["SHA256"]))
+			}
+		}
+	}
+}
+
+func (m *match) fingerprint(x *index, kind, v string) {
+	if e := x.hashes[kind][v]; e != nil {
+		m.emit(e, kind, v)
+	}
+}
+
+func hostHeader(headers any) string {
+	switch h := headers.(type) {
+	case []any:
+		for _, v := range h {
+			if host := hostLine(str(v)); host != "" {
+				return host
+			}
+		}
+	case []string:
+		for _, v := range h {
+			if host := hostLine(v); host != "" {
+				return host
+			}
+		}
+	}
+	return ""
+}
+
+func hostLine(line string) string {
+	k, v, ok := strings.Cut(line, ":")
+	if ok && strings.EqualFold(strings.TrimSpace(k), "Host") {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func (m *match) http(x *index, f map[string]any) {
+	if !x.hasDomains && x.urls == nil {
+		return
+	}
+	req := obj(obj(f["Message"])["HTTP Request"])
+	var host, target string
+	if req != nil {
+		host = hostHeader(req["Headers"])
+		target = str(obj(req["FirstLine"])["Path"])
+	} else {
+		host, target = str(f["Host"]), str(f["Request URI"])
+	}
+	author := authority(host, "http")
+	if x.hasDomains && host != "" {
+		name, _, _ := strings.Cut(author, ":")
+		m.suffix(x, "host", host, name)
+	}
+	if x.urls == nil || target == "" {
+		return
+	}
+	var k urlKey
+	if target[0] == '/' {
+		k = urlKey{"http", author, target}
+	} else {
+		var ok bool
+		k, ok = absoluteURL(target)
+		if !ok {
+			return
+		}
+	}
+	if e := x.urls[k]; e != nil {
+		m.emit(e, "url", k.scheme+"://"+k.host+k.target)
+	}
+}
+
+var signatureIDs = map[string]uint64{
+	"ip": 9200001, "cidr": 9200002, "domain": 9200003, "url": 9200004,
+	"ja3": 9200005, "ja4": 9200006, "ja3s": 9200007, "cert_sha256": 9200008,
+}
+
+func (m *match) emit(head *entry, field, observed string) {
+	now := time.Now()
+	for e := head; e != nil && m.err == nil; e = e.next {
+		if !e.active(now) {
+			continue
+		}
+		detail, err := json.Marshal(struct {
+			Indicator
+			Field    string `json:"field"`
+			Observed string `json:"observed"`
+		}{e.Indicator, field, observed})
+		if err != nil {
+			m.err = err
+			return
+		}
+		a := &detect.Alert{Source: "intel", Type: detect.TypeAlert, SignatureID: signatureIDs[e.Type],
+			Signature: "OMNIEL intel " + e.Type + " match", Category: "Threat intelligence", Severity: detect.SeverityMedium, Detail: string(detail)}
+		if f := m.flow; f != nil {
+			a.TsNs, a.CommunityID = f.LastSeenNs, f.CommunityID
+			a.Transport, a.AppProto = f.Transport, f.ApplicationProtocol
+			a.SrcIP, a.SrcPort, a.DstIP, a.DstPort = f.SrcIP, f.SrcPort, f.DstIP, f.DstPort
+		} else {
+			ev := m.event
+			src, _ := netip.ParseAddrPort(ev.Source)
+			dst, _ := netip.ParseAddrPort(ev.Destination)
+			a.TsNs, a.Transport, a.AppProto = ev.Timestamp.UnixNano(), ev.Transport, ev.Protocol
+			a.CommunityID = pipeline.CommunityID(ev.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port())
+			if src.IsValid() {
+				a.SrcIP, a.SrcPort = src.Addr().Unmap().String(), src.Port()
+			}
+			if dst.IsValid() {
+				a.DstIP, a.DstPort = dst.Addr().Unmap().String(), dst.Port()
+			}
+		}
+		m.err = m.sink.WriteAlert(a)
+	}
+}
