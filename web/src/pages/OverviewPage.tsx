@@ -1,0 +1,320 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { buildPCAPUrl, fetchOverview } from '../api';
+import { IconDownload, IconRefresh } from '../components/Icons';
+import { TrafficChart } from '../components/TrafficChart';
+import {
+  formatBps,
+  formatBytes,
+  formatNumber,
+  formatPps,
+  formatTimeNs,
+  severityLabel,
+} from '../format';
+import type { Overview } from '../types';
+
+interface OverviewPageProps {
+  onOpenFlow: (cid: string) => void;
+  onFilterProtocol: (proto: string) => void;
+  onGoAlerts: () => void;
+}
+
+const WINDOWS = ['15m', '1h', '6h', '24h'] as const;
+
+export const OverviewPage: React.FC<OverviewPageProps> = ({
+  onOpenFlow,
+  onFilterProtocol,
+  onGoAlerts,
+}) => {
+  const [windowKey, setWindowKey] = useState<string>('1h');
+  const [data, setData] = useState<Overview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+
+  const load = useCallback(
+    (signal?: AbortSignal) => {
+      setLoading(true);
+      setErr(null);
+      fetchOverview(windowKey, signal)
+        .then((res) => setData(res))
+        .catch((e: Error) => {
+          if (e.name !== 'AbortError') setErr(e.message);
+        })
+        .finally(() => setLoading(false));
+    },
+    [windowKey],
+  );
+
+  useEffect(() => {
+    const ac = new AbortController();
+    load(ac.signal);
+    return () => ac.abort();
+  }, [load]);
+
+  const peakBps = data ? Math.max(...data.timeline.map((p) => p.bps), 0) : 0;
+  const totalProtoBytes = data ? data.protocols.reduce((acc, p) => acc + p.bytes, 0) : 0;
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">实时流量概览</h1>
+          <p className="page-sub">
+            全流量采集吞吐、协议分布、丢包监控与高危威胁态势
+            {data ? ` · 更新于 ${formatTimeNs(data.generated_at_ns)}` : ''}
+          </p>
+        </div>
+        <div className="head-actions">
+          <div className="seg-group" role="group" aria-label="时间范围">
+            {WINDOWS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                className={`seg-btn ${windowKey === w ? 'active' : ''}`}
+                onClick={() => setWindowKey(w)}
+              >
+                {w}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="btn" onClick={() => load()} disabled={loading}>
+            <IconRefresh size={14} />
+            <span>刷新</span>
+          </button>
+        </div>
+      </div>
+
+      {err && <div className="error-banner">加载概览失败：{err}</div>}
+
+      {data && (
+        <>
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <div className="kpi-label">实时吞吐速率</div>
+              <div className="kpi-value mono text-teal">{formatBps(data.metrics.bps)}</div>
+              <div className="kpi-sub mono">
+                <span>窗口峰值 {formatBps(peakBps)}</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-label">数据包处理速率</div>
+              <div className="kpi-value mono">{formatPps(data.metrics.pps)}</div>
+              <div className="kpi-sub">
+                <span>AF_PACKET {data.metrics.capture_cores} 核并行解析</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-label">丢包统计 ({windowKey})</div>
+              <div
+                className={`kpi-value mono ${
+                  data.metrics.drop_rate > 0.001 ? 'text-danger' : 'text-warn'
+                }`}
+              >
+                {formatNumber(data.metrics.dropped_packets)} pkts
+              </div>
+              <div className="kpi-sub mono">
+                <span>丢包率 {(data.metrics.drop_rate * 100).toFixed(5)}%</span>
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-label">活跃流 / 窗口告警</div>
+              <div className="kpi-value mono">{formatNumber(data.metrics.active_flows)}</div>
+              <div className="kpi-sub">
+                <span className="badge badge-critical">
+                  严重 {data.metrics.alerts_by_severity.critical ?? 0}
+                </span>
+                <span className="badge badge-high">
+                  高危 {data.metrics.alerts_by_severity.high ?? 0}
+                </span>
+                <span className="badge badge-medium">
+                  中危 {data.metrics.alerts_by_severity.medium ?? 0}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid-main">
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">吞吐速率与丢包趋势</h2>
+                <span className="mono text-muted">{data.timeline.length} 个采样桶</span>
+              </div>
+              <div className="panel-body">
+                <TrafficChart points={data.timeline} />
+              </div>
+            </section>
+
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">应用协议流量分布</h2>
+                <span className="text-muted">点击协议下钻检索</span>
+              </div>
+              <div className="panel-body">
+                {data.protocols.length === 0 ? (
+                  <div className="empty-inline">该时间窗无流量记录</div>
+                ) : (
+                  <div className="proto-bars">
+                    {data.protocols.slice(0, 7).map((p) => {
+                      const realPct =
+                        totalProtoBytes > 0 ? (p.bytes / totalProtoBytes) * 100 : 0;
+                      const barPct = realPct > 0 ? Math.max(2, realPct) : 0;
+                      return (
+                        <button
+                          key={p.protocol}
+                          type="button"
+                          className="proto-row"
+                          onClick={() => onFilterProtocol(p.protocol)}
+                        >
+                          <div className="proto-row-top">
+                            <span>
+                              <strong className="mono">{p.protocol.toUpperCase()}</strong>
+                              <span className="text-muted" style={{ marginLeft: 8 }}>
+                                {formatNumber(p.flows)} 流
+                              </span>
+                            </span>
+                            <span className="mono text-dim">
+                              {formatBytes(p.bytes)} ({realPct < 0.1 && realPct > 0 ? '<0.1' : realPct.toFixed(1)}%)
+                            </span>
+                          </div>
+                          <div className="proto-track">
+                            <div className="proto-fill" style={{ width: `${barPct}%` }} />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+
+          <div className="grid-half">
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">最新威胁告警</h2>
+                <button type="button" className="btn-ghost-xs" onClick={onGoAlerts}>
+                  全部告警 ({data.metrics.alerts_total})
+                </button>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>等级</th>
+                      <th>签名</th>
+                      <th>端点</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.recent_alerts.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="empty-inline">
+                          暂无告警
+                        </td>
+                      </tr>
+                    ) : (
+                      data.recent_alerts.map((al) => (
+                        <tr
+                          key={al.id}
+                          className="clickable"
+                          onClick={() => onOpenFlow(al.community_id)}
+                        >
+                          <td>
+                            <span className={`badge badge-${al.severity}`}>
+                              {severityLabel(al.severity)}
+                            </span>
+                          </td>
+                          <td style={{ maxWidth: 280 }}>
+                            <div
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={al.signature}
+                            >
+                              {al.signature}
+                            </div>
+                            <div className="text-muted mono" style={{ fontSize: 11 }}>
+                              {formatTimeNs(al.ts_ns).replace(' UTC', '')} · {al.category} · {al.source}
+                            </div>
+                          </td>
+                          <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                            {al.src_ip} → {al.dst_ip}:{al.dst_port}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">Top 流量会话</h2>
+                <span className="text-muted">按总字节数排序</span>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>协议</th>
+                      <th>会话端点</th>
+                      <th>流量</th>
+                      <th>PCAP</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.top_flows.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="empty-inline">
+                          暂无会话
+                        </td>
+                      </tr>
+                    ) : (
+                      data.top_flows.map((fl) => (
+                        <tr
+                          key={fl.community_id}
+                          className="clickable"
+                          onClick={() => onOpenFlow(fl.community_id)}
+                        >
+                          <td>
+                            <span className="badge badge-proto">
+                              {fl.application_protocol || fl.transport}
+                            </span>
+                          </td>
+                          <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                            {fl.src_ip}:{fl.src_port} → {fl.dst_ip}:{fl.dst_port}
+                          </td>
+                          <td className="mono">
+                            <div>{formatBytes(fl.total_bytes)}</div>
+                            <div className="text-muted" style={{ fontSize: 11 }}>
+                              {formatNumber(fl.total_packets)} pkts
+                            </div>
+                          </td>
+                          <td>
+                            <a
+                              href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns)}
+                              className="btn-icon"
+                              title="下载 PCAP"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <IconDownload size={14} />
+                            </a>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </>
+      )}
+    </>
+  );
+};

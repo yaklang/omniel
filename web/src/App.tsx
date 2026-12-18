@@ -1,0 +1,180 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { fetchHealth } from './api';
+import { IconActivity, IconAlert, IconFlows, IconLayers } from './components/Icons';
+import { AlertsPage } from './pages/AlertsPage';
+import { FlowDetailPage } from './pages/FlowDetailPage';
+import { FlowsPage } from './pages/FlowsPage';
+import { OverviewPage } from './pages/OverviewPage';
+import { ProtocolsPage } from './pages/ProtocolsPage';
+import type { HealthStatus } from './types';
+
+type Route =
+  | { page: 'overview' }
+  | { page: 'flows'; protocol?: string }
+  | { page: 'flow-detail'; communityId: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' }
+  | { page: 'protocols' }
+  | { page: 'alerts' };
+
+function parseLocation(): Route {
+  const path = window.location.pathname;
+  const sp = new URLSearchParams(window.location.search);
+  if (path === '/flows/detail') {
+    const cid = sp.get('community_id') ?? '';
+    if (cid) return { page: 'flow-detail', communityId: cid };
+    return { page: 'flows' };
+  }
+  if (path === '/flows') {
+    return { page: 'flows', protocol: sp.get('protocol') ?? '' };
+  }
+  if (path === '/protocols') {
+    return { page: 'protocols' };
+  }
+  if (path === '/alerts') {
+    return { page: 'alerts' };
+  }
+  return { page: 'overview' };
+}
+
+function routeToUrl(r: Route): string {
+  switch (r.page) {
+    case 'overview':
+      return '/';
+    case 'flows':
+      return r.protocol ? `/flows?protocol=${encodeURIComponent(r.protocol)}` : '/flows';
+    case 'flow-detail':
+      return `/flows/detail?community_id=${encodeURIComponent(r.communityId)}`;
+    case 'protocols':
+      return '/protocols';
+    case 'alerts':
+      return '/alerts';
+  }
+}
+
+export const App: React.FC = () => {
+  const [route, setRoute] = useState<Route>(() => parseLocation());
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+
+  const navigate = useCallback((next: Route) => {
+    const url = routeToUrl(next);
+    if (window.location.pathname + window.location.search !== url) {
+      window.history.pushState(null, '', url);
+    }
+    setRoute(next);
+    window.scrollTo(0, 0);
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setRoute(parseLocation());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    fetchHealth(ac.signal)
+      .then(setHealth)
+      .catch(() => setHealth({ status: 'degraded', backend: 'offline' }));
+    return () => ac.abort();
+  }, []);
+
+  const openFlow = useCallback(
+    (cid: string) => {
+      const from = route.page === 'flow-detail' ? route.from : route.page;
+      navigate({ page: 'flow-detail', communityId: cid, from });
+    },
+    [navigate, route],
+  );
+
+  const activeNav =
+    route.page === 'flow-detail' ? (route.from ?? 'flows') : route.page;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">O</div>
+          <div>
+            <div className="brand-name">Omniel</div>
+            <div className="brand-sub">Full-Traffic Analysis</div>
+          </div>
+        </div>
+
+        <nav className="nav-list" aria-label="主导航">
+          <button
+            type="button"
+            className={`nav-item ${activeNav === 'overview' ? 'active' : ''}`}
+            onClick={() => navigate({ page: 'overview' })}
+          >
+            <IconActivity />
+            <span>概览仪表盘</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${activeNav === 'flows' ? 'active' : ''}`}
+            onClick={() => navigate({ page: 'flows' })}
+          >
+            <IconFlows />
+            <span>会话检索</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${activeNav === 'protocols' ? 'active' : ''}`}
+            onClick={() => navigate({ page: 'protocols' })}
+          >
+            <IconLayers />
+            <span>协议日志</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${activeNav === 'alerts' ? 'active' : ''}`}
+            onClick={() => navigate({ page: 'alerts' })}
+          >
+            <IconAlert />
+            <span>威胁告警</span>
+          </button>
+        </nav>
+
+        <div className="sidebar-foot">
+          <div className="health-pill">
+            <span className={`status-dot ${health?.status === 'ok' ? '' : 'bad'}`} />
+            <span>
+              {health ? `后端 ${health.backend} (${health.status})` : '检查后端状态…'}
+            </span>
+          </div>
+          <div className="mono">Community ID v1 · UTC ns</div>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        {route.page === 'overview' && (
+          <OverviewPage
+            onOpenFlow={openFlow}
+            onFilterProtocol={(proto) => navigate({ page: 'flows', protocol: proto })}
+            onGoAlerts={() => navigate({ page: 'alerts' })}
+          />
+        )}
+        {route.page === 'flows' && (
+          <FlowsPage initialProtocol={route.protocol} onOpenFlow={openFlow} />
+        )}
+        {route.page === 'flow-detail' && (
+          <FlowDetailPage
+            communityId={route.communityId}
+            onBack={() =>
+              navigate(
+                route.from === 'alerts'
+                  ? { page: 'alerts' }
+                  : route.from === 'protocols'
+                    ? { page: 'protocols' }
+                    : route.from === 'overview'
+                      ? { page: 'overview' }
+                      : { page: 'flows' },
+              )
+            }
+          />
+        )}
+        {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
+        {route.page === 'alerts' && <AlertsPage onOpenFlow={openFlow} />}
+      </main>
+    </div>
+  );
+};

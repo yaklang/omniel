@@ -1,0 +1,141 @@
+import type {
+  AlertPageResult,
+  Flow,
+  FlowDetail,
+  HealthStatus,
+  Overview,
+  PageResult,
+  ProtocolLog,
+} from './types';
+
+async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) msg = body.error;
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+function qs(params: Record<string, string | number | undefined>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '' && v !== 0) {
+      sp.set(k, String(v));
+    }
+  }
+  const s = sp.toString();
+  return s ? `?${s}` : '';
+}
+
+export function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
+  return getJSON<HealthStatus>('/api/v1/health', signal);
+}
+
+export function fetchOverview(window: string, signal?: AbortSignal): Promise<Overview> {
+  return getJSON<Overview>(`/api/v1/overview${qs({ window })}`, signal);
+}
+
+export interface FlowQuery {
+  start_ns?: number;
+  end_ns?: number;
+  ip?: string;
+  port?: string;
+  protocol?: string;
+  transport?: string;
+  community_id?: string;
+  q?: string;
+  sort?: string;
+  order?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export function fetchFlows(q: FlowQuery, signal?: AbortSignal): Promise<PageResult<Flow>> {
+  return getJSON<PageResult<Flow>>(
+    `/api/v1/flows${qs({
+      start_ns: q.start_ns,
+      end_ns: q.end_ns,
+      ip: q.ip,
+      port: q.port,
+      protocol: q.protocol,
+      transport: q.transport,
+      community_id: q.community_id,
+      q: q.q,
+      sort: q.sort,
+      order: q.order,
+      page: q.page,
+      page_size: q.page_size,
+    })}`,
+    signal,
+  );
+}
+
+export function fetchFlowDetail(communityId: string, signal?: AbortSignal): Promise<FlowDetail> {
+  return getJSON<FlowDetail>(`/api/v1/flows/detail${qs({ community_id: communityId })}`, signal);
+}
+
+export interface ProtocolQuery {
+  protocol?: string;
+  community_id?: string;
+  ip?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export function fetchProtocols(
+  q: ProtocolQuery,
+  signal?: AbortSignal,
+): Promise<PageResult<ProtocolLog>> {
+  return getJSON<PageResult<ProtocolLog>>(
+    `/api/v1/protocols${qs({
+      protocol: q.protocol,
+      community_id: q.community_id,
+      ip: q.ip,
+      q: q.q,
+      page: q.page,
+      page_size: q.page_size,
+    })}`,
+    signal,
+  );
+}
+
+export interface AlertQuery {
+  severity?: string;
+  source?: string;
+  ip?: string;
+  community_id?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export function fetchAlerts(q: AlertQuery, signal?: AbortSignal): Promise<AlertPageResult> {
+  return getJSON<AlertPageResult>(
+    `/api/v1/alerts${qs({
+      severity: q.severity,
+      source: q.source,
+      ip: q.ip,
+      community_id: q.community_id,
+      q: q.q,
+      page: q.page,
+      page_size: q.page_size,
+    })}`,
+    signal,
+  );
+}
+
+export function buildPCAPUrl(communityId: string, startNs?: number, endNs?: number): string {
+  return `/api/v1/flows/pcap${qs({
+    community_id: communityId,
+    start_ns: startNs,
+    end_ns: endNs,
+  })}`;
+}
