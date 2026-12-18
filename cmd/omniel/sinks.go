@@ -19,7 +19,9 @@ type eventFanout []pipeline.EventSink
 func (f eventFanout) WriteEvent(core int, e *shark.Event) error {
 	var errs []error
 	for _, s := range f {
-		errs = append(errs, s.WriteEvent(core, e))
+		if err := s.WriteEvent(core, e); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -27,7 +29,9 @@ func (f eventFanout) WriteEvent(core int, e *shark.Event) error {
 func (f eventFanout) WriteFlow(core int, r *pipeline.FlowRecord) error {
 	var errs []error
 	for _, s := range f {
-		errs = append(errs, s.WriteFlow(core, r))
+		if err := s.WriteFlow(core, r); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
