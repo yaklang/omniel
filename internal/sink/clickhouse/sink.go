@@ -1,0 +1,297 @@
+// Package clickhouse stores normalized logs in ClickHouse. It implements
+// pipeline.EventSink: each core maps events into rows and buffers them per
+// table; full or aged buffers go through a bounded queue to insert workers.
+// A core waits at most MaxBlock for queue space, then drops the batch.
+package clickhouse
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/yaklang/omniel/internal/pipeline"
+	"github.com/yaklang/omniel/internal/schema"
+	"github.com/yaklang/shark"
+)
+
+// Config configures the sink. Zero values take the defaults in brackets.
+type Config struct {
+	Addr     []string // native protocol endpoints [127.0.0.1:9000]
+	Database string   // [omniel]
+	Username string   // [default]
+	Password string
+	TTLDays  int // retention of new tables; 0 keeps data forever
+	Cores    int // number of worker cores calling the sink [1]
+
+	BatchRows     int           // rows per table buffer before it is queued [50000]
+	FlushInterval time.Duration // longest a row waits in a core buffer [1s]
+	Writers       int           // concurrent inserts [2]
+	QueueBatches  int           // queued batches awaiting a writer [4*Writers]
+	MaxBlock      time.Duration // longest a core waits for queue space [10ms]
+	PairTimeout   time.Duration // how long a request waits for its response [1m]
+}
+
+// Stats are cumulative counters.
+type Stats struct {
+	Rows, Batches      uint64 // inserted
+	DroppedRows        uint64 // queue stayed full for MaxBlock
+	FailedRows         uint64 // insert failed after retries
+	Unmapped, Overflow uint64 // see schema.Mapper
+}
+
+type batch struct {
+	table string
+	rows  []schema.Row
+}
+
+type core struct {
+	mu     sync.Mutex
+	mapper *schema.Mapper
+	bufs   map[string][]schema.Row
+	oldest time.Time // wall time of the oldest buffered row
+	seen   time.Time // wall time of the last event
+}
+
+// Sink is a pipeline.EventSink writing to ClickHouse.
+type Sink struct {
+	cfg   Config
+	conn  driver.Conn
+	cores []*core
+	queue chan batch
+	stop  chan struct{}
+	idle  chan struct{} // closed when the ticker has returned
+	wg    sync.WaitGroup
+
+	rows, batches, dropped, failed atomic.Uint64
+}
+
+var _ pipeline.EventSink = (*Sink)(nil)
+
+// New connects, creates missing tables and starts the writers.
+func New(ctx context.Context, cfg Config) (*Sink, error) {
+	cfg = withDefaults(cfg)
+	conn, err := ch.Open(&ch.Options{
+		Addr:         cfg.Addr,
+		Auth:         ch.Auth{Database: "default", Username: cfg.Username, Password: cfg.Password},
+		Compression:  &ch.Compression{Method: ch.CompressionLZ4},
+		MaxOpenConns: cfg.Writers + 1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, stmt := range DDL(cfg.Database, cfg.TTLDays) {
+		if err := conn.Exec(ctx, stmt); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	s := &Sink{cfg: cfg, conn: conn, queue: make(chan batch, cfg.QueueBatches), stop: make(chan struct{}), idle: make(chan struct{})}
+	for range cfg.Cores {
+		c := &core{bufs: map[string][]schema.Row{}}
+		c.mapper = schema.NewMapper(func(r schema.Row) { s.buffer(c, r) })
+		c.mapper.Timeout = cfg.PairTimeout
+		s.cores = append(s.cores, c)
+	}
+	s.wg.Add(cfg.Writers)
+	for range cfg.Writers {
+		go s.writer()
+	}
+	go s.ticker()
+	return s, nil
+}
+
+func withDefaults(c Config) Config {
+	def := func(v *int, d int) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	defDur := func(v *time.Duration, d time.Duration) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	if len(c.Addr) == 0 {
+		c.Addr = []string{"127.0.0.1:9000"}
+	}
+	if c.Database == "" {
+		c.Database = "omniel"
+	}
+	if c.Username == "" {
+		c.Username = "default"
+	}
+	def(&c.Cores, 1)
+	def(&c.BatchRows, 50000)
+	def(&c.Writers, 2)
+	def(&c.QueueBatches, 4*c.Writers)
+	defDur(&c.FlushInterval, time.Second)
+	defDur(&c.MaxBlock, 10*time.Millisecond)
+	defDur(&c.PairTimeout, time.Minute)
+	return c
+}
+
+func (s *Sink) core(i int) (*core, error) {
+	if i < 0 || i >= len(s.cores) {
+		return nil, fmt.Errorf("clickhouse: core %d outside 0..%d", i, len(s.cores)-1)
+	}
+	return s.cores[i], nil
+}
+
+// WriteEvent maps e into rows on the calling core.
+func (s *Sink) WriteEvent(i int, e *shark.Event) error {
+	c, err := s.core(i)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.seen = time.Now()
+	c.mapper.Event(e)
+	c.mu.Unlock()
+	return nil
+}
+
+// WriteFlow stores a conn row.
+func (s *Sink) WriteFlow(i int, f *pipeline.FlowRecord) error {
+	c, err := s.core(i)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.mapper.Flow(f)
+	c.mu.Unlock()
+	return nil
+}
+
+// buffer runs under c.mu.
+func (s *Sink) buffer(c *core, r schema.Row) {
+	t := r.Table()
+	if c.oldest.IsZero() {
+		c.oldest = time.Now()
+	}
+	buf := append(c.bufs[t], r)
+	if len(buf) < s.cfg.BatchRows {
+		c.bufs[t] = buf
+		return
+	}
+	delete(c.bufs, t)
+	s.enqueue(batch{t, buf})
+}
+
+func (s *Sink) enqueue(b batch) {
+	select {
+	case s.queue <- b:
+		return
+	default:
+	}
+	timer := time.NewTimer(s.cfg.MaxBlock)
+	defer timer.Stop()
+	select {
+	case s.queue <- b:
+	case <-timer.C:
+		s.dropped.Add(uint64(len(b.rows)))
+	}
+}
+
+// ticker flushes buffers older than FlushInterval and expires open rows of
+// idle cores.
+func (s *Sink) ticker() {
+	t := time.NewTicker(s.cfg.FlushInterval / 4)
+	defer t.Stop()
+	defer close(s.idle)
+	for {
+		select {
+		case <-s.stop:
+			return
+		case now := <-t.C:
+			for _, c := range s.cores {
+				c.mu.Lock()
+				if idle := now.Sub(c.seen); !c.seen.IsZero() && idle > s.cfg.FlushInterval {
+					c.mapper.Expire(c.mapper.Last().Add(idle))
+				}
+				if !c.oldest.IsZero() && now.Sub(c.oldest) >= s.cfg.FlushInterval {
+					s.flush(c, s.enqueue)
+				}
+				c.mu.Unlock()
+			}
+		}
+	}
+}
+
+// flush runs under c.mu.
+func (s *Sink) flush(c *core, send func(batch)) {
+	for t, buf := range c.bufs {
+		delete(c.bufs, t)
+		send(batch{t, buf})
+	}
+	c.oldest = time.Time{}
+}
+
+func (s *Sink) writer() {
+	defer s.wg.Done()
+	for b := range s.queue {
+		s.insert(b)
+	}
+}
+
+func (s *Sink) insert(b batch) {
+	var err error
+	for attempt := range 3 {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+		if err = s.send(b); err == nil {
+			s.rows.Add(uint64(len(b.rows)))
+			s.batches.Add(1)
+			return
+		}
+	}
+	s.failed.Add(uint64(len(b.rows)))
+}
+
+func (s *Sink) send(b batch) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	ib, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+s.cfg.Database+"."+b.table)
+	if err != nil {
+		return err
+	}
+	for _, r := range b.rows {
+		if err := ib.AppendStruct(r); err != nil {
+			return errors.Join(err, ib.Abort())
+		}
+	}
+	return ib.Send()
+}
+
+// Stats returns cumulative counters.
+func (s *Sink) Stats() Stats {
+	st := Stats{Rows: s.rows.Load(), Batches: s.batches.Load(), DroppedRows: s.dropped.Load(), FailedRows: s.failed.Load()}
+	for _, c := range s.cores {
+		c.mu.Lock()
+		st.Unmapped += c.mapper.Unmapped
+		st.Overflow += c.mapper.Overflow
+		c.mu.Unlock()
+	}
+	return st
+}
+
+// Close emits open rows, flushes every buffer and waits for the writers.
+// Callers must have stopped writing.
+func (s *Sink) Close() error {
+	close(s.stop)
+	<-s.idle
+	for _, c := range s.cores {
+		c.mu.Lock()
+		c.mapper.Close()
+		s.flush(c, func(b batch) { s.queue <- b })
+		c.mu.Unlock()
+	}
+	close(s.queue)
+	s.wg.Wait()
+	return s.conn.Close()
+}
