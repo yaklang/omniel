@@ -9,7 +9,8 @@ interface ProtocolsPageProps {
   onOpenFlow: (cid: string) => void;
 }
 
-const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb2', 'mysql', 'redis', 'quic', 'grpc', 'rdp', 'ntp', 'icmp'];
+const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb2', 'mysql', 'redis', 'quic', 'grpc', 'rdp', 'ntp', 'icmp',
+  'dhcp', 'mdns', 'llmnr', 'nbns', 'dcerpc', 'arp', 'postgresql', 'protocol_events'];
 
 export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
   const [protocol, setProtocol] = useState('');

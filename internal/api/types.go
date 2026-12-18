@@ -254,18 +254,32 @@ var summaryColumns = map[string][]string{
 	"ntlm":       {"msg_type", "domain", "user", "workstation"},
 	"ldap":       {"opcode", "object", "filter", "result_code"},
 	"mysql":      {"command", "arg", "error_code", "error_msg"},
-	"postgresql": {"message", "user", "database", "query"},
+	"postgresql": {"message", "user", "database", "query", "command", "error_code"},
 	"modbus":     {"func", "address", "quantity", "exception_code"},
 	"dnp3":       {"function", "role", "in_reply_to"},
 	"s7comm":     {"rosctr", "func", "error_class"},
 	"iec104":     {"apci", "type_id", "cot", "common_addr"},
+	"quic":       {"sni", "alpn", "ja4"},
+	"dhcp":       {"msg_type", "client_mac", "hostname", "requested_ip", "assigned_ip"},
+	"mdns":       {"query", "names", "answers"},
+	"llmnr":      {"query", "names", "answers"},
+	"nbns":       {"query", "names", "answers"},
+	"dcerpc":     {"request", "interface", "reply"},
+	"arp":        {"operation", "sender_mac"},
 }
 
 // summarize joins the non-zero summary columns as key=value.
 func summarize(protocol string, fields map[string]any) string {
+	if _, ok := summaryColumns[protocol]; !ok {
+		s, _ := fields["summary"].(string) // protocol_events
+		return s
+	}
 	var parts []string
 	for _, k := range summaryColumns[protocol] {
 		v := fields[k]
+		if s, ok := v.(string); ok && strings.HasSuffix(k, "_ip") {
+			v = hostIP(s)
+		}
 		if a, ok := v.([]any); v == nil || v == "" || v == "0" || v == 0.0 || ok && len(a) == 0 {
 			continue
 		}

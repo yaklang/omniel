@@ -37,6 +37,9 @@ type Config struct {
 	QueueBatches  int           // queued batches awaiting a writer [one flush of every core: Cores*tables, at least 4*Writers]
 	MaxBlock      time.Duration // longest a core waits for queue space [10ms]
 	PairTimeout   time.Duration // how long a request waits for its response [1m]
+	// ProtocolEventsPerSec caps protocol_events rows per protocol, core and
+	// second; 0 leaves protocols without a table out.
+	ProtocolEventsPerSec int
 }
 
 // Stats are cumulative counters.
@@ -45,6 +48,7 @@ type Stats struct {
 	DroppedRows        uint64 // queue stayed full for MaxBlock
 	FailedRows         uint64 // insert failed after retries
 	Unmapped, Overflow uint64 // see schema.Mapper
+	Undecoded, Limited uint64 // parts of Unmapped, see schema.Mapper
 }
 
 type batch struct {
@@ -99,6 +103,7 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		c := &core{bufs: map[string][]schema.Row{}}
 		c.mapper = schema.NewMapper(func(r schema.Row) { s.buffer(c, r) })
 		c.mapper.Timeout = cfg.PairTimeout
+		c.mapper.ProtocolEventsPerSec = cfg.ProtocolEventsPerSec
 		s.cores = append(s.cores, c)
 	}
 	s.wg.Add(cfg.Writers)
@@ -329,6 +334,8 @@ func (s *Sink) Stats() Stats {
 		c.mu.Lock()
 		st.Unmapped += c.mapper.Unmapped
 		st.Overflow += c.mapper.Overflow
+		st.Undecoded += c.mapper.Undecoded
+		st.Limited += c.mapper.Limited
 		c.mu.Unlock()
 	}
 	return st

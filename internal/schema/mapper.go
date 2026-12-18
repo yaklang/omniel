@@ -15,15 +15,27 @@ import (
 type Mapper struct {
 	Timeout time.Duration
 	MaxOpen int
-	// Unmapped counts events that are not decoded messages, belong to
-	// protocols without a table or lack usable endpoints; Overflow counts rows emitted early because the open
-	// set was full.
-	Unmapped, Overflow uint64
+	// ProtocolEventsPerSec caps protocol_events rows, the decoded messages
+	// of protocols without a table, per protocol and second of event time;
+	// 0 leaves them out.
+	ProtocolEventsPerSec int
+	// Unmapped counts events that yield no row: Undecoded ones (not
+	// decoded messages), Limited ones (over ProtocolEventsPerSec), those of
+	// protocols without a table while protocol_events is off and those
+	// lacking IP endpoints. Overflow counts rows emitted early because the
+	// open set was full.
+	Unmapped, Undecoded, Limited, Overflow uint64
 
 	emit    func(Row)
 	open    map[openKey]openRow
+	rate    map[string]rateWindow
 	sweepAt int64
 	last    int64
+}
+
+type rateWindow struct {
+	sec int64
+	n   int
 }
 
 type openKey struct {
@@ -39,18 +51,26 @@ type openRow struct {
 
 // NewMapper returns a Mapper that hands finished rows to emit.
 func NewMapper(emit func(Row)) *Mapper {
-	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}}
+	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}, rate: map[string]rateWindow{}}
 }
 
 // Event maps one shark event. Rows never alias event memory.
 func (m *Mapper) Event(e *shark.Event) {
-	fn := protocols[e.Protocol]
-	if fn == nil || e.Status != "decoded" {
+	if e.Status != "decoded" {
 		m.Unmapped++
+		m.Undecoded++
 		return
 	}
 	c := msg{m: m, e: e, ts: e.Timestamp.UnixNano()}
-	if !c.endpoints() {
+	fn, table := protocols[e.Protocol]
+	if !table {
+		if !m.admit(e.Protocol, c.ts) {
+			m.Unmapped++
+			return
+		}
+		fn = mapProtocolEvent
+	}
+	if c.endpoints(); table && !c.ip {
 		m.Unmapped++
 		return
 	}
@@ -59,6 +79,24 @@ func (m *Mapper) Event(e *shark.Event) {
 		m.Expire(e.Timestamp)
 	}
 	fn(&c)
+}
+
+// admit reports whether a protocol_events row of proto fits this second.
+func (m *Mapper) admit(proto string, ts int64) bool {
+	if m.ProtocolEventsPerSec <= 0 {
+		return false
+	}
+	w := m.rate[proto]
+	if sec := ts / int64(time.Second); w.sec != sec {
+		w = rateWindow{sec: sec}
+	}
+	if w.n >= m.ProtocolEventsPerSec {
+		m.Limited++
+		return false
+	}
+	w.n++
+	m.rate[proto] = w
+	return true
 }
 
 // Last is the timestamp of the most recent mapped event.
@@ -106,26 +144,33 @@ type msg struct {
 	e    *shark.Event
 	ts   int64
 	meta Meta
+	ip   bool // both endpoints are IP addresses
 }
 
-func (c *msg) endpoints() bool {
-	src, err1 := netip.ParseAddrPort(c.e.Source)
-	dst, err2 := netip.ParseAddrPort(c.e.Destination)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	cid := pipeline.CommunityID(c.e.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port())
-	if cid == "" {
-		return false
-	}
+// endpoints fills meta. Endpoints without a port (ARP, ICMP) get port 0
+// and no Community ID unless the transport has one; non-IP endpoints
+// (Ethernet) are ::.
+func (c *msg) endpoints() {
+	src, ok1 := addrPort(c.e.Source)
+	dst, ok2 := addrPort(c.e.Destination)
+	c.ip = ok1 && ok2
 	c.meta = Meta{
 		TS:          c.e.Timestamp.UTC(),
-		CommunityID: cid,
+		CommunityID: pipeline.CommunityID(c.e.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port()),
 		SrcIP:       src.Addr(), SrcPort: src.Port(),
 		DstIP: dst.Addr(), DstPort: dst.Port(),
 		Transport: c.e.Transport,
 	}
-	return true
+}
+
+func addrPort(s string) (netip.AddrPort, bool) {
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap, true
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return netip.AddrPortFrom(a, 0), true
+	}
+	return netip.AddrPortFrom(netip.IPv6Unspecified(), 0), false
 }
 
 // visit runs fn on the event's borrowed field tree; fn does not run when

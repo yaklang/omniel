@@ -41,6 +41,12 @@ var migrations = []migration{
 		}
 		return m.dropColumn("dnp3", "func", "UInt8")
 	}},
+	{40, "quic, dhcp, local_names, dcerpc, arp and protocol_events tables; postgresql rows become one per query", func(*migrator) error {
+		// Reconciliation creates the tables and the new postgresql
+		// columns. Older postgresql rows are one per message; applied_at
+		// tells them apart.
+		return nil
+	}},
 }
 
 type migrator struct {

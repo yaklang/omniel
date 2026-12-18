@@ -22,6 +22,14 @@ var protocols = map[string]func(*msg){
 	"dnp3":       mapDNP3,
 	"s7comm":     mapS7Comm,
 	"iec104":     mapIEC104,
+	"cldap":      mapLDAP,
+	"quic":       mapQUIC,
+	"dhcp":       mapDHCP,
+	"mdns":       mapLocalName,
+	"llmnr":      mapLocalName,
+	"nbns":       mapLocalName,
+	"dcerpc":     mapDCERPC,
+	"arp":        mapARP,
 }
 
 // HTTP requests carry shark's transaction id; responses point back to it.
@@ -368,31 +376,91 @@ func mapMySQL(c *msg) {
 	}
 }
 
-// One row per PostgreSQL message; Query and Parse carry the SQL.
+// A PostgreSQL row is one cycle of shark's (TransactionID): the startup
+// or one query, from its first frontend message to ReadyForQuery, an
+// error or the SSL answer. Query and Parse carry the SQL, Parse and Bind
+// the prepared statement name that links a Bind cycle to the SQL; result
+// rows are not stored, only the counts of the command tags.
 func mapPostgreSQL(c *msg) {
 	meta, _ := c.e.Metadata.(map[string]any)
-	name := str(meta["Message Name"])
-	if name == "" {
-		name = str(meta["Layout Context"])
-	}
+	name := first(str(meta["Message Name"]), str(meta["Layout Context"]))
 	if name == "" {
 		return
 	}
-	r := &PostgreSQL{Meta: c.meta, Message: name, AuthMethod: strings.Join(strs(meta["Mechanisms"]), ",")}
-	if name == "Query" || name == "Parse" {
-		c.visit(func(f map[string]any) { r.Query = own(get(f, "Message", "Query Bytes")) })
+	id, layout := c.e.TransactionID, str(meta["Layout Context"])
+	backend := layout == "backend" || layout == "ssl-response"
+	if backend && !pgBackendKept[name] {
+		return // DataRow and the like: nothing to keep
 	}
-	for _, p := range list(meta["Parameters"]) {
-		switch v := str(get(p, "Value")); str(get(p, "Name")) {
-		case "user":
-			r.User = v
-		case "database":
-			r.Database = v
-		case "application_name":
-			r.Application = v
+	r, _ := c.take("postgresql", id).(*PostgreSQL)
+	if !backend {
+		if r == nil && name == "Terminate" {
+			return
+		}
+		if r == nil {
+			r = &PostgreSQL{Meta: c.meta, Message: name}
+		}
+		if (name == "Query" || name == "Parse") && r.Query == "" {
+			c.visit(func(f map[string]any) { r.Query = own(get(f, "Message", "Query Bytes")) })
+		}
+		if v := str(c.e.Session["Statement"]); v != "" && (name == "Parse" || name == "Bind") {
+			r.Statement = v
+		}
+		for _, p := range list(meta["Parameters"]) {
+			switch v := str(get(p, "Value")); str(get(p, "Name")) {
+			case "user":
+				r.User = v
+			case "database":
+				r.Database = v
+			case "application_name":
+				r.Application = v
+			}
+		}
+		c.keep(id, r)
+		return
+	}
+	if r == nil {
+		if name != "CommandComplete" && name != "ErrorResponse" {
+			return
+		}
+		r = &PostgreSQL{Meta: c.reply()}
+	}
+	switch name {
+	case "Authentication":
+		if m := strs(meta["Mechanisms"]); len(m) > 0 {
+			r.AuthMethod = strings.Join(m, ",")
+		}
+	case "CommandComplete":
+		r.Command = str(meta["Command Tag"])
+		r.Rows += tagRows(r.Command)
+	case "ErrorResponse":
+		for _, f := range list(meta["Message Fields"]) {
+			switch num(get(f, "Code")) {
+			case 'C':
+				r.ErrorCode = str(get(f, "Value"))
+			case 'M':
+				r.ErrorMsg = str(get(f, "Value"))
+			}
 		}
 	}
-	c.emit(r)
+	if name == "ReadyForQuery" || name == "ErrorResponse" || layout == "ssl-response" {
+		c.emit(r)
+		return
+	}
+	c.keep(id, r)
+}
+
+// pgBackendKept are the backend messages a PostgreSQL row takes values or
+// its end from.
+var pgBackendKept = map[string]bool{"Authentication": true, "CommandComplete": true, "ErrorResponse": true, "ReadyForQuery": true, "ssl-response": true}
+
+// tagRows is the row count ending a command tag ("INSERT 0 5", "SELECT 3").
+func tagRows(tag string) uint64 {
+	i := strings.LastIndexByte(tag, ' ')
+	if i < 0 {
+		return 0
+	}
+	return atoi(tag[i+1:])
 }
 
 // Modbus pairs by transaction id; shark tells requests from responses.
