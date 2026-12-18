@@ -59,9 +59,10 @@ func (c ClickHouseConfig) Validate() error {
 
 // Store is the API query backend over the federated view.
 func (c ClickHouseConfig) Store() (*api.ClickHouseStore, error) {
+	c.defaults()
 	return api.NewClickHouseStore(api.ClickHouseConfig{
 		Endpoint: c.HTTP, Username: c.Username, Password: c.Password,
-		Schema: api.ClickHouseSchema{Database: c.Database},
+		Schema: api.ClickHouseSchema{Database: c.Database, ProbePrefix: c.ProbePrefix},
 	})
 }
 

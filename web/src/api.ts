@@ -78,8 +78,8 @@ export function fetchFlows(q: FlowQuery, signal?: AbortSignal): Promise<PageResu
   );
 }
 
-export function fetchFlowDetail(communityId: string, signal?: AbortSignal): Promise<FlowDetail> {
-  return getJSON<FlowDetail>(`/api/v1/flows/detail${qs({ community_id: communityId })}`, signal);
+export function fetchFlowDetail(communityId: string, probe?: string, signal?: AbortSignal): Promise<FlowDetail> {
+  return getJSON<FlowDetail>(`/api/v1/flows/detail${qs({ community_id: communityId, probe })}`, signal);
 }
 
 export interface ProtocolQuery {

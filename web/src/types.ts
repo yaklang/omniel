@@ -1,6 +1,7 @@
 export type Severity = 'high' | 'medium' | 'low';
 
 export interface Flow {
+  probe: string;
   community_id: string;
   transport: string;
   src_ip: string;

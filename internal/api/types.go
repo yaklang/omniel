@@ -17,6 +17,7 @@ const (
 // Flow is the JSON representation of a network session aligned with
 // pipeline.FlowRecord. All timestamps are Unix nanoseconds in UTC.
 type Flow struct {
+	Probe               string `json:"probe"`
 	CommunityID         string `json:"community_id"`
 	Transport           string `json:"transport"`
 	SrcIP               string `json:"src_ip"`
@@ -182,6 +183,7 @@ type FlowFilter struct {
 
 // ProtocolFilter defines query parameters for protocol log search.
 type ProtocolFilter struct {
+	probeDB     string // restrict fleet flow details to one probe
 	StartNs     int64
 	EndNs       int64
 	Protocol    string
@@ -194,6 +196,7 @@ type ProtocolFilter struct {
 
 // AlertFilter defines query parameters for alert listing.
 type AlertFilter struct {
+	probeDB     string // restrict fleet flow details to one probe
 	StartNs     int64
 	EndNs       int64
 	Severity    string
