@@ -143,6 +143,8 @@ func TestPermissionMatrix(t *testing.T) {
 		{"GET", "/api/v1/flows/pcap?community_id=" + cid, denied, ok, ok, false},
 		{"HEAD", "/api/v1/flows/pcap?community_id=" + cid, denied, ok, ok, false},
 		{"GET", "/api/v1/protocols", denied, ok, ok, false},
+		{"GET", "/api/v1/files", denied, ok, ok, false},
+		{"GET", "/api/v1/files/download?sha256=00", denied, ok, ok, false},
 		{"GET", "/api/v1/not-yet-mapped", denied, ok, ok, false},
 		{"POST", "/api/v1/not-yet-mapped", denied, denied, ok, false},
 		{"GET", "/api/v1/auth/me", ok, ok, ok, false},
@@ -179,6 +181,9 @@ func TestPermissionMatrix(t *testing.T) {
 	}
 	if ev := acts[actionPCAP][0]; ev.User != "admin" || ev.Detail != "community_id="+cid || ev.Status != 200 || ev.IP != "192.0.2.10" {
 		t.Errorf("pcap audit %+v", ev)
+	}
+	if n := len(acts[actionFileDownload]); n != 2 {
+		t.Errorf("file_download audited %d times, want 2", n)
 	}
 	if len(acts[actionDenied]) == 0 || len(acts[actionQuery]) == 0 {
 		t.Errorf("audit actions %v", acts)

@@ -34,6 +34,7 @@ API ◄── ClickHouse queries + PCAP retrieval ──► Web UI
 | `internal/schema` | Normalized log schema per protocol, mapping from shark fields |
 | `internal/sink/clickhouse` | DDL, batched writer implementing `EventSink` and `detect.AlertSink` |
 | `internal/detect` | Suricata eve.json ingestion and metadata rules |
+| `internal/files` | Files rebuilt by shark: files table, SHA-256 deduplicated storage, file-hash intel and rule 9100009, `/api/v1/files`, see [files.md](files.md) |
 | `internal/asset` | Passive asset inventory (hosts, services, ICS roles), its tables and `/api/v1/assets`, see [assets.md](assets.md) |
 | `internal/api`, `web/` | Query API and web UI |
 | `internal/auth` | Users, roles, sessions, API tokens, audit log and HTTPS in front of the API |
