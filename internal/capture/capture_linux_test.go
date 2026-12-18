@@ -1,0 +1,111 @@
+package capture
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// veth creates a veth pair and returns the peer to send on and the end to
+// capture on. Needs CAP_NET_ADMIN; run with sudo.
+func veth(t *testing.T) (tx, rx string) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for veth and AF_PACKET")
+	}
+	tx, rx = "omniel-t0", "omniel-t1"
+	ip := func(args ...string) {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %v %s", args, err, out)
+		}
+	}
+	exec.Command("ip", "link", "del", tx).Run()
+	ip("link", "add", tx, "type", "veth", "peer", "name", rx)
+	t.Cleanup(func() { exec.Command("ip", "link", "del", tx).Run() })
+	for _, n := range []string{tx, rx} {
+		// No IPv6 autoconf chatter in the counts.
+		os.WriteFile("/proc/sys/net/ipv6/conf/"+n+"/disable_ipv6", []byte("1"), 0)
+		ip("link", "set", n, "up")
+	}
+	return tx, rx
+}
+
+func rawSender(t *testing.T, name string) func([]byte) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	to := &unix.SockaddrLinklayer{Ifindex: iface.Index, Halen: 6}
+	return func(b []byte) {
+		if err := unix.Sendto(fd, b, 0, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Both directions of every flow must reach the same core, and each flow's
+// DNS exchange must decode there.
+func TestFanoutKeepsFlowsOnOneCore(t *testing.T) {
+	tx, rx := veth(t)
+	rec := newRecorder()
+	e, err := Open(Config{Interface: rx, Cores: 4, Options: Options{Packets: rec, Events: rec}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+
+	send := rawSender(t, tx)
+	const flows = 64
+	for i := 0; i < flows; i++ {
+		client := fmt.Sprintf("10.9.%d.%d", i/200, i%200+1)
+		port := uint16(40000 + i)
+		send(udpFrame(t, client, "10.9.255.53", port, 53, dnsQuery(t, uint16(i), false)))
+		send(udpFrame(t, "10.9.255.53", client, 53, port, dnsQuery(t, uint16(i), true)))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for total(e).Packets < 2*flows && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	sum, used := total(e), 0
+	for _, s := range e.Stats() {
+		if s.Packets > 0 {
+			used++
+		}
+	}
+	if sum.Packets != 2*flows || sum.Drops != 0 || sum.FeedErrors != 0 || used < 2 {
+		t.Fatalf("total %+v, %d cores used", sum, used)
+	}
+	for h, cores := range rec.flowCore {
+		if len(cores) != 1 {
+			t.Errorf("flow %x split across cores %v", h, cores)
+		}
+	}
+	if rec.events["dns"] < flows {
+		t.Fatalf("dns events %d, want >= %d", rec.events["dns"], flows)
+	}
+}
+
+func total(e *Engine) CoreStats {
+	var s CoreStats
+	for _, c := range e.Stats() {
+		s.Add(c)
+	}
+	return s
+}

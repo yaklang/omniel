@@ -1,0 +1,159 @@
+package capture
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gopacket/gopacket/layers"
+)
+
+// Config describes a live capture. Zero values select the defaults.
+type Config struct {
+	Interface    string
+	Cores        int           // fanout members, default runtime.NumCPU()
+	FanoutID     uint16        // default: process ID
+	BlockSize    int           // ring block bytes, default 1 MiB
+	Blocks       int           // ring blocks per core, default 64
+	BlockTimeout time.Duration // retire partially filled blocks, default 10ms
+	Promisc      bool
+	Options
+}
+
+// Engine is a live AF_PACKET capture with one ring and one analyzer per core.
+type Engine struct {
+	rings   []*ring
+	workers []*Worker
+}
+
+// Open creates every ring and analyzer. Frames start queueing in the rings
+// immediately; call Run promptly.
+func Open(cfg Config) (*Engine, error) {
+	cfg = withDefaults(cfg)
+	iface, err := net.InterfaceByName(cfg.Interface)
+	if err != nil {
+		return nil, err
+	}
+	link, err := interfaceLink(cfg.Interface)
+	if err != nil {
+		return nil, err
+	}
+	e := &Engine{}
+	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc}
+	for core := 0; core < cfg.Cores; core++ {
+		w, err := NewWorker(core, cfg.Options)
+		if err != nil {
+			e.close()
+			return nil, err
+		}
+		e.workers = append(e.workers, w)
+		r, err := openRing(rc)
+		if err != nil {
+			e.close()
+			return nil, fmt.Errorf("core %d: %w", core, err)
+		}
+		e.rings = append(e.rings, r)
+	}
+	return e, nil
+}
+
+func withDefaults(c Config) Config {
+	if c.Cores <= 0 {
+		c.Cores = runtime.NumCPU()
+	}
+	if c.FanoutID == 0 {
+		c.FanoutID = uint16(os.Getpid())
+	}
+	if c.BlockSize <= 0 {
+		c.BlockSize = 1 << 20
+	}
+	if c.Blocks <= 0 {
+		c.Blocks = 64
+	}
+	if c.BlockTimeout <= 0 {
+		c.BlockTimeout = 10 * time.Millisecond
+	}
+	return c
+}
+
+// interfaceLink maps the ARPHRD type to the frame format the socket delivers.
+func interfaceLink(name string) (layers.LinkType, error) {
+	raw, err := os.ReadFile("/sys/class/net/" + name + "/type")
+	if err != nil {
+		return 0, err
+	}
+	switch t := strings.TrimSpace(string(raw)); t {
+	case "1", "772": // ARPHRD_ETHER, ARPHRD_LOOPBACK
+		return layers.LinkTypeEthernet, nil
+	case "65534": // ARPHRD_NONE: tun, WireGuard
+		return layers.LinkTypeRaw, nil
+	default:
+		return 0, fmt.Errorf("%s: unsupported ARPHRD type %s", name, t)
+	}
+}
+
+// Run captures until ctx is done, then flushes every analyzer and releases
+// the rings. Sinks are not closed. The Engine cannot be reused.
+func (e *Engine) Run(ctx context.Context) error {
+	errs := make([]error, len(e.rings))
+	var wg sync.WaitGroup
+	for i := range e.rings {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = runCore(ctx, e.rings[i], e.workers[i])
+		}(i)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func runCore(ctx context.Context, r *ring, w *Worker) error {
+	var err error
+	for err == nil && ctx.Err() == nil {
+		var ready bool
+		ready, err = r.wait(100)
+		if ready {
+			start := time.Now()
+			r.walk(w.Feed)
+			w.Busy(time.Since(start))
+		}
+		collectRingStats(r, w)
+	}
+	collectRingStats(r, w)
+	r.close()
+	return errors.Join(err, w.Close())
+}
+
+func collectRingStats(r *ring, w *Worker) {
+	drops, freezes, err := r.stats()
+	if err != nil {
+		return
+	}
+	w.c.drops.Add(drops)
+	w.c.freezes.Add(freezes)
+}
+
+// Stats returns per-core counters; safe to call while Run is active.
+func (e *Engine) Stats() []CoreStats {
+	out := make([]CoreStats, len(e.workers))
+	for i, w := range e.workers {
+		out[i] = w.Stats()
+	}
+	return out
+}
+
+func (e *Engine) close() {
+	for _, r := range e.rings {
+		r.close()
+	}
+	for _, w := range e.workers {
+		w.Close()
+	}
+}

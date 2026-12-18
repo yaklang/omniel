@@ -1,0 +1,180 @@
+package capture
+
+import (
+	"encoding/binary"
+	"fmt"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"golang.org/x/sys/unix"
+)
+
+// ring is one AF_PACKET TPACKET_V3 socket in a fanout group. The kernel fills
+// whole blocks; the reader walks a block and hands it back.
+type ring struct {
+	fd        int
+	ifindex   int
+	link      layers.LinkType
+	mem       []byte
+	blockSize int
+	blocks    int
+	next      int
+	scratch   []byte // frame with its offloaded VLAN tag restored
+}
+
+type ringConfig struct {
+	ifindex      int
+	link         layers.LinkType
+	blockSize    int
+	blocks       int
+	blockTimeout time.Duration
+	fanoutID     uint16
+	promisc      bool
+}
+
+const etherPAll = unix.ETH_P_ALL<<8&0xff00 | unix.ETH_P_ALL>>8 // network byte order
+
+func openRing(c ringConfig) (*ring, error) {
+	// Protocol 0 receives nothing until bind, after the ring is mapped.
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("packet socket: %w", err)
+	}
+	r := &ring{fd: fd, ifindex: c.ifindex, link: c.link, blockSize: c.blockSize, blocks: c.blocks}
+	if err := r.setup(c); err != nil {
+		r.close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *ring) setup(c ringConfig) error {
+	if err := unix.SetsockoptInt(r.fd, unix.SOL_PACKET, unix.PACKET_VERSION, unix.TPACKET_V3); err != nil {
+		return fmt.Errorf("PACKET_VERSION: %w", err)
+	}
+	// V3 frames are variable length; frame size only has to divide the block.
+	const frame = 2048
+	req := unix.TpacketReq3{
+		Block_size:     uint32(c.blockSize),
+		Block_nr:       uint32(c.blocks),
+		Frame_size:     frame,
+		Frame_nr:       uint32(c.blockSize / frame * c.blocks),
+		Retire_blk_tov: uint32(c.blockTimeout / time.Millisecond),
+	}
+	if err := unix.SetsockoptTpacketReq3(r.fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err != nil {
+		return fmt.Errorf("PACKET_RX_RING: %w", err)
+	}
+	mem, err := unix.Mmap(r.fd, 0, c.blockSize*c.blocks, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_POPULATE)
+	if err != nil {
+		return fmt.Errorf("mmap ring: %w", err)
+	}
+	r.mem = mem
+	if err := unix.Bind(r.fd, &unix.SockaddrLinklayer{Protocol: etherPAll, Ifindex: c.ifindex}); err != nil {
+		return fmt.Errorf("bind: %w", err)
+	}
+	// The kernel's FANOUT_HASH uses the symmetric flow hash, so both
+	// directions of a flow reach the same socket.
+	if err := unix.SetsockoptInt(r.fd, unix.SOL_PACKET, unix.PACKET_FANOUT, int(c.fanoutID)|unix.PACKET_FANOUT_HASH<<16); err != nil {
+		return fmt.Errorf("PACKET_FANOUT: %w", err)
+	}
+	if c.promisc {
+		mreq := unix.PacketMreq{Ifindex: int32(c.ifindex), Type: unix.PACKET_MR_PROMISC}
+		if err := unix.SetsockoptPacketMreq(r.fd, unix.SOL_PACKET, unix.PACKET_ADD_MEMBERSHIP, &mreq); err != nil {
+			return fmt.Errorf("promisc: %w", err)
+		}
+	}
+	return nil
+}
+
+// Block descriptor: version, offset_to_priv, then tpacket_hdr_v1.
+const blockHdr = unsafe.Offsetof(unix.TpacketBlockDesc{}.Hdr)
+
+func (r *ring) header() *unix.TpacketHdrV1 {
+	return (*unix.TpacketHdrV1)(unsafe.Pointer(&r.mem[r.next*r.blockSize+int(blockHdr)]))
+}
+
+// wait blocks until the next block belongs to user space. It reports false
+// when timeout milliseconds pass first.
+func (r *ring) wait(timeout int) (bool, error) {
+	status := &r.header().Block_status
+	for atomic.LoadUint32(status)&unix.TP_STATUS_USER == 0 {
+		fds := []unix.PollFd{{Fd: int32(r.fd), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, timeout)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("poll: %w", err)
+		}
+		if n == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// walk visits every frame of the ready block, then returns it to the kernel.
+// Frames are only valid during visit.
+func (r *ring) walk(visit func([]byte, gopacket.CaptureInfo, layers.LinkType)) {
+	h := r.header()
+	block := r.mem[r.next*r.blockSize : (r.next+1)*r.blockSize]
+	off := int(h.Offset_to_first_pkt)
+	for i := uint32(0); i < h.Num_pkts; i++ {
+		p := (*unix.Tpacket3Hdr)(unsafe.Pointer(&block[off]))
+		start := off + int(p.Mac)
+		data := block[start : start+int(p.Snaplen)]
+		ci := gopacket.CaptureInfo{
+			Timestamp:      time.Unix(int64(p.Sec), int64(p.Nsec)),
+			CaptureLength:  len(data),
+			Length:         int(p.Len),
+			InterfaceIndex: r.ifindex,
+		}
+		if p.Status&unix.TP_STATUS_VLAN_VALID != 0 && r.link == layers.LinkTypeEthernet {
+			data = r.restoreVLAN(data, p)
+			ci.CaptureLength, ci.Length = len(data), ci.Length+4
+		}
+		visit(data, ci, r.link)
+		off += int(p.Next_offset)
+	}
+	atomic.StoreUint32(&h.Block_status, unix.TP_STATUS_KERNEL)
+	r.next = (r.next + 1) % r.blocks
+}
+
+// restoreVLAN puts back the 802.1Q tag the NIC stripped into packet metadata.
+func (r *ring) restoreVLAN(data []byte, p *unix.Tpacket3Hdr) []byte {
+	if len(data) < 12 {
+		return data
+	}
+	if cap(r.scratch) < len(data)+4 {
+		r.scratch = make([]byte, len(data)+4)
+	}
+	tpid := uint16(0x8100)
+	if p.Status&unix.TP_STATUS_VLAN_TPID_VALID != 0 {
+		tpid = p.Hv1.Vlan_tpid
+	}
+	out := r.scratch[:len(data)+4]
+	copy(out, data[:12])
+	binary.BigEndian.PutUint16(out[12:], tpid)
+	binary.BigEndian.PutUint16(out[14:], uint16(p.Hv1.Vlan_tci))
+	copy(out[16:], data[12:])
+	return out
+}
+
+// stats returns kernel drops and queue freezes since the previous call.
+func (r *ring) stats() (drops, freezes uint64, err error) {
+	s, err := unix.GetsockoptTpacketStatsV3(r.fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
+	if err != nil {
+		return 0, 0, err
+	}
+	return uint64(s.Drops), uint64(s.Freeze_q_cnt), nil
+}
+
+func (r *ring) close() {
+	if r.mem != nil {
+		unix.Munmap(r.mem)
+	}
+	unix.Close(r.fd)
+}
