@@ -22,7 +22,7 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 	}
 	ctx := context.Background()
 	db := "omniel_test_api"
-	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: db})
+	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: db, ProtocolEventsPerSec: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +56,15 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 		TsNs: flow.LastSeenNs, CommunityID: cid, Source: detect.SourceRule, Type: detect.TypeAlert, SignatureID: 9100003,
 		Signature: "OMNIEL TLS ClientHello on non-standard port", Category: "Suspicious encrypted channel", Severity: detect.SeverityLow,
 		Transport: "tcp", SrcIP: "127.0.0.1", SrcPort: 59262, DstIP: "127.0.0.1", DstPort: 18443, AppProto: "tls", Detail: "port 18443",
+	}))
+	// One mDNS response (local_names) and one STP BPDU (protocol_events).
+	must(t, sink.WriteEvent(0, &shark.Event{
+		Protocol: "mdns", Status: "decoded", Transport: "udp", Source: "172.16.1.38:5353", Destination: "224.0.0.251:5353", Timestamp: now.Add(-time.Minute),
+		Session: map[string]any{"DNS": map[string]any{"Response": true, "Answers": []map[string]any{{"Name": "38.1.16.172.in-addr.arpa", "Type": uint16(12), "Target": "host.local"}}}},
+	}))
+	must(t, sink.WriteEvent(0, &shark.Event{
+		Protocol: "stp", Status: "decoded", Transport: "ethernet", Source: "fe:54:00:b9:4c:39", Destination: "01:80:c2:00:00:00", Timestamp: now.Add(-time.Minute),
+		Summary: "STP Configuration", Session: map[string]any{"Root MAC": "52:54:00:2f:9e:49"},
 	}))
 	must(t, sink.WriteAlert(&detect.Alert{TsNs: flow.LastSeenNs, Source: detect.SourceSuricata, Type: detect.TypeAnomaly, Signature: "decoder.ipv4.trunc_pkt", Severity: 3}))
 	must(t, sink.Close())
@@ -94,6 +103,20 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 	}
 	if none, err := store.QueryProtocols(ctx, ProtocolFilter{Protocol: "nosuch", Page: 1, PageSize: 10}); err != nil || none.Total != 0 {
 		t.Fatalf("unknown protocol %+v %v", none, err)
+	}
+	// Rows of tables with a protocol column are labeled and filtered by it.
+	for filter, want := range map[string]string{"mdns": "mdns", "local_names": "mdns", "stp": "stp", "protocol_events": "stp"} {
+		got, err := store.QueryProtocols(ctx, ProtocolFilter{Protocol: filter, Page: 1, PageSize: 10})
+		if err != nil || got.Total != 1 || got.Items[0].Protocol != want || got.Items[0].Summary == "" {
+			t.Fatalf("protocol %s: %+v %v", filter, got, err)
+		}
+	}
+	if all, err := store.QueryProtocols(ctx, ProtocolFilter{Page: 1, PageSize: 10}); err != nil || all.Total != 3 {
+		t.Fatalf("all protocols %+v %v", all, err)
+	}
+	if got, err := store.QueryProtocols(ctx, ProtocolFilter{Query: "52:54:00:2f", Page: 1, PageSize: 10}); err != nil || got.Total != 1 ||
+		got.Items[0].Fields["attrs"].(map[string]any)["src"] != "fe:54:00:b9:4c:39" {
+		t.Fatalf("protocol_events search %+v %v", got, err)
 	}
 
 	alerts, err := store.QueryAlerts(ctx, AlertFilter{Severity: "low", Page: 1, PageSize: 10})

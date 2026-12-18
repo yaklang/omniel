@@ -52,6 +52,10 @@ clickhouse:
   batch_rows: 50000
   flush_interval: 1s
   writers: 2
+  # Protocols without their own table go to protocol_events: shark's
+  # summary and the message's scalar fields. Rows per protocol, capture
+  # core and second; 0 disables the table.
+  protocol_events_per_sec: 10
 
 detect:
   # Built-in metadata rules on shark events and flows.

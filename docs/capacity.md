@@ -100,7 +100,9 @@ ClickHouse after one hour (second run):
 Compression is about 9× (19.4 GB uncompressed). The replayed corpus is DNS-
 and SMB-heavy and fires the built-in rules far more often than real traffic
 would; the alert rate here is not a planning number. About 30% of shark
-events map to no table (`unmapped` in the sink stats).
+events map to no table (`unmapped` in the sink stats); with the protocol
+coverage tables that is 14%, all of it events shark leaves undecoded (see
+[schema.md](schema.md#coverage)).
 
 ### Hot spots
 

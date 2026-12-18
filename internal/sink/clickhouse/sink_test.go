@@ -3,7 +3,9 @@ package clickhouse
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -134,4 +136,43 @@ func TestShortFlushInterval(t *testing.T) {
 	s := &Sink{cfg: Config{FlushInterval: time.Nanosecond}, stop: make(chan struct{}), idle: make(chan struct{})}
 	close(s.stop)
 	s.ticker()
+}
+
+// Every table takes a row of its struct with zero values and valid
+// addresses: the DDL and the driver's struct mapping agree.
+func TestEveryTableAcceptsRows(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	db := "omniel_test_tables"
+	s, err := New(ctx, Config{Addr: []string{addr}, Database: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+	addrType := reflect.TypeOf(netip.Addr{})
+	for _, tbl := range schema.Tables {
+		v := reflect.New(reflect.TypeOf(tbl.Row).Elem())
+		var fill func(reflect.Value)
+		fill = func(v reflect.Value) {
+			for i := 0; i < v.NumField(); i++ {
+				switch f := v.Field(i); {
+				case f.Type() == addrType:
+					f.Set(reflect.ValueOf(netip.IPv6Unspecified()))
+				case f.Kind() == reflect.Struct && v.Type().Field(i).Anonymous:
+					fill(f)
+				case f.Kind() == reflect.Map:
+					f.Set(reflect.MakeMap(f.Type()))
+					f.SetMapIndex(reflect.ValueOf("k"), reflect.ValueOf("v"))
+				}
+			}
+		}
+		fill(v.Elem())
+		if err := s.send(batch{tbl.Name, []schema.Row{v.Interface().(schema.Row)}}); err != nil {
+			t.Errorf("%s: %v", tbl.Name, err)
+		}
+	}
+	var attrs map[string]string
+	if err := s.conn.QueryRow(ctx, "SELECT attrs FROM "+db+".protocol_events").Scan(&attrs); err != nil || attrs["k"] != "v" {
+		t.Fatalf("protocol_events attrs %v %v", attrs, err)
+	}
 }

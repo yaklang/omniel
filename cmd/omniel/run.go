@@ -115,6 +115,8 @@ func (n *node) open(ctx context.Context) error {
 		BatchRows:     ch.BatchRows,
 		FlushInterval: ch.FlushInterval,
 		Writers:       ch.Writers,
+
+		ProtocolEventsPerSec: ch.ProtocolEventsPerSec,
 	})
 	if err != nil {
 		return fmt.Errorf("clickhouse %v (clickhouse.addr): %w", ch.Addr, err)

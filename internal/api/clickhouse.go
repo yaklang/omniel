@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +48,21 @@ var protocolTables = func() []string {
 	for _, t := range schema.Tables {
 		if t.Name != "conn" && t.Name != "alerts" {
 			out = append(out, t.Name)
+		}
+	}
+	return out
+}()
+
+// labeledTables hold several protocols in a protocol column, which labels
+// their rows and matches the protocol filter besides the table name.
+var labeledTables = func() map[string]bool {
+	out := map[string]bool{}
+	for _, t := range schema.Tables {
+		rt := reflect.TypeOf(t.Row).Elem()
+		for i := 0; i < rt.NumField(); i++ {
+			if rt.Field(i).Tag.Get("ch") == "protocol" {
+				out[t.Name] = true
+			}
 		}
 	}
 	return out
@@ -231,12 +247,25 @@ func (s *ClickHouseStore) protocolUnion(f ProtocolFilter) (string, map[string]st
 	}
 	var parts []string
 	for _, t := range protocolTables {
-		if f.Protocol != "" && !strings.EqualFold(f.Protocol, t) {
+		label, except, cond := "'"+t+"'", "", where
+		other := f.Protocol != "" && !strings.EqualFold(f.Protocol, t)
+		switch {
+		case labeledTables[t]:
+			label, except = "protocol", ", protocol"
+			if other {
+				cond = "WHERE "
+				if where != "" {
+					cond = where + " AND "
+				}
+				cond += "lower(protocol) = lower({protocol:String})"
+				params["protocol"] = f.Protocol
+			}
+		case other:
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("SELECT '%s' AS protocol, ts, community_id, transport, src_ip, src_port, dst_ip, dst_port, "+
-			"formatRowNoNewline('JSONEachRow', * EXCEPT (ts, community_id, transport, src_ip, src_port, dst_ip, dst_port)) AS fields FROM %s %s",
-			t, s.schema.table(t), where))
+		parts = append(parts, fmt.Sprintf("SELECT %s AS protocol, ts, community_id, transport, src_ip, src_port, dst_ip, dst_port, "+
+			"formatRowNoNewline('JSONEachRow', * EXCEPT (ts, community_id, transport, src_ip, src_port, dst_ip, dst_port%s)) AS fields FROM %s %s",
+			label, except, s.schema.table(t), cond))
 	}
 	return strings.Join(parts, "\nUNION ALL\n"), params, nil
 }

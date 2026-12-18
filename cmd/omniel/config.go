@@ -69,6 +69,9 @@ type ClickHouseConfig struct {
 	BatchRows     int           `yaml:"batch_rows"`
 	FlushInterval time.Duration `yaml:"flush_interval"`
 	Writers       int           `yaml:"writers"`
+	// ProtocolEventsPerSec caps protocol_events rows per protocol, capture
+	// core and second; 0 disables the table.
+	ProtocolEventsPerSec int `yaml:"protocol_events_per_sec"`
 }
 
 type DetectConfig struct {
@@ -129,6 +132,8 @@ func defaultConfig() Config {
 			Database: "omniel",
 			Username: "default",
 			TTLDays:  30,
+
+			ProtocolEventsPerSec: 10,
 		},
 		Detect: DetectConfig{Rules: true, Checkpoint: "/var/lib/omniel/eve.pos"},
 		Notify: notify.DefaultConfig(),

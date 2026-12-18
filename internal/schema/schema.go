@@ -60,6 +60,12 @@ var Tables = []Table{
 	{"s7comm", &S7Comm{}, []string{"src_ip", "dst_ip"}, []string{"community_id"}},
 	{"iec104", &IEC104{}, []string{"src_ip", "dst_ip"}, []string{"community_id"}},
 	{"alerts", &Alert{}, []string{"severity", "signature_id"}, []string{"community_id", "src_ip", "dst_ip"}},
+	{"quic", &QUIC{}, []string{"sni"}, []string{"community_id", "src_ip", "dst_ip", "ja4"}},
+	{"dhcp", &DHCP{}, []string{"client_mac"}, []string{"community_id", "hostname", "assigned_ip"}},
+	{"local_names", &LocalName{}, []string{"protocol", "query"}, []string{"community_id", "src_ip", "names"}},
+	{"dcerpc", &DCERPC{}, []string{"src_ip", "dst_ip"}, []string{"community_id", "interface"}},
+	{"arp", &ARP{}, []string{"src_ip"}, []string{"sender_mac", "dst_ip"}},
+	{"protocol_events", &ProtocolEvent{}, []string{"protocol", "src_ip"}, []string{"community_id", "dst_ip"}},
 }
 
 // Conn is the closed-flow summary (pipeline.FlowRecord). ts is the first
@@ -225,8 +231,9 @@ type MySQL struct {
 	AffectedRows  uint64 `ch:"affected_rows"`
 }
 
-// PostgreSQL is one decoded message. Query holds the SQL of Query and
-// Parse messages.
+// PostgreSQL is the startup or one query: message is its first frontend
+// message, statement the prepared statement it parses or binds, command
+// the last command tag, rows the sum of the tags' counts.
 type PostgreSQL struct {
 	Meta
 	Message     string `ch:"message" type:"LowCardinality(String)"`
@@ -235,6 +242,11 @@ type PostgreSQL struct {
 	Database    string `ch:"database"`
 	Application string `ch:"application" type:"LowCardinality(String)"`
 	AuthMethod  string `ch:"auth_method" type:"LowCardinality(String)"`
+	Statement   string `ch:"statement"`
+	Command     string `ch:"command"`
+	Rows        uint64 `ch:"rows"`
+	ErrorCode   string `ch:"error_code" type:"LowCardinality(String)"`
+	ErrorMsg    string `ch:"error_msg"`
 }
 
 // Modbus is one request and its response.
