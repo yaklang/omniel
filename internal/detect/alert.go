@@ -1,0 +1,50 @@
+// Package detect turns Suricata eve.json output and shark metadata into
+// alert records. Suricata alerts and anomalies arrive through EveReader;
+// metadata rules run inside the capture pipeline through Engine.
+package detect
+
+// Severity follows the Suricata convention: lower is more severe.
+const (
+	SeverityHigh   uint8 = 1
+	SeverityMedium uint8 = 2
+	SeverityLow    uint8 = 3
+)
+
+// Alert sources.
+const (
+	SourceSuricata = "suricata"
+	SourceRule     = "rule"
+)
+
+// Alert types. Metadata rules always produce TypeAlert.
+const (
+	TypeAlert   = "alert"
+	TypeAnomaly = "anomaly"
+)
+
+// Alert is one normalized detection. CommunityID joins it with flows,
+// protocol logs and stored packets.
+type Alert struct {
+	TsNs        int64  `json:"ts_ns"` // Unix nanoseconds, UTC
+	CommunityID string `json:"community_id"`
+	Source      string `json:"source"`
+	Type        string `json:"type"`
+	SignatureID uint64 `json:"signature_id"` // Suricata sid, or a built-in rule ID; 0 for anomalies
+	Signature   string `json:"signature"`
+	Category    string `json:"category"`
+	Severity    uint8  `json:"severity"`
+	Transport   string `json:"transport"` // "tcp", "udp", "icmp", ...
+	SrcIP       string `json:"src_ip"`
+	SrcPort     uint16 `json:"src_port"`
+	DstIP       string `json:"dst_ip"`
+	DstPort     uint16 `json:"dst_port"`
+	AppProto    string `json:"app_proto,omitempty"`
+	Action      string `json:"action,omitempty"` // Suricata alert action
+	Detail      string `json:"detail,omitempty"` // rule evidence or anomaly layer and code
+}
+
+// AlertSink stores alerts. It is called from capture cores and the eve
+// reader concurrently and owns the alert after WriteAlert returns.
+type AlertSink interface {
+	WriteAlert(a *Alert) error
+}

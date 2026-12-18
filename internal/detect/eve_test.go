@@ -1,0 +1,188 @@
+package detect
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestParseEve(t *testing.T) {
+	data, err := os.ReadFile("testdata/eve.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	var got []*Alert
+	for _, l := range lines {
+		a, err := ParseEve(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, a)
+	}
+	redline := Alert{TsNs: 1689028790753113000, CommunityID: "1:AYi9bfHijzNEzoqJWHkeWLpMpdg=", Source: SourceSuricata, Type: TypeAlert,
+		SignatureID: 2046045, Signature: "ET MALWARE [ANY.RUN] RedLine Stealer/MetaStealer Family Related (MC-NMF Authorization)",
+		Category: "A Network Trojan was detected", Severity: SeverityHigh, Transport: "tcp",
+		SrcIP: "10.7.10.47", SrcPort: 49744, DstIP: "194.26.135.119", DstPort: 12432, Action: "allowed"}
+	if *got[0] != redline {
+		t.Errorf("alert: %+v", *got[0])
+	}
+	if got[1].AppProto != "dns" || got[1].Transport != "udp" || got[1].Severity != SeverityMedium {
+		t.Errorf("dns alert: %+v", *got[1])
+	}
+	if got[2].SignatureID != 2200121 || got[2].CommunityID != "" || got[2].SrcIP != "" {
+		t.Errorf("decoder alert: %+v", *got[2])
+	}
+	if a := got[3]; a.Type != TypeAnomaly || a.Signature != "stream.pkt_broken_ack" || a.Category != "anomaly/stream" || a.Severity != SeverityLow {
+		t.Errorf("stream anomaly: %+v", *a)
+	}
+	if a := got[4]; a.Signature != "INVALID_RECORD_TYPE" || a.AppProto != "tls" || a.Detail != "proto_parser" {
+		t.Errorf("applayer anomaly: %+v", *a)
+	}
+	if got[5] != nil {
+		t.Errorf("stats record: %+v", *got[5])
+	}
+	// Our Community ID must match Suricata's for the same flow.
+	for _, a := range got[:5] {
+		if a.SrcPort == 0 {
+			continue
+		}
+		src := netip.AddrPortFrom(netip.MustParseAddr(a.SrcIP), a.SrcPort)
+		dst := netip.AddrPortFrom(netip.MustParseAddr(a.DstIP), a.DstPort)
+		if id := communityID(a.Transport, src, dst); id != a.CommunityID {
+			t.Errorf("community id %s, suricata %s", id, a.CommunityID)
+		}
+	}
+	if _, err := ParseEve([]byte(`{"event_type":"alert","timestamp":"bad"}`)); err == nil {
+		t.Error("bad timestamp accepted")
+	}
+}
+
+func eveLine(sid int) string {
+	return fmt.Sprintf(`{"timestamp":"2023-07-10T22:39:50.753113+0000","event_type":"alert","src_ip":"10.0.0.1","src_port":1,"dest_ip":"10.0.0.2","dest_port":2,"proto":"TCP","alert":{"signature_id":%d,"signature":"s","severity":1}}`+"\n", sid)
+}
+
+type eveHarness struct {
+	t      *testing.T
+	dir    string
+	path   string
+	sink   *alerts
+	cancel context.CancelFunc
+	done   chan error
+}
+
+func newEveHarness(t *testing.T) *eveHarness {
+	dir := t.TempDir()
+	return &eveHarness{t: t, dir: dir, path: filepath.Join(dir, "eve.json"), sink: &alerts{}}
+}
+
+func (h *eveHarness) start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel, h.done = cancel, make(chan error, 1)
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	go func() { h.done <- r.Run(ctx) }()
+}
+
+func (h *eveHarness) stop() {
+	h.cancel()
+	<-h.done
+}
+
+func (h *eveHarness) write(path string, flag int, s string) {
+	h.t.Helper()
+	f, err := os.OpenFile(path, flag|os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(s); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *eveHarness) append(s string) { h.write(h.path, os.O_APPEND, s) }
+
+// waitSIDs waits until exactly these signature IDs have arrived, in order.
+func (h *eveHarness) waitSIDs(want ...int) {
+	h.t.Helper()
+	var got []int
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		got = got[:0]
+		for _, a := range h.sink.snapshot() {
+			got = append(got, int(a.SignatureID))
+		}
+		if fmt.Sprint(got) == fmt.Sprint(want) {
+			return
+		}
+	}
+	h.t.Fatalf("got sids %v, want %v", got, want)
+}
+
+func (h *eveHarness) waitOffset(off int64) {
+	h.t.Helper()
+	var pos evePosition
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		b, _ := os.ReadFile(filepath.Join(h.dir, "eve.pos"))
+		if json.Unmarshal(b, &pos) == nil && pos.Offset == off {
+			return
+		}
+	}
+	h.t.Fatalf("checkpoint offset %d, want %d", pos.Offset, off)
+}
+
+func TestEveReaderFollow(t *testing.T) {
+	h := newEveHarness(t)
+	h.start() // before eve.json exists
+	partial := eveLine(3)
+	h.append(eveLine(1) + eveLine(2) + partial[:20])
+	h.waitSIDs(1, 2)
+	h.append(partial[20:])
+	h.waitSIDs(1, 2, 3)
+
+	// Rename rotation, with a straggler written to the old file.
+	if err := os.Rename(h.path, h.path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	h.write(h.path+".1", os.O_APPEND, eveLine(4))
+	h.append(eveLine(5))
+	h.waitSIDs(1, 2, 3, 4, 5)
+
+	// Copy-truncate rotation.
+	if err := os.Truncate(h.path, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.waitOffset(0)
+	h.append(eveLine(6))
+	h.waitSIDs(1, 2, 3, 4, 5, 6)
+	h.stop()
+}
+
+func TestEveReaderResume(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	// Written while stopped, then rotated away before the restart.
+	h.append(eveLine(2))
+	if err := os.Rename(h.path, h.path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(3))
+	h.start()
+	h.waitSIDs(1, 2, 3)
+	h.stop()
+
+	// A plain restart neither repeats nor skips.
+	h.append(eveLine(4))
+	h.start()
+	h.waitSIDs(1, 2, 3, 4)
+	h.stop()
+}

@@ -1,0 +1,134 @@
+%YAML 1.1
+---
+# Suricata sensor for Omniel, tested with Suricata 8.0. Suricata reads the
+# same NIC as Omniel through its own AF_PACKET fanout group and writes only
+# alerts and anomalies to eve.json, which internal/detect ingests.
+#
+# Render with an explicit variable list so Suricata's own $VARS survive:
+#   OMNIEL_IFACE=eth1 OMNIEL_SURICATA_THREADS=8 OMNIEL_SURICATA_CLUSTER_ID=99 \
+#   OMNIEL_HOME_NET='[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]' \
+#   envsubst '${OMNIEL_IFACE} ${OMNIEL_SURICATA_THREADS} ${OMNIEL_SURICATA_CLUSTER_ID} ${OMNIEL_HOME_NET}' \
+#     < suricata.yaml.tmpl > /etc/suricata/suricata.yaml
+
+vars:
+  address-groups:
+    HOME_NET: "${OMNIEL_HOME_NET}"
+    EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    AIM_SERVERS: "$EXTERNAL_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: 21
+    GENEVE_PORTS: 6081
+    VXLAN_PORTS: 4789
+    TEREDO_PORTS: 3544
+    SIP_PORTS: "[5060, 5061]"
+
+default-log-dir: /var/log/suricata/
+default-rule-path: /var/lib/suricata/rules
+rule-files:
+  - suricata.rules
+classification-file: /etc/suricata/classification.config
+reference-config-file: /etc/suricata/reference.config
+threshold-file: /etc/suricata/threshold.config
+
+# Passive tap: never route. AF_PACKET defaults to the workers runmode, one
+# thread per fanout socket; a runmode set here would also break pcap replay.
+host-mode: sniffer-only
+
+stats:
+  enabled: no
+
+outputs:
+  # Omniel keeps flows and protocol logs itself; Suricata reports detections.
+  # Rotate with Suricata's rotate-interval or logrotate plus SIGHUP; the
+  # reader follows both and resumes from its checkpoint.
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: yes
+      community-id-seed: 0
+      types:
+        - alert:
+            tagged-packets: no
+        - anomaly:
+            enabled: yes
+            types:
+              decode: no
+              stream: no
+              applayer: yes
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        level: info
+        filename: suricata.log
+
+af-packet:
+  - interface: ${OMNIEL_IFACE}
+    threads: ${OMNIEL_SURICATA_THREADS}
+    # Must differ from Omniel capture's fanout ID on the same interface.
+    cluster-id: ${OMNIEL_SURICATA_CLUSTER_ID}
+    # Both directions of a flow land on the same Suricata thread.
+    cluster-type: cluster_flow
+    defrag: yes
+    use-mmap: yes
+    tpacket-v3: yes
+    ring-size: 100000
+    block-size: 1048576
+    # Mirrored traffic often carries offloaded, unfilled checksums.
+    checksum-checks: no
+
+pcap-file:
+  checksum-checks: auto
+
+# Bounded reassembly; Omniel keeps the full packets for retrieval.
+stream:
+  memcap: 1gb
+  checksum-validation: no
+  reassembly:
+    memcap: 4gb
+    depth: 1mb
+
+app-layer:
+  protocols:
+    dnp3:
+      enabled: yes
+      detection-ports:
+        dp: 20000
+    enip:
+      enabled: yes
+      detection-ports:
+        dp: 44818
+        sp: 44818
+    modbus:
+      enabled: yes
+      detection-ports:
+        dp: 502
+    pgsql:
+      enabled: yes
+
+unix-command:
+  enabled: auto

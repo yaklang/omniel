@@ -1,0 +1,284 @@
+package detect
+
+import (
+	"bytes"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/yaklang/omniel/internal/pipeline"
+)
+
+// BuiltinRules returns the default metadata rules. IDs stay stable because
+// alerts are stored with them.
+func BuiltinRules() []Rule {
+	return []Rule{
+		{ID: 9100001, Signature: "OMNIEL DNS query with overlong name, possible tunnel", Category: "Potential DNS tunnel", Severity: SeverityMedium, Protocols: []string{"dns"}, Event: dnsLongName},
+		{ID: 9100002, Signature: "OMNIEL DNS large TXT answer, possible tunnel", Category: "Potential DNS tunnel", Severity: SeverityMedium, Protocols: []string{"dns"}, Event: dnsLargeTXT},
+		{ID: 9100003, Signature: "OMNIEL TLS ClientHello on non-standard port", Category: "Suspicious encrypted channel", Severity: SeverityLow, Protocols: []string{"tls"}, Event: tlsOddPort},
+		{ID: 9100004, Signature: "OMNIEL SMB executable written to remote share", Category: "Lateral movement", Severity: SeverityMedium, Protocols: []string{"smb2"}, Event: smbExecutableWrite},
+		{ID: 9100005, Signature: "OMNIEL SMB PsExec-style service pipe opened", Category: "Lateral movement", Severity: SeverityHigh, Protocols: []string{"smb2"}, Event: smbRemoteExecPipe},
+		{ID: 9100006, Signature: "OMNIEL Cleartext credentials", Category: "Credential exposure", Severity: SeverityMedium, Protocols: []string{"ftp", "pop3", "imap", "smtp", "http"}, Event: cleartextCredentials},
+		{ID: 9100007, Signature: "OMNIEL ICS write or control command", Category: "ICS control", Severity: SeverityMedium, Protocols: []string{"modbus", "s7comm", "dnp3"}, Event: icsWrite},
+		{ID: 9100008, Signature: "OMNIEL Large upload to external host", Category: "Possible exfiltration", Severity: SeverityLow, Flow: largeUpload},
+	}
+}
+
+const (
+	dnsMaxName     = 100
+	dnsMaxLabel    = 50
+	dnsMaxTXT      = 200
+	uploadMinBytes = 1 << 30
+)
+
+// The DNS rules skip messages too short to qualify before decoding.
+func dnsLongName(e *Event) (string, bool) {
+	if len(e.Raw) < 12+dnsMaxLabel {
+		return "", false
+	}
+	f := e.Fields()
+	if f["Response"] != false {
+		return "", false
+	}
+	for _, q := range list(f["Questions"]) {
+		name, _ := q["Name"].(string)
+		if len(name) > dnsMaxName || longestLabel(name) > dnsMaxLabel {
+			return "query=" + name, true
+		}
+	}
+	return "", false
+}
+
+func longestLabel(name string) int {
+	n := 0
+	for _, l := range strings.Split(name, ".") {
+		n = max(n, len(l))
+	}
+	return n
+}
+
+// dnsLargeTXT skips SPF, DKIM and DMARC records, which start with "v=".
+func dnsLargeTXT(e *Event) (string, bool) {
+	if len(e.Raw) < dnsMaxTXT {
+		return "", false
+	}
+	f := e.Fields()
+	if f["Response"] != true {
+		return "", false
+	}
+	for _, a := range list(f["Answers"]) {
+		if t, _ := num(a["Type"]); t != 16 {
+			continue
+		}
+		text := strings.Join(strs(a["Text"]), "")
+		if len(text) > dnsMaxTXT && !strings.HasPrefix(text, "v=") {
+			name, _ := a["Name"].(string)
+			return fmt.Sprintf("name=%s txt_bytes=%d", name, len(text)), true
+		}
+	}
+	return "", false
+}
+
+var tlsPorts = map[uint16]bool{
+	443: true, 465: true, 563: true, 636: true, 853: true, 989: true, 990: true, 992: true,
+	993: true, 994: true, 995: true, 3269: true, 3389: true, 5061: true, 5223: true,
+	5986: true, 8443: true, 8883: true,
+}
+
+// tlsOddPort reads the record and handshake type from Raw: a ClientHello
+// is a handshake record (22) whose first message has type 1.
+func tlsOddPort(e *Event) (string, bool) {
+	raw := e.Raw
+	port := endpointPort(e.Destination)
+	if len(raw) < 6 || raw[0] != 22 || raw[5] != 1 || tlsPorts[port] {
+		return "", false
+	}
+	sni, _ := e.Fields()["SNI"].(string)
+	return fmt.Sprintf("port=%d sni=%s", port, sni), true
+}
+
+var executableExts = []string{".exe", ".dll", ".sys", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".hta"}
+
+func smbExecutableWrite(e *Event) (string, bool) {
+	name, f, ok := smbCreate(e)
+	if !ok || !slices.Contains(strs(f["Access Intent"]), "write-data") {
+		return "", false
+	}
+	lower := strings.ToLower(name)
+	for _, ext := range executableExts {
+		if strings.HasSuffix(lower, ext) {
+			return "file=" + name, true
+		}
+	}
+	return "", false
+}
+
+// Control pipes of PsExec, RemCom and CSExec; the binaries can be renamed,
+// the pipes rarely are.
+var remoteExecPipes = map[string]bool{"psexesvc": true, "remcom_communicaton": true, "csexecsvc": true}
+
+func smbRemoteExecPipe(e *Event) (string, bool) {
+	name, _, ok := smbCreate(e)
+	if !ok || !remoteExecPipes[strings.ToLower(name)] {
+		return "", false
+	}
+	return "pipe=" + name, true
+}
+
+// smbCreate checks the SMB2 header in Raw (NetBIOS length, then the SMB2
+// header) before decoding, since SMB2 field trees are costly to build.
+func smbCreate(e *Event) (string, map[string]any, bool) {
+	raw := e.Raw
+	if len(raw) < 21 || string(raw[4:8]) != "\xfeSMB" || raw[16] != 5 || raw[17] != 0 || raw[20]&1 != 0 {
+		return "", nil, false
+	}
+	f := e.Fields()
+	if f["Packet Name"] != "CREATE" || f["Response"] != false {
+		return "", nil, false
+	}
+	name, _ := f["File Name"].(string)
+	name = name[strings.LastIndexByte(name, '\\')+1:]
+	return name, f, name != ""
+}
+
+// cleartextCredentials inspects client commands only. The evidence names
+// the mechanism and never the secret.
+func cleartextCredentials(e *Event) (string, bool) {
+	raw := e.Raw
+	if e.Protocol == "http" {
+		head, _, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
+		for _, line := range bytes.Split(head, []byte("\r\n")) {
+			for _, h := range []string{"authorization: basic ", "proxy-authorization: basic "} {
+				if len(line) >= len(h) && bytes.EqualFold(line[:len(h)], []byte(h)) {
+					return "http basic auth", true
+				}
+			}
+		}
+		return "", false
+	}
+	words := strings.Fields(strings.ToUpper(string(raw[:min(len(raw), 64)])))
+	switch {
+	case len(words) >= 2 && words[0] == "PASS" && (e.Protocol == "ftp" || e.Protocol == "pop3"):
+		return e.Protocol + " PASS", true
+	case len(words) >= 3 && words[1] == "LOGIN" && e.Protocol == "imap":
+		return "imap LOGIN", true
+	case len(words) >= 2 && words[0] == "AUTH" && (words[1] == "PLAIN" || words[1] == "LOGIN"):
+		return e.Protocol + " AUTH " + words[1], true
+	case len(words) >= 3 && words[1] == "AUTHENTICATE" && (words[2] == "PLAIN" || words[2] == "LOGIN"):
+		return "imap AUTHENTICATE " + words[2], true
+	}
+	return "", false
+}
+
+var (
+	modbusWrites = map[byte]string{5: "write coil", 6: "write register", 15: "write coils", 16: "write registers", 22: "mask write register", 23: "read/write registers"}
+	s7Controls   = map[byte]string{0x05: "write var", 0x1a: "request download", 0x1b: "download block", 0x1c: "download ended", 0x28: "PI service", 0x29: "PLC stop"}
+	dnp3Controls = map[string]string{"WRITE": "write", "FC 3": "select", "FC 4": "operate", "FC 5": "direct operate", "FC 6": "direct operate no ack", "FC 13": "cold restart", "FC 14": "warm restart", "FC 18": "stop application"}
+)
+
+func icsWrite(e *Event) (string, bool) {
+	raw := e.Raw
+	switch e.Protocol {
+	case "modbus":
+		// MBAP header, then the function code. Responses echo the code, so
+		// only requests towards the server port count.
+		if len(raw) < 8 || endpointPort(e.Destination) != 502 {
+			return "", false
+		}
+		if op, ok := modbusWrites[raw[7]]; ok {
+			return fmt.Sprintf("modbus unit=%d fc=%d %s", raw[6], raw[7], op), true
+		}
+	case "s7comm":
+		// TPKT, COTP, then the S7 header; a job carries the function at 10.
+		if len(raw) < 5 || raw[0] != 3 {
+			return "", false
+		}
+		s7 := raw[min(len(raw), 5+int(raw[4])):]
+		if len(s7) < 11 || s7[0] != 0x32 || s7[1] != 1 {
+			return "", false
+		}
+		if op, ok := s7Controls[s7[10]]; ok {
+			return "s7comm " + op, true
+		}
+	case "dnp3":
+		fn, _ := e.Fields()["Function"].(string)
+		if op, ok := dnp3Controls[fn]; ok {
+			return "dnp3 " + op, true
+		}
+	}
+	return "", false
+}
+
+func largeUpload(f *pipeline.FlowRecord) (string, bool) {
+	if f.Bytes[0] < uploadMinBytes {
+		return "", false
+	}
+	src, err1 := netip.ParseAddr(f.SrcIP)
+	dst, err2 := netip.ParseAddr(f.DstIP)
+	if err1 != nil || err2 != nil || !internal(src) || internal(dst) {
+		return "", false
+	}
+	return fmt.Sprintf("client_bytes=%d server_bytes=%d", f.Bytes[0], f.Bytes[1]), true
+}
+
+func internal(a netip.Addr) bool {
+	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || !a.IsGlobalUnicast()
+}
+
+func list(v any) []map[string]any {
+	switch v := v.(type) {
+	case []map[string]any:
+		return v
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, x := range v {
+			if m, ok := x.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func strs(v any) []string {
+	switch v := v.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, x := range v {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func num(v any) (int64, bool) {
+	switch v := v.(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case uint8:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint32:
+		return int64(v), true
+	case uint64:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	}
+	return 0, false
+}
+
+func endpointPort(endpoint string) uint16 {
+	ap, _ := netip.ParseAddrPort(endpoint)
+	return ap.Port()
+}
