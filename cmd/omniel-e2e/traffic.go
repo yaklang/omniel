@@ -111,18 +111,6 @@ func (s *sample) write(path string) error {
 	return f.Close()
 }
 
-// writeTick writes one UDP datagram on each of 32 flows between two
-// addresses outside the asset networks. Spread over every capture core,
-// they advance the analyzers' packet clocks, which closes idle UDP flows.
-func writeTick(path string) error {
-	s := &sample{ts: time.Now()}
-	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
-	for i := range 32 {
-		s.frame(a, b, layers.IPProtocolUDP, &layers.UDP{SrcPort: layers.UDPPort(40000 + i), DstPort: 9}, []byte("tick"))
-	}
-	return s.write(path)
-}
-
 func buildSample() (*sample, error) {
 	s := &sample{ts: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), port: 50000}
 	dnsAnswers := map[string]netip.Addr{webHost: webServer, tlsSNI: tlsServer, iocDomain: iocAddr}

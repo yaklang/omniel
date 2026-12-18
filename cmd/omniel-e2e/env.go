@@ -39,7 +39,6 @@ type env struct {
 	s        *suite
 	cleanups []func() error // run in reverse
 	sample   string
-	tick     string
 	flows    []sampleFlow
 	hook     *hookServer
 	adminPW  string
@@ -84,11 +83,9 @@ func (e *env) setup(ctx context.Context) error {
 	}
 	var err error
 	if err = step("sample pcap", func() error {
-		e.sample, e.tick = e.path("sample.pcap"), e.path("tick.pcap")
-		if e.flows, err = writeSample(e.sample); err != nil {
-			return err
-		}
-		return writeTick(e.tick)
+		e.sample = e.path("sample.pcap")
+		e.flows, err = writeSample(e.sample)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -295,7 +292,6 @@ func eventually(ctx context.Context, timeout time.Duration, f func() error) erro
 type suite struct {
 	phase  string
 	failed []string
-	issues []string // known issues seen
 }
 
 func (s *suite) check(name string, err error) bool {
@@ -306,17 +302,6 @@ func (s *suite) check(name string, err error) bool {
 	}
 	fmt.Printf("ok     %s: %s\n", s.phase, name)
 	return true
-}
-
-// known reports a check that fails because of a known issue, without
-// failing the run; it reads ok once the issue is fixed.
-func (s *suite) known(name string, err error, issue string) {
-	if err == nil {
-		s.check(name, nil)
-		return
-	}
-	fmt.Printf("KNOWN  %s: %s: %v (%s)\n", s.phase, name, err, issue)
-	s.issues = append(s.issues, s.phase+": "+name+": "+issue)
 }
 
 // hookServer is the local webhook channel's receiver.

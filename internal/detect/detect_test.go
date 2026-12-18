@@ -133,7 +133,7 @@ func TestICSWrite(t *testing.T) {
 		{"modbus echo only", 502, []msg{{1, unhex("00020000000601060064002a")}}, ""},
 		{"modbus read", 502, []msg{{0, unhex("000200000006010300000002")}, {1, unhex("00020000000701030400010002")}}, ""},
 		{"modbus off port", 1502, []msg{{0, multi}, {1, unhex("000300000006011000000002")}}, "modbus unit=1 fc=16 write registers address=0 quantity=2"},
-		{"modbus mask", 502, []msg{{0, readRegs}, {0, unhex("0002000000080116000100fffe00")}}, "modbus unit=1 fc=22 mask write register"},
+		{"modbus mask", 502, []msg{{0, readRegs}, {0, unhex("0002000000080116000100fffe00")}}, "modbus unit=1 fc=22 mask write register address=1"},
 		{"modbus read/write", 502, []msg{{0, readRegs}, {0, unhex("00030000000d01170001000100020001020003")}}, "modbus unit=1 fc=23 read/write registers"},
 		{"modbus exception", 502, []msg{{0, readRegs}, {1, unhex("000100000003018302")}}, ""},
 		{"s7 stop", 102, []msg{{0, cr}, {1, cc}, {0, setup}, {1, ack}, {0, stop}, {1, stopped}}, "s7comm PLC stop"},

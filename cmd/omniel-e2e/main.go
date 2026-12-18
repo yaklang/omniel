@@ -66,10 +66,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	start := time.Now()
-	failed, issues, err := run(ctx, o)
-	if len(issues) > 0 {
-		fmt.Printf("\n%d known issues:\n  %s\n", len(issues), strings.Join(issues, "\n  "))
-	}
+	failed, err := run(ctx, o)
 	switch {
 	case err != nil:
 		fmt.Fprintln(os.Stderr, "omniel-e2e:", err)
@@ -81,27 +78,27 @@ func main() {
 	fmt.Printf("\nall checks passed in %s\n", time.Since(start).Round(time.Second))
 }
 
-func run(ctx context.Context, o options) (failed, issues []string, err error) {
+func run(ctx context.Context, o options) (failed []string, err error) {
 	for _, b := range []string{"omniel", "omniel-manager"} {
 		if _, err := os.Stat(filepath.Join(o.bin, b)); err != nil {
-			return nil, nil, fmt.Errorf("-bin: %w", err)
+			return nil, fmt.Errorf("-bin: %w", err)
 		}
 	}
 	if err := os.Mkdir(o.dir, 0o755); err != nil {
-		return nil, nil, fmt.Errorf("-dir: %w", err)
+		return nil, fmt.Errorf("-dir: %w", err)
 	}
 	e := &env{o: o, s: &suite{}}
 	defer func() {
 		err = errors.Join(err, e.cleanup())
-		failed, issues = e.s.failed, e.s.issues
+		failed = e.s.failed
 	}()
 	e.onCleanup(false, func() error { return os.RemoveAll(o.dir) })
 	if err := e.setup(ctx); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	e.standalone(ctx)
 	if ctx.Err() == nil {
 		e.managed(ctx)
 	}
-	return nil, nil, ctx.Err()
+	return nil, ctx.Err()
 }

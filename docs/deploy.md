@@ -205,9 +205,3 @@ eve.json holding one Suricata alert:
   effect on a second replay.
 
 Each check prints `ok` or `FAIL`; the exit status is 1 if any failed.
-`KNOWN` marks a check failing because of a known issue that does not fail
-the run. Currently: UDP and ICMP flows close only when another datagram
-reaches the same capture core (shark expires its datagram flow table on
-packet time), so on a quiet link they stay open past
-`capture.other_idle_timeout`; the tool then replays a few datagrams to move
-every core's clock on.

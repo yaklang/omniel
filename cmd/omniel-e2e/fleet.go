@@ -156,8 +156,7 @@ func (e *env) checkHotReload(ctx context.Context, admin *client) {
 		err := admin.get(fmt.Sprintf("/api/v1/flows?page_size=10&port=%d&ip=%s", f.cli.port, url.QueryEscape(f.cli.ip.String())), &p)
 		return p.Total, err
 	}
-	// The UDP flows of this replay close on ticks too; see settle.
-	err := e.ticking(ctx, idleTimeout+30*time.Second, func() error {
+	err := eventually(ctx, idleTimeout+30*time.Second, func() error {
 		var errs []error
 		for _, f := range e.flows {
 			if f.transport == "icmp" {

@@ -270,39 +270,10 @@ func (e *env) checkData(ctx context.Context, users map[string]*client, om *proc)
 	s.check("PCAP: flow retrieval", e.checkPCAP(analyst, e.flow("http basic auth"), httpFlow))
 }
 
-// settle waits until every sample flow is stored. shark closes idle UDP
-// and ICMP flows only when a later datagram reaches the same analyzer, so
-// on a quiet link they stay open; if they are still open after the idle
-// timeout this is reported as a known issue and the flows are ticked
-// closed.
+// settle waits until every sample flow is stored. Idle UDP and ICMP flows
+// close on the idle timeout without further traffic.
 func (e *env) settle(ctx context.Context, c *client) ([]flow, error) {
-	items, err := e.waitFlows(ctx, c, idleTimeout+10*time.Second)
-	e.s.known("idle UDP/ICMP flows close without further traffic", err,
-		"shark pcaputil expires datagram flows only when the next datagram arrives on the same core")
-	if err == nil {
-		return items, nil
-	}
-	err = e.ticking(ctx, 30*time.Second, func() (err error) {
-		items, err = e.waitFlows(ctx, c, 0)
-		return err
-	})
-	return items, err
-}
-
-// ticking replays tick.pcap, which moves every core's packet clock on,
-// until check passes. Ticks repeat because the capture clock is the
-// system's wall clock, which may step (WSL2 resyncs it now and then).
-func (e *env) ticking(ctx context.Context, timeout time.Duration, check func() error) error {
-	return eventually(ctx, timeout, func() error {
-		if check() == nil {
-			return nil
-		}
-		if err := e.replayFile(ctx, e.tick); err != nil {
-			return err
-		}
-		time.Sleep(time.Second) // closed flows reach ClickHouse after a flush
-		return check()
-	})
+	return e.waitFlows(ctx, c, idleTimeout+10*time.Second)
 }
 
 // waitFlows waits until every sample flow is in the flow list.
