@@ -30,6 +30,7 @@ const (
 	dnsMaxLabel    = 50
 	dnsMaxTXT      = 200
 	uploadMinBytes = 1 << 30
+	ephemeralPort  = 32768 // lowest default client port on current systems
 )
 
 // The DNS rules skip messages too short to qualify before decoding.
@@ -59,7 +60,7 @@ func longestLabel(name string) int {
 	return n
 }
 
-// dnsLargeTXT skips SPF, DKIM and DMARC records, which start with "v=".
+// dnsLargeTXT skips SPF, DKIM and DMARC records.
 func dnsLargeTXT(e *Event) (string, bool) {
 	if len(e.Raw) < dnsMaxTXT {
 		return "", false
@@ -73,13 +74,20 @@ func dnsLargeTXT(e *Event) (string, bool) {
 				continue
 			}
 			text := strings.Join(strs(a["Text"]), "")
-			if len(text) > dnsMaxTXT && !strings.HasPrefix(text, "v=") {
+			if len(text) > dnsMaxTXT && !mailPolicy(text) {
 				name, _ := a["Name"].(string)
 				return fmt.Sprintf("name=%s txt_bytes=%d", name, len(text)), true
 			}
 		}
 		return "", false
 	})
+}
+
+// mailPolicy reports whether a TXT record starts with the version tag of
+// SPF, DKIM or DMARC.
+func mailPolicy(text string) bool {
+	tag := text[:max(strings.IndexAny(text, " \t;"), 0)]
+	return strings.EqualFold(tag, "v=spf1") || strings.EqualFold(tag, "v=DKIM1") || strings.EqualFold(tag, "v=DMARC1")
 }
 
 var tlsPorts = map[uint16]bool{
@@ -240,9 +248,7 @@ func icsWrite(e *Event) (string, bool) {
 				return modbusWrite(f)
 			})
 		}
-		// A capture starting with a single-write echo looks like a
-		// request to shark until it learns the client direction.
-		if s["Role"] == "request" && s["Exception"] != true && endpointPort(e.Source) != 502 {
+		if s["Role"] == "request" && s["Exception"] != true && !modbusEcho(e, s) {
 			return modbusWrite(s)
 		}
 	case "s7comm":
@@ -258,6 +264,23 @@ func icsWrite(e *Event) (string, bool) {
 		return dnp3Write(s)
 	}
 	return "", false
+}
+
+// modbusEcho reports whether a request is the reply to a write whose request
+// was not captured. Replies to FC 5, 6 and 22 repeat the request, so shark
+// takes the first one for a request. Port 502 on one side only marks the
+// server. Otherwise the side seen first is the client, unless the capture
+// began with server traffic and the ports show it. Other writes differ from
+// their replies.
+func modbusEcho(e *Event, s map[string]any) bool {
+	if fc, _ := num(s["Function Code"]); fc != 5 && fc != 6 && fc != 22 {
+		return false
+	}
+	src, dst := endpointPort(e.Source), endpointPort(e.Destination)
+	if (src == 502) != (dst == 502) {
+		return src == 502
+	}
+	return e.Direction == 1 && (src < ephemeralPort || dst >= ephemeralPort)
 }
 
 func modbusWrite(f map[string]any) (string, bool) {

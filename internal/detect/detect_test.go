@@ -38,7 +38,14 @@ type msg struct {
 // sessionEvents runs bytes through a real shark session.
 func sessionEvents(t *testing.T, port uint16, msgs ...msg) []*shark.Event {
 	t.Helper()
-	s, err := shark.NewSession("tcp", 50000, port, shark.Budget{})
+	return portEvents(t, 50000, port, msgs...)
+}
+
+// portEvents is sessionEvents with a chosen client port. Direction 0 is the
+// side seen first.
+func portEvents(t *testing.T, client, port uint16, msgs ...msg) []*shark.Event {
+	t.Helper()
+	s, err := shark.NewSession("tcp", client, port, shark.Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +55,7 @@ func sessionEvents(t *testing.T, port uint16, msgs ...msg) []*shark.Event {
 	}
 	out = append(out, s.Close("eof")...)
 	for _, e := range out {
-		e.Source, e.Destination = "10.0.0.1:50000", "10.0.0.2:"+strconv.Itoa(int(port))
+		e.Source, e.Destination = "10.0.0.1:"+strconv.Itoa(int(client)), "10.0.0.2:"+strconv.Itoa(int(port))
 		if e.Direction == 1 {
 			e.Source, e.Destination = e.Destination, e.Source
 		}
@@ -189,6 +196,43 @@ func TestICSWrite(t *testing.T) {
 	expect(t, "dnp3", run(dnp3), 9100007, "dnp3 direct operate")
 }
 
+func TestModbusWriteDirection(t *testing.T) {
+	single := unhex("00020000000601060064002a") // the reply is identical
+	mask := unhex("0002000000080116000100fffe00")
+	multi := unhex("00030000000b0110000000020400010002")
+	multiReply := unhex("000300000006011000000002")
+	const (
+		singleDetail = "modbus unit=1 fc=6 write register address=100"
+		maskDetail   = "modbus unit=1 fc=22 mask write register address=1"
+		multiDetail  = "modbus unit=1 fc=16 write registers address=0 quantity=2"
+	)
+	for _, c := range []struct {
+		name         string
+		client, port uint16
+		msgs         []msg
+		detail       string
+	}{
+		{"single write between 502 ports", 502, 502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"multiple write between 502 ports", 502, 502, []msg{{0, multi}, {1, multiReply}}, multiDetail},
+		{"multiple write from 502 off port", 502, 1502, []msg{{0, multi}, {1, multiReply}}, multiDetail},
+		{"single write off port", 50000, 1502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"single write off port, low client port", 1024, 1502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"single write to high port, low client port", 1024, 50200, []msg{{0, single}, {1, single}}, singleDetail},
+		{"mask write to high port, low client port", 1024, 50200, []msg{{0, mask}, {1, mask}}, maskDetail},
+		{"single write, server seen first", 502, 50000, []msg{{1, single}, {0, single}}, singleDetail},
+		{"single write off port, server seen first", 1502, 50000, []msg{{1, single}, {0, single}}, singleDetail},
+		{"echo only", 50000, 502, []msg{{1, single}}, ""},
+		{"echo only, low client port", 1024, 502, []msg{{1, single}}, ""},
+		{"echo only off port", 50000, 1502, []msg{{1, single}}, ""},
+		{"echo only off port, low client port", 1024, 1502, []msg{{1, single}}, ""},
+		{"echo only from high port", 50000, 50200, []msg{{1, single}}, ""},
+		{"echo only between 502 ports", 502, 502, []msg{{1, single}}, ""},
+		{"mask write echo only off port", 50000, 1502, []msg{{1, mask}}, ""},
+	} {
+		expect(t, c.name, run(portEvents(t, c.client, c.port, c.msgs...)...), 9100007, c.detail)
+	}
+}
+
 func TestDNSTunnel(t *testing.T) {
 	long := "aGVsbG8gd29ybGQgdGhpcyBpcyBhIHR1bm5lbGVkIHBheWxvYWQgY2h1bmsx.t.example.com"
 	raw := make([]byte, 300)
@@ -205,6 +249,12 @@ func TestDNSTunnel(t *testing.T) {
 	expect(t, "short", run(query("www.example.com")), 0, "")
 	expect(t, "large txt", run(txt(big[:120], big[:120])), 9100002, "name=t.example.com txt_bytes=240")
 	expect(t, "spf", run(txt("v=spf1 "+big)), 0, "")
+	expect(t, "spf upper case", run(txt("V=SPF1 "+big)), 0, "")
+	expect(t, "dkim", run(txt("v=DKIM1; k=rsa; p="+big[:120], big[:120])), 0, "")
+	expect(t, "dkim space before semicolon", run(txt("v=DKIM1 ; p="+big)), 0, "")
+	expect(t, "dmarc", run(txt("v=DMARC1; p=none; rua="+big)), 0, "")
+	expect(t, "unknown version", run(txt("v="+big)), 9100002, "name=t.example.com txt_bytes=242")
+	expect(t, "longer version", run(txt("v=spf10 "+big)), 9100002, "name=t.example.com txt_bytes=248")
 	expect(t, "small txt", run(txt("hello")), 0, "")
 }
 
