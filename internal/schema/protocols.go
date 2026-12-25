@@ -350,7 +350,7 @@ func mapMySQL(c *msg) {
 	switch layout {
 	case "greeting":
 		c.keep(id, &MySQL{Meta: c.reply(), Command: "login", ServerVersion: str(meta["Server Version"])})
-	case "response41", "response320":
+	case "response41", "mariadb-response41", "response320":
 		if r == nil {
 			r = &MySQL{Meta: c.meta, Command: "login"}
 		}
@@ -358,10 +358,15 @@ func mapMySQL(c *msg) {
 		c.keep(id, r)
 	case "command":
 		c.keep(id, &MySQL{Meta: c.meta, Command: str(meta["Command Name"]), Arg: pkt("Query Bytes")})
-	case "auth-switch", "auth-response", "auth-more-data":
+	case "auth-switch", "auth-response", "auth-more":
 		if r != nil {
 			c.keep(id, r)
 		}
+	case "ssl-request", "mariadb-ssl-request": // the rest of the login is encrypted
+		if r == nil {
+			r = &MySQL{Meta: c.meta, Command: "login"}
+		}
+		c.emit(r)
 	default: // ok / err / result set
 		if r == nil {
 			r = &MySQL{Meta: c.reply()}
