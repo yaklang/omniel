@@ -12,6 +12,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/ext"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/yaklang/shark/pcaputil"
 )
@@ -300,7 +301,8 @@ type Filter struct {
 	MIME        string
 	IP          string // either endpoint
 	CommunityID string
-	Stored      bool // only rows whose content is in the vault
+	Stored      bool     // only rows whose content is in the vault
+	Vault       []string // SHA-256 of the vault's contents, for Stored
 	Limit       int
 	Offset      int
 }
@@ -337,7 +339,7 @@ func (f Filter) where() (string, []any, error) {
 		add("community_id = ?", f.CommunityID)
 	}
 	if f.Stored {
-		add("storage IN ('stored', 'duplicate')")
+		add("sha256 IN vault")
 	}
 	if len(conds) == 0 {
 		return "", nil, nil
@@ -349,11 +351,31 @@ func isHex(s string) bool {
 	return strings.Trim(s, "0123456789abcdef") == ""
 }
 
+// withVault sends hashes along with the queries as the temporary table
+// vault: they may be too many for the query text.
+func withVault(ctx context.Context, hashes []string) (context.Context, error) {
+	t, err := ext.NewTable("vault", ext.Column("sha256", "String"))
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range hashes {
+		if err := t.Append(h); err != nil {
+			return nil, err
+		}
+	}
+	return ch.Context(ctx, ch.WithExternalTable(t)), nil
+}
+
 // List returns one page of files, newest first, and the number matching f.
 func (s *Store) List(ctx context.Context, f Filter) ([]Row, int, error) {
 	where, args, err := f.where()
 	if err != nil {
 		return nil, 0, err
+	}
+	if f.Stored {
+		if ctx, err = withVault(ctx, f.Vault); err != nil {
+			return nil, 0, err
+		}
 	}
 	var total []struct {
 		N uint64 `ch:"n"`
