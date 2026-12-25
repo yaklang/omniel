@@ -126,6 +126,9 @@ func parseDoc(doc string) (map[string]any, error) {
 	if err := yaml.Unmarshal([]byte(doc), &m); err != nil {
 		return nil, fmt.Errorf("yaml: %w", err)
 	}
+	if m == nil { // a null document
+		m = map[string]any{}
+	}
 	return m, nil
 }
 

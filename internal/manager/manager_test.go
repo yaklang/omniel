@@ -226,3 +226,21 @@ func TestEffectiveMerge(t *testing.T) {
 		t.Errorf("old revision leaked:\n%s", mc.YAML)
 	}
 }
+
+// A document without content, like the empty initial revision, configures
+// nothing in either scope.
+func TestEffectiveEmptyDocument(t *testing.T) {
+	for _, doc := range []string{"", "null", "~", "---"} {
+		for _, scope := range []string{GlobalScope, "p1"} {
+			if err := checkDoc(doc); err != nil {
+				t.Fatalf("checkDoc(%q) = %v", doc, err)
+			}
+			s, _ := loadState("/nonexistent")
+			s.put(scope, doc, "")
+			mc := s.effective("p1", "db_p1")
+			if want := "clickhouse:\n    database: db_p1\n"; mc.Version != 2 || mc.YAML != want {
+				t.Errorf("%s = %q: version %d\n%s", scope, doc, mc.Version, mc.YAML)
+			}
+		}
+	}
+}

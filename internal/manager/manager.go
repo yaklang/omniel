@@ -206,9 +206,11 @@ func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
 		return
 	}
+	prev := *p
 	p.Serials = []string{serialString(cert), serial}
 	p.CertExpires = cert.NotAfter
 	if err := m.st.save(m.path); err != nil {
+		*p = prev
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
