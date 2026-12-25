@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -311,6 +312,54 @@ func TestEveReaderStopDuringCatchUp(t *testing.T) {
 	h.start()
 	h.waitSIDs(1, 2, 3, 4)
 	h.stop()
+}
+
+// A checkpoint named like a rotated file is not read as one, which would move
+// the checkpoint off the unfinished file.
+func TestEveReaderCheckpointNextToLog(t *testing.T) {
+	h := newEveHarness(t)
+	checkpoint := h.path + ".pos"
+	// run reads until the alert stop, at which the sink returns err.
+	run := func(stop int64, err error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		r := &EveReader{Path: h.path, Checkpoint: checkpoint, Poll: 2 * time.Millisecond, Sink: sinkFunc(func(a *Alert) error {
+			if int64(a.SignatureID) == stop {
+				cancel()
+				if err != nil {
+					return err
+				}
+			}
+			return h.sink.WriteAlert(a)
+		})}
+		want := err
+		if want == nil {
+			want = context.Canceled
+		}
+		if got := r.Run(ctx); got != want {
+			t.Fatalf("run: %v, want %v", got, want)
+		}
+	}
+	h.append(eveLine(1))
+	run(1, nil)
+	saved, err := os.ReadFile(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both state files sort between the two rotated files.
+	h.rotate(time.Now().Add(-time.Hour))
+	h.append(eveLine(2))
+	h.rotate(time.Now().Add(time.Hour))
+	h.append(eveLine(3))
+	h.write(checkpoint+".tmp", 0, string(saved)) // left by a crash
+	run(2, errors.New("sink failed"))
+	if b, err := os.ReadFile(checkpoint); err != nil || !bytes.Equal(b, saved) {
+		t.Fatalf("checkpoint %s, want %s, err %v", b, saved, err)
+	}
+	run(3, nil)
+	h.waitSIDs(1, 2, 3)
 }
 
 // A copy-truncated file can outgrow the old offset before the next poll.

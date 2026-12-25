@@ -212,9 +212,19 @@ func (r *EveReader) newer(t *eveTail) ([]eveFile, error) {
 		f.Close()
 		return nil, err
 	}
+	skip := []fs.FileInfo{cur, last}
+	// The checkpoint is JSON too and may be named like a rotated file.
+	for _, p := range []string{r.Checkpoint, r.Checkpoint + ".tmp"} {
+		if fi, err := os.Stat(p); err == nil {
+			skip = append(skip, fi)
+		}
+	}
 	var files []eveFile
 	paths, _ := filepath.Glob(r.Path + "*")
 	for _, p := range paths {
+		if p == filepath.Clean(r.Path) {
+			continue // if it is newer than last, the next call finds it
+		}
 		fi, err := os.Stat(p)
 		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cur.ModTime()) {
 			continue
@@ -224,7 +234,7 @@ func (r *EveReader) newer(t *eveTail) ([]eveFile, error) {
 			continue
 		}
 		fi, err = old.Stat()
-		if err != nil || os.SameFile(fi, cur) || os.SameFile(fi, last) || !isEve(old) {
+		if err != nil || slices.ContainsFunc(skip, func(s fs.FileInfo) bool { return os.SameFile(fi, s) }) || !isEve(old) {
 			old.Close()
 			continue
 		}
