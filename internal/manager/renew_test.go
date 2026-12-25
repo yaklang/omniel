@@ -1,12 +1,15 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
@@ -102,4 +105,79 @@ func TestAgentUsesRenewedCertificate(t *testing.T) {
 		m.mu.Unlock()
 		return current != old && last.Load() == current
 	})
+}
+
+// probeDo sends a probe request authenticated by cert.
+func probeDo(t *testing.T, m *Manager, cert *x509.Certificate, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", path, bytes.NewReader(b))
+	r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
+	rec := httptest.NewRecorder()
+	m.AgentHandler().ServeHTTP(rec, r)
+	return rec
+}
+
+func TestRenewalReplacesCertificate(t *testing.T) {
+	m, _, _ := startManager(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "p1"}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued := func(rec *httptest.ResponseRecorder) *x509.Certificate {
+		t.Helper()
+		var resp agent.CertResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
+			t.Fatalf("no certificate: %d %s", rec.Code, rec.Body)
+		}
+		c, err := x509.ParseCertificate(resp.Cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	renew := func(c *x509.Certificate) *httptest.ResponseRecorder {
+		return probeDo(t, m, c, agent.PathRenew, agent.RenewRequest{CSR: csr})
+	}
+	beat := func(what string, c *x509.Certificate, want int) {
+		t.Helper()
+		if rec := probeDo(t, m, c, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != want {
+			t.Fatalf("heartbeat with %s certificate = %d, want %d", what, rec.Code, want)
+		}
+	}
+
+	first := issued(probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+	// A probe that never received the renewed certificate keeps working and
+	// renews again.
+	lost := issued(renew(first))
+	beat("the first", first, 200)
+	second := issued(renew(first))
+	beat("the first", first, 200)
+	beat("a superseded", lost, 403)
+
+	// Using the renewed certificate retires the one it replaced for good.
+	beat("the second", second, 200)
+	beat("the first", first, 403)
+	if rec := renew(first); rec.Code != 403 {
+		t.Fatalf("renewal with a replaced certificate = %d", rec.Code)
+	}
+	beat("the second", second, 200)
+	st, err := loadState(m.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Probes["p1"].Serials; len(got) != 1 || got[0] != serialString(second) {
+		t.Fatalf("persisted serials %v", got)
+	}
+
+	third := issued(renew(second))
+	beat("the third", third, 200)
+	beat("the second", second, 403)
 }

@@ -124,7 +124,8 @@ func (m *Manager) AgentHandler() http.Handler {
 }
 
 // probeOnly admits requests whose verified client certificate is the
-// current (or just renewed) certificate of an enrolled probe.
+// current one of an enrolled probe, or the one it replaced until the probe
+// first uses the current one.
 func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
@@ -135,7 +136,14 @@ func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) 
 		name, serial := c.Subject.CommonName, serialString(c)
 		m.mu.Lock()
 		p := m.st.Probes[name]
-		ok := p != nil && (p.Serials[0] == serial || len(p.Serials) > 1 && p.Serials[1] == serial)
+		ok := p.accepts(serial)
+		if ok && len(p.Serials) > 1 && p.Serials[0] == serial {
+			// The probe holds its renewed certificate: retire the old one.
+			p.Serials = p.Serials[:1]
+			if err := m.st.save(m.path); err != nil {
+				slog.Error("saving state", "err", err)
+			}
+		}
 		m.mu.Unlock()
 		if !ok {
 			writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
@@ -193,8 +201,12 @@ func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request, name strin
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.st.Probes[name]
-	p.Serials = []string{serialString(cert), p.Serials[0]}
+	p, serial := m.st.Probes[name], serialString(r.TLS.VerifiedChains[0][0])
+	if !p.accepts(serial) { // deleted or replaced while the request was in flight
+		writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
+		return
+	}
+	p.Serials = []string{serialString(cert), serial}
 	p.CertExpires = cert.NotAfter
 	if err := m.st.save(m.path); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
