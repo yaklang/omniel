@@ -193,7 +193,13 @@ func (c *Config) validate() error {
 	check(c.PCAP.BlockDuration > 0, "pcap.block_duration must be positive")
 	check(len(c.ClickHouse.Addr) > 0, "clickhouse.addr is required")
 	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
+	if err := capture.CheckBPF(c.Capture.Interface, c.Capture.BPF); err != nil {
+		errs = append(errs, fmt.Errorf("capture.bpf: %w", err))
+	}
 	check(c.API.Listen != "", "api.listen is required")
+	if err := checkListen(c.API.Listen); c.API.Listen != "" && err != nil {
+		errs = append(errs, fmt.Errorf("api.listen: %w", err))
+	}
 	check(c.API.DebugListen == "" || isLoopback(c.API.DebugListen), "api.debug_listen must be a loopback address")
 	if f := c.Files; f.Enabled && f.Store {
 		check(f.Dir != "", "files.dir is required with files.store")
@@ -204,6 +210,9 @@ func (c *Config) validate() error {
 		}
 	}
 	if err := c.Notify.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := c.Auth.Validate(); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -263,6 +272,16 @@ func (b ByteSize) String() string {
 		}
 	}
 	return "0"
+}
+
+// checkListen checks the form of a listen address without resolving the host.
+func checkListen(hostport string) error {
+	_, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return err
+	}
+	_, err = net.LookupPort("tcp", port)
+	return err
 }
 
 func isLoopback(hostport string) bool {

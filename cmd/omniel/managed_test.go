@@ -29,9 +29,22 @@ func TestManagedOverlay(t *testing.T) {
 		t.Fatalf("diff = %v, want %v", got, want)
 	}
 
-	for _, doc := range []string{"manager:\n  url: https://evil:1\n", "capture:\n  nosuch: 1\n", "capture:\n  cores: 0\n", "log: {format: bad}"} {
+	for _, doc := range []string{"manager:\n  url: https://evil:1\n", "capture:\n  nosuch: 1\n", "capture:\n  cores: 0\n", "log: {format: bad}",
+		"capture:\n  bpf: udp portt\n", "auth:\n  tls: bogus\n", "auth:\n  session_ttl: 0s\n",
+		"api:\n  listen: not-an-address\n", "api:\n  listen: 127.0.0.1:99999\n"} {
 		if _, err := overlay(base, agent.ManagedConfig{YAML: doc}); err == nil {
 			t.Errorf("overlay accepted %q", doc)
+		}
+	}
+}
+
+func TestListenAddresses(t *testing.T) {
+	c := defaultConfig()
+	c.Capture.Interface = "eth1"
+	for _, addr := range []string{":8080", "0.0.0.0:0", "[::1]:8080", "localhost:http"} {
+		c.API.Listen = addr
+		if err := c.validate(); err != nil {
+			t.Errorf("%q: %v", addr, err)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gopacket/gopacket/layers"
+	"golang.org/x/sys/unix"
 )
 
 func TestCompileBPF(t *testing.T) {
@@ -19,6 +20,41 @@ func TestCompileBPF(t *testing.T) {
 	}
 	if _, err := compileBPF(layers.LinkTypeEthernet, "udp portt 53"); err == nil {
 		t.Fatal("bad expression compiled")
+	}
+}
+
+// When one core fails, the others keep the filter they had.
+func TestSetBPFRestoresOnError(t *testing.T) {
+	const link = layers.LinkTypeEthernet
+	for _, tc := range []struct {
+		start, next string
+		passes      bool // whether start accepts the test datagram
+	}{
+		{"", "udp port 53", true},
+		{"udp port 53", "", false},
+	} {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fds[0])
+		defer unix.Close(fds[1])
+		open := &ring{fd: fds[0], link: link}
+		e := &Engine{rings: []*ring{open}}
+		if err := e.SetBPF(tc.start); err != nil {
+			t.Fatal(err)
+		}
+		e.rings = append(e.rings, &ring{fd: -1, link: link})
+		if err := e.SetBPF(tc.next); err == nil {
+			t.Fatal("no error from the closed ring")
+		}
+		if _, err := unix.Write(fds[1], []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = unix.Read(fds[0], make([]byte, 1))
+		if (err == nil) != tc.passes {
+			t.Errorf("%q after failing to set %q: read %v, want passes=%v", tc.start, tc.next, err, tc.passes)
+		}
 	}
 }
 

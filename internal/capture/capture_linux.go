@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gopacket/gopacket/layers"
+	"golang.org/x/sys/unix"
 )
 
 // DefaultFanoutID is the PACKET_FANOUT group ID used when Config.FanoutID
@@ -37,6 +38,7 @@ type Config struct {
 type Engine struct {
 	rings   []*ring
 	workers []*Worker
+	filter  []unix.SockFilter // in effect on every ring
 }
 
 // Open creates every ring and analyzer. Frames start queueing in the rings
@@ -55,7 +57,7 @@ func Open(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{}
+	e := &Engine{filter: filter}
 	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc, filter: filter}
 	for core := 0; core < cfg.Cores; core++ {
 		w, err := NewWorker(core, cfg.Options)
