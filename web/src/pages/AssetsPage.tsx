@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { getJSON } from '../api';
 import { IconSearch } from '../components/Icons';
 import { formatBytes, formatNumber, formatTimeNs } from '../format';
 
@@ -82,13 +83,6 @@ interface AssetPage {
   total: number;
   page: number;
   page_size: number;
-}
-
-async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, { signal });
-  const body = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-  return body;
 }
 
 export const IconAssets: React.FC<{ size?: number }> = ({ size = 16 }) => (

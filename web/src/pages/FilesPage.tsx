@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { getJSON } from '../api';
 import { IconDownload, IconSearch } from '../components/Icons';
 import { formatBytes, formatTimeNs } from '../format';
 
@@ -41,13 +42,6 @@ interface FileDetail {
   available: boolean;
   sightings: FileRow[];
   total: number;
-}
-
-async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, { signal });
-  const body = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-  return body;
 }
 
 export const IconFiles: React.FC<{ size?: number }> = ({ size = 16 }) => (

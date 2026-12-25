@@ -640,3 +640,45 @@ func BenchmarkAPIPCAPDownload(b *testing.B) {
 		}
 	}
 }
+
+// flowStore answers GetFlow for a single Community ID.
+type flowStore struct {
+	Store
+	cid string
+}
+
+func (s flowStore) GetFlow(_ context.Context, cid string) (*FlowDetail, error) {
+	if cid != s.cid {
+		return nil, ErrNotFound
+	}
+	return &FlowDetail{Flow: Flow{CommunityID: cid}}, nil
+}
+
+func TestFlowDetailByPathKeepsSlashes(t *testing.T) {
+	for _, cid := range []string{
+		"1:IJTttw2CV+Tw/0fNiUY6OszzFIo=",
+		"1:IJTttw2CV+Tw//0fNiUY6OszzFI=",
+		"1://Tttw2CV+Tw///NiUY6OszzFIo=",
+	} {
+		srv := NewServer(ServerConfig{Store: flowStore{cid: cid}})
+		for _, id := range []string{cid, url.PathEscape(cid), strings.Replace(cid, "/", "%2F", 1)} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/flows/"+id, nil)
+			before := *req.URL
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("GET %s: status %d, location %q", id, rec.Code, rec.Header().Get("Location"))
+			}
+			if *req.URL != before {
+				t.Errorf("GET %s: request URL changed to %+v", id, *req.URL)
+			}
+		}
+	}
+
+	// Paths that hold no Community ID are still cleaned by the mux.
+	rec := httptest.NewRecorder()
+	NewServer(ServerConfig{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows//detail", nil))
+	if loc := rec.Header().Get("Location"); loc != "/api/v1/flows/detail" {
+		t.Errorf("GET /api/v1/flows//detail: status %d, location %q", rec.Code, loc)
+	}
+}

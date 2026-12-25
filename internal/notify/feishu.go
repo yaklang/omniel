@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +18,10 @@ import (
 	"github.com/yaklang/omniel/internal/detect"
 )
 
-const maxDetailRunes = 512
+const (
+	maxDetailRunes = 512
+	maxFeishuReply = 1 << 20
+)
 
 type feishuSender struct {
 	url    string
@@ -72,9 +76,9 @@ type feishuText struct {
 }
 
 type feishuResponse struct {
-	Code          int    `json:"code"`
+	Code          *int   `json:"code"`
 	Msg           string `json:"msg"`
-	StatusCode    int    `json:"StatusCode"`
+	StatusCode    *int   `json:"StatusCode"` // older replies
 	StatusMessage string `json:"StatusMessage"`
 }
 
@@ -165,29 +169,37 @@ func (s *feishuSender) Send(ctx context.Context, n Notification) error {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return httpStatusError(resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxFeishuReply))
+	if err != nil {
+		return fmt.Errorf("feishu reply: %w", err)
 	}
 	if len(raw) == 0 {
 		return nil
 	}
 	var fr feishuResponse
-	if err := json.Unmarshal(raw, &fr); err == nil {
-		if fr.Code != 0 {
-			err := fmt.Errorf("feishu code %d: %s", fr.Code, fr.Msg)
-			if fr.Code == 19021 { // signature mismatch
-				return permanentError{err: err}
-			}
-			return err
+	if err := json.Unmarshal(raw, &fr); err != nil {
+		return fmt.Errorf("feishu reply: %w", err)
+	}
+	if fr.Code == nil && fr.StatusCode == nil {
+		return errors.New("feishu reply has no result code")
+	}
+	if fr.Code != nil && *fr.Code != 0 {
+		err := fmt.Errorf("feishu code %d: %s", *fr.Code, fr.Msg)
+		if *fr.Code == 19021 { // signature mismatch
+			return permanentError{err: err}
 		}
-		if fr.StatusCode != 0 {
-			err := fmt.Errorf("feishu status %d: %s", fr.StatusCode, fr.StatusMessage)
-			if fr.StatusCode == 19021 {
-				return permanentError{err: err}
-			}
-			return err
+		return err
+	}
+	if fr.StatusCode != nil && *fr.StatusCode != 0 {
+		err := fmt.Errorf("feishu status %d: %s", *fr.StatusCode, fr.StatusMessage)
+		if *fr.StatusCode == 19021 {
+			return permanentError{err: err}
 		}
+		return err
 	}
 	return nil
 }
