@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -580,6 +581,47 @@ func TestConcurrentPasswordChangesApplyOnce(t *testing.T) {
 		pw = next[won]
 		vic = e.mustLogin("vic", pw)
 	}
+}
+
+// saltReader calls fn whenever a password hash draws its salt.
+type saltReader struct {
+	io.Reader
+	fn func()
+}
+
+func (r saltReader) Read(b []byte) (int, error) {
+	if len(b) == argonSaltLen {
+		r.fn()
+	}
+	return r.Reader.Read(b)
+}
+
+func TestPasswordChangeHashesOutsideUserLock(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	hashes, locked, slots := 0, false, 0
+	orig := rand.Reader
+	t.Cleanup(func() { rand.Reader = orig })
+	rand.Reader = saltReader{orig, func() {
+		hashes++
+		slots = len(hashSlots)
+		if !e.s.users.mu.TryRLock() {
+			locked = true
+			return
+		}
+		e.s.users.mu.RUnlock()
+	}}
+	code := e.do("POST", "/api/v1/auth/password", admin, map[string]string{"current": adminPW, "new": "admin-password-2"}).Code
+	if code != http.StatusNoContent || hashes != 1 {
+		t.Fatalf("change %d, %d hashes", code, hashes)
+	}
+	if locked {
+		t.Error("user table locked while hashing")
+	}
+	if slots != 1 {
+		t.Errorf("%d hash slots taken while hashing, want 1", slots)
+	}
+	e.mustLogin("admin", "admin-password-2")
 }
 
 func TestAPITokens(t *testing.T) {

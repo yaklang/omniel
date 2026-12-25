@@ -24,8 +24,9 @@ const (
 	maxBody     = 64 << 10
 )
 
-// hashSlots bounds concurrent password checks: each takes argonMemory, and
-// a login flood must not exhaust memory before throttling kicks in.
+// hashSlots bounds concurrent password checks and changes: each takes
+// argonMemory, and a login flood must not exhaust memory before throttling
+// kicks in.
 var hashSlots = make(chan struct{}, 4)
 
 type principal struct {
@@ -269,6 +270,9 @@ func (s *Service) handlePassword(w http.ResponseWriter, r *http.Request, p princ
 	if status != http.StatusOK {
 		return
 	}
+	hashSlots <- struct{}{}
+	hash := hashPassword(req.New) // outside update, which blocks every user lookup
+	<-hashSlots
 	err := s.users.update(func(users map[string]*userRecord) error {
 		u, ok := users[p.user]
 		if !ok {
@@ -277,7 +281,7 @@ func (s *Service) handlePassword(w http.ResponseWriter, r *http.Request, p princ
 		if u.Password != checked.Password {
 			return errPasswordChanged
 		}
-		u.Password = hashPassword(req.New)
+		u.Password = hash
 		return nil
 	})
 	if err != nil {
