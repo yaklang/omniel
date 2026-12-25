@@ -223,7 +223,7 @@ func (b *block) remove() error {
 	if b.active != nil {
 		err := b.active.file.Close()
 		b.active = nil
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrClosed) { // closed by a failed seal
 			return err
 		}
 	}
@@ -250,6 +250,7 @@ func (w *writer) flush(next int) error {
 	}
 	if next == 0 {
 		b.index = entries // seal holds the exclusive block lock
+		b.used.Store(0)
 		return nil
 	}
 	if next > len(w.spare) {
@@ -265,17 +266,22 @@ func (w *writer) flush(next int) error {
 	return nil
 }
 
+// A block that fails to seal stays active, so exports keep reading its
+// index and unflushed tail from memory until it is evicted.
 func (w *writer) seal() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.retired.Load() {
 		return nil
 	}
-	w.active = nil
 	if err := errors.Join(w.flush(0), w.file.Close()); err != nil {
 		return err
 	}
-	return w.save(w.current.Load().index)
+	if err := w.save(w.current.Load().index); err != nil {
+		return err
+	}
+	w.active = nil
+	return nil
 }
 
 // Close seals all cores after capture has stopped. Export remains available.
