@@ -74,28 +74,33 @@ type Collector struct {
 	dropped atomic.Uint64
 
 	dhcpMu sync.Mutex
-	dhcp   map[[6]byte]dhcpClient // cleared by Drain
+	dhcp   map[dhcpKey]dhcpClient // cleared by Drain
+}
+
+type dhcpKey struct {
+	mac [6]byte
+	xid uint32
 }
 
 type dhcpClient struct{ name, vendor, fqdn, prl string }
 
-func (c *Collector) dhcpPending(mac [6]byte, v dhcpClient) {
+func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
 	if v == (dhcpClient{}) {
 		return
 	}
 	v.name, v.vendor, v.fqdn, v.prl = strings.Clone(v.name), strings.Clone(v.vendor), strings.Clone(v.fqdn), strings.Clone(v.prl)
 	c.dhcpMu.Lock()
-	if _, ok := c.dhcp[mac]; ok || len(c.dhcp) < c.cfg.MaxHosts {
-		c.dhcp[mac] = v
+	if _, ok := c.dhcp[k]; ok || len(c.dhcp) < c.cfg.MaxHosts {
+		c.dhcp[k] = v
 	}
 	c.dhcpMu.Unlock()
 }
 
-func (c *Collector) dhcpTake(mac [6]byte) dhcpClient {
+func (c *Collector) dhcpTake(k dhcpKey) dhcpClient {
 	c.dhcpMu.Lock()
 	defer c.dhcpMu.Unlock()
-	v := c.dhcp[mac]
-	delete(c.dhcp, mac)
+	v := c.dhcp[k]
+	delete(c.dhcp, k)
 	return v
 }
 
@@ -113,7 +118,7 @@ func NewCollector(cfg Config) *Collector {
 	if cfg.MaxHosts <= 0 {
 		cfg.MaxHosts = 1 << 16
 	}
-	c := &Collector{cfg: cfg, dhcp: map[[6]byte]dhcpClient{}}
+	c := &Collector{cfg: cfg, dhcp: map[dhcpKey]dhcpClient{}}
 	for range cfg.Cores {
 		c.shards = append(c.shards, newShard())
 	}
@@ -257,7 +262,7 @@ func (c *Collector) Drain() ([]*Host, []*Service) {
 		}
 	}
 	c.dhcpMu.Lock()
-	c.dhcp = map[[6]byte]dhcpClient{}
+	c.dhcp = map[dhcpKey]dhcpClient{}
 	c.dhcpMu.Unlock()
 	outH := make([]*Host, 0, len(hosts))
 	for _, h := range hosts {

@@ -103,6 +103,44 @@ func TestMaxHosts(t *testing.T) {
 	}
 }
 
+func TestDHCPAttribution(t *testing.T) {
+	mac := []byte{0, 0, 0, 0, 0, 1}
+	const server = "10.0.0.254:67"
+	msg := func(typ uint8, xid uint32, src, ciaddr, yiaddr, name string) *shark.Event {
+		return event("dhcp", "udp", src, "255.255.255.255:67", map[string]any{"Message Type": typ, "Xid": xid, "CHADDR": mac,
+			"Client IP": ciaddr, "Offered IP": yiaddr, "Hostname": []byte(name)}, nil, nil)
+	}
+	const none = "0.0.0.0"
+	for name, tc := range map[string]struct {
+		events []*shark.Event
+		names  []string
+		mac    bool
+	}{
+		"lease": {[]*shark.Event{msg(3, 1, "0.0.0.0:68", none, none, "a"), msg(5, 1, server, none, "10.0.0.5", "")}, []string{"a"}, true},
+		"other transaction": {[]*shark.Event{msg(3, 1, "0.0.0.0:68", none, none, "a"), msg(3, 2, "0.0.0.0:68", none, none, "b"),
+			msg(5, 1, server, none, "10.0.0.5", "")}, []string{"a"}, true},
+		"renewal":         {[]*shark.Event{msg(3, 1, "10.0.0.5:68", "10.0.0.5", none, "a"), msg(5, 1, server, "10.0.0.5", "10.0.0.5", "")}, []string{"a"}, true},
+		"relayed renewal": {[]*shark.Event{msg(3, 1, "10.0.0.1:67", "10.0.0.5", none, "a"), msg(5, 1, server, "10.0.0.5", "10.0.0.5", "")}, []string{"a"}, true},
+		"inform":          {[]*shark.Event{msg(8, 1, "10.0.0.5:68", "10.0.0.5", none, "a"), msg(5, 1, server, "10.0.0.5", none, "")}, []string{"a"}, true},
+		"server options":  {[]*shark.Event{msg(5, 1, server, "10.0.0.5", "10.0.0.5", "b")}, nil, true},
+		"not a server":    {[]*shark.Event{msg(5, 1, "10.0.0.9:40000", "10.0.0.5", none, "b")}, nil, false},
+		"other sender":    {[]*shark.Event{msg(3, 1, "10.0.0.9:68", "10.0.0.5", none, "b")}, nil, false},
+	} {
+		c := NewCollector(Config{Cores: 2})
+		for i, e := range tc.events {
+			c.WriteEvent(i%2, e)
+		}
+		hosts, _ := drain(t, c)
+		h := hosts["10.0.0.5"]
+		if h == nil {
+			h = &Host{}
+		}
+		if !slices.Equal(h.Hostnames, tc.names) || (len(h.MACs) == 1) != tc.mac {
+			t.Errorf("%s: host names %v, MACs %v", name, h.Hostnames, h.MACs)
+		}
+	}
+}
+
 func TestIdentity(t *testing.T) {
 	c := NewCollector(Config{Cores: 2})
 	mac := []byte{0x00, 0x51, 0x8a, 0x93, 0xd2, 0xf6}

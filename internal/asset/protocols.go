@@ -90,11 +90,12 @@ func arp(m *msg) {
 	})
 }
 
-// DHCP names a client by its own address, or by the address the server
-// acknowledges. Clients without an address yet (DISCOVER, REQUEST) leave
-// their name, vendor class, FQDN and parameter request list pending under
-// their MAC for the ACK, which may arrive on another core. The request list
-// is the client's DHCP fingerprint.
+// DHCP names a client by the address it sends from, or by the address the
+// server acknowledges. Client messages from elsewhere (no address yet, or
+// relayed) leave their name, vendor class, FQDN and parameter request list
+// pending under their MAC and transaction for the ACK, which may arrive on
+// another core. An ACK's own options are the server's and do not describe
+// the client. The request list is the client's DHCP fingerprint.
 func dhcp(m *msg) {
 	m.fields(func(f map[string]any) {
 		typ, _ := num(f["Message Type"])
@@ -102,18 +103,27 @@ func dhcp(m *msg) {
 		if len(chaddr) != 6 {
 			return
 		}
-		mac := [6]byte(chaddr)
+		xid, _ := num(f["Xid"])
+		key := dhcpKey{[6]byte(chaddr), uint32(xid)}
 		client := dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
 			fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
 		ip := dhcpAddr(f["Client IP"])
-		switch {
-		case typ == 5 && !ip.IsValid():
-			ip, client = dhcpAddr(f["Offered IP"]), m.c.dhcpTake(mac)
-		case typ == 1 || typ == 3:
-			if !ip.IsValid() {
-				m.c.dhcpPending(mac, client)
+		switch typ {
+		case 1, 3, 4, 7, 8: // DISCOVER, REQUEST, DECLINE, RELEASE, INFORM
+			if !ip.IsValid() || ip != m.src.Unmap() {
+				m.c.dhcpPending(key, client)
 				return
 			}
+		case 5: // ACK
+			if m.sport != 67 {
+				return
+			}
+			if !ip.IsValid() {
+				ip = dhcpAddr(f["Offered IP"])
+			}
+			client = m.c.dhcpTake(key)
+		default:
+			return
 		}
 		h := m.host(ip)
 		if h == nil {
