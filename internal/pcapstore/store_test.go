@@ -227,3 +227,29 @@ func TestErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A block that cannot be sealed keeps serving its packets from memory and
+// is evicted like any other block.
+func TestSealFailure(t *testing.T) {
+	for name, breakSeal := range map[string]func(*testing.T, *writer){
+		"flush": func(t *testing.T, w *writer) { must(t, w.file.Close()) },
+		"index": func(t *testing.T, w *writer) { must(t, os.Mkdir(w.path+".idx.tmp", 0700)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := openStore(t, Config{t.TempDir(), 1, time.Second, 216, 216 * 2}) // two 64-byte frames per block
+			d := frame(64, false)
+			write := func(ts int64) error { return s.WritePacket(0, info(ts, len(d)), eth, d) }
+			must(t, write(1))
+			must(t, write(2))
+			breakSeal(t, s.cores[0])
+			if err := write(3); err == nil {
+				t.Fatal("seal succeeded")
+			}
+			must(t, write(4))
+			exported(t, s, Query{Tuple: &flow}, 1, 2, 4)
+			must(t, write(5))
+			must(t, write(6)) // evicts the unsealed block
+			exported(t, s, Query{Tuple: &flow}, 4, 5, 6)
+		})
+	}
+}

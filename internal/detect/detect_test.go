@@ -195,7 +195,12 @@ func smb2Create(response bool, name string, intent ...any) *shark.Event {
 
 func TestSMBLateral(t *testing.T) {
 	expect(t, "exe write", run(smb2Create(false, `Windows\PSEXESVC.exe`, "write-data", "append-data")), 9100004, "file=PSEXESVC.exe")
+	for _, intent := range []string{"append-data", "generic-write", "generic-all"} {
+		expect(t, "exe "+intent, run(smb2Create(false, "tool.exe", intent)), 9100004, "file=tool.exe")
+		expect(t, "text "+intent, run(smb2Create(false, "notes.txt", intent)), 0, "")
+	}
 	expect(t, "exe read", run(smb2Create(false, "tool.exe", "read-data")), 0, "")
+	expect(t, "exe generic read", run(smb2Create(false, "tool.exe", "generic-read", "generic-execute")), 0, "")
 	expect(t, "response", run(smb2Create(true, "tool.exe", "write-data")), 0, "")
 	expect(t, "pipe", run(smb2Create(false, "PSEXESVC", "read-data", "write-data")), 9100005, "pipe=PSEXESVC")
 	expect(t, "stdin pipe", run(smb2Create(false, "PSEXESVC-HOST-1-stdin", "write-data")), 0, "")

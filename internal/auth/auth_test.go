@@ -372,6 +372,26 @@ func TestAuditEndpoint(t *testing.T) {
 	}
 }
 
+func TestAbortedDownloadIsAudited(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	e.h = e.s.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		panic(http.ErrAbortHandler)
+	}))
+	func() {
+		defer func() {
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Errorf("recovered %v, want http.ErrAbortHandler", p)
+			}
+		}()
+		e.do("GET", "/api/v1/flows/pcap?community_id=1:abc", admin, nil)
+	}()
+	if evs := e.auditActions()[actionPCAP]; len(evs) != 1 || evs[0].Status != http.StatusOK {
+		t.Errorf("audit events %+v, want one with status 200", evs)
+	}
+}
+
 func TestRestartKeepsUsers(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{Dir: dir, TLS: TLSOff, SessionTTL: time.Hour}
