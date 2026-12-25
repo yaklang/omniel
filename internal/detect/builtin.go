@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/yaklang/omniel/internal/pipeline"
 )
@@ -175,32 +174,47 @@ func cleartextCredentials(e *Event) (string, bool) {
 		}
 		return "", false
 	}
-	words := upperWords(raw, 3)
+	// IMAP literals can be large, so only the first line is split, in place.
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	first, line := cutWord(line)
+	second, line := cutWord(line)
+	third, _ := cutWord(line)
 	switch {
-	case len(words) >= 2 && words[0] == "PASS" && (e.Protocol == "ftp" || e.Protocol == "pop3"):
+	case len(second) > 0 && bytes.EqualFold(first, []byte("PASS")) && (e.Protocol == "ftp" || e.Protocol == "pop3"):
 		return e.Protocol + " PASS", true
-	case len(words) >= 3 && words[1] == "LOGIN" && e.Protocol == "imap":
+	case len(third) > 0 && bytes.EqualFold(second, []byte("LOGIN")) && e.Protocol == "imap":
 		return "imap LOGIN", true
-	case len(words) >= 2 && words[0] == "AUTH" && (words[1] == "PLAIN" || words[1] == "LOGIN"):
-		return e.Protocol + " AUTH " + words[1], true
-	case len(words) >= 3 && words[1] == "AUTHENTICATE" && (words[2] == "PLAIN" || words[2] == "LOGIN"):
-		return "imap AUTHENTICATE " + words[2], true
+	case bytes.EqualFold(first, []byte("AUTH")) && cleartextMechanism(second) != "":
+		return e.Protocol + " AUTH " + cleartextMechanism(second), true
+	case bytes.EqualFold(second, []byte("AUTHENTICATE")) && cleartextMechanism(third) != "":
+		return "imap AUTHENTICATE " + cleartextMechanism(third), true
 	}
 	return "", false
 }
 
-// upperWords returns the first n words of raw in upper case.
-func upperWords(raw []byte, n int) []string {
-	var words []string
-	for raw = bytes.TrimSpace(raw); len(raw) > 0 && len(words) < n; raw = bytes.TrimSpace(raw) {
-		end := bytes.IndexFunc(raw, unicode.IsSpace)
-		if end < 0 {
-			end = len(raw)
+// cutWord returns the first word of line and what follows it. Words are
+// separated by spaces and tabs.
+func cutWord(line []byte) (word, rest []byte) {
+	line = bytes.TrimLeft(line, " \t")
+	word = line
+	for _, sep := range []byte(" \t") {
+		if i := bytes.IndexByte(word, sep); i >= 0 {
+			word = word[:i]
 		}
-		words = append(words, string(bytes.ToUpper(raw[:end])))
-		raw = raw[end:]
 	}
-	return words
+	return word, line[len(word):]
+}
+
+// cleartextMechanism returns the name of a SASL mechanism that sends the
+// password unprotected, or "".
+func cleartextMechanism(word []byte) string {
+	for _, m := range []string{"PLAIN", "LOGIN"} {
+		if bytes.EqualFold(word, []byte(m)) {
+			return m
+		}
+	}
+	return ""
 }
 
 var (
