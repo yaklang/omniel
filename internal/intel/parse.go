@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ func (s Source) parse(r io.Reader) (*index, error) {
 		return x, x.readSTIX(r, base)
 	}
 	sc := bufio.NewScanner(r)
+	sc.Buffer(nil, math.MaxInt) // the feed size is the only limit
 	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {

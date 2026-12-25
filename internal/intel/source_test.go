@@ -204,6 +204,19 @@ func TestLocalReloadComparesContent(t *testing.T) {
 	}
 }
 
+// Text lines have no length limit of their own.
+func TestTextLongLines(t *testing.T) {
+	long := strings.Repeat("a", 70<<10)
+	s := Source{Name: "test", Format: "text"}
+	x, err := s.parse(strings.NewReader("# " + long + "\nurl http://example.test/" + long + "\nip 192.0.2.1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x.count != 2 {
+		t.Fatalf("%d indicators, want 2", x.count)
+	}
+}
+
 func TestRejectInvalidFeeds(t *testing.T) {
 	for _, s := range []Source{
 		{Name: "test"}, {Name: "test", URL: "file:///feed"}, {Name: "test", Path: "a", URL: "https://example.org"},
