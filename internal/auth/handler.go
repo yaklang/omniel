@@ -183,6 +183,14 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.now()
 	id, exp := s.sessions.create(u.Name, now)
+	// A change saved while the password was checked may have dropped the
+	// user's sessions before this one existed.
+	if cur, ok := s.users.get(u.Name); !ok || cur.Password != u.Password {
+		s.sessions.delete(id)
+		s.record(r, principal{user: u.Name}, actionLoginFailed, actionLogin, "", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, errBadCredentials.Error())
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: id, Path: "/", Expires: exp, MaxAge: int(exp.Sub(now).Seconds()),
 		HttpOnly: true, Secure: s.secure(r), SameSite: http.SameSiteStrictMode,
