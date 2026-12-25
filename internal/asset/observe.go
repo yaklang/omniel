@@ -21,6 +21,18 @@ var icsProtocols = map[string]bool{
 	"c37118": true, "atg": true,
 }
 
+// udpServerPorts are registered UDP server ports by the protocol shark
+// identifies on them. Ports below 1024 are listed only for ONC RPC, whose
+// clients send from such ports too.
+var udpServerPorts = map[uint16]string{
+	111: "onc-rpc", 1812: "radius", 1813: "radius", 2049: "onc-rpc", 3671: "knx", 4059: "dlms-wrapper", 4713: "c37118",
+	5094: "hart-ip", 9600: "fins", 44818: "enip", 47808: "bacnet",
+}
+
+func udpServerPort(port uint16, app string) bool {
+	return port < 1024 && app != "onc-rpc" || app != "" && udpServerPorts[port] == app
+}
+
 const (
 	tcpSYN = 0x02
 	tcpACK = 0x10
@@ -31,25 +43,39 @@ const (
 // connection (TCP SYN-ACK) or answered a UDP flow on a well-known port or
 // with an identified protocol. A TCP flow picked up mid-stream is
 // oriented by shark's first packet; if its protocol is known the lower
-// port is taken as the server's instead.
+// port is taken as the server's instead. A flow answered in both directions
+// may also have been picked up at the responder's first packet: the sender
+// of a TCP SYN-ACK whose peer sent no SYN is the server if its port is the
+// lower one (otherwise the SYN-ACK is the packet that is missing), and so is
+// the sender on a UDP server port if the other port is none.
 func (c *Collector) WriteFlow(core int, f *pipeline.FlowRecord) error {
 	cli, err1 := netip.ParseAddr(f.SrcIP)
 	srv, err2 := netip.ParseAddr(f.DstIP)
 	if err1 != nil || err2 != nil {
 		return nil
 	}
-	up, port, serves := 0, f.DstPort, false
+	lower, both := f.SrcPort < f.DstPort, f.Packets[0] > 0 && f.Packets[1] > 0
+	midstream, swap := false, false
 	switch f.Transport {
 	case "tcp":
-		midstream := f.TCPFlags[0]&tcpSYN == 0 && f.TCPFlags[1]&tcpSYN == 0
-		if midstream && f.ApplicationProtocol != "" && f.SrcPort < f.DstPort {
-			cli, srv, up, port = srv, cli, 1, f.SrcPort
-		}
-		serves = f.TCPFlags[1]&(tcpSYN|tcpACK) == tcpSYN|tcpACK || midstream && f.ApplicationProtocol != ""
+		midstream = f.TCPFlags[0]&tcpSYN == 0 && f.TCPFlags[1]&tcpSYN == 0 && f.ApplicationProtocol != ""
+		synAck := f.TCPFlags[0]&(tcpSYN|tcpACK) == tcpSYN|tcpACK && f.TCPFlags[1]&tcpSYN == 0
+		swap = lower && (midstream || synAck && both)
 	case "udp":
-		serves = f.ApplicationProtocol != "" || f.DstPort < 1024
+		swap = both && udpServerPort(f.SrcPort, f.ApplicationProtocol) && !udpServerPort(f.DstPort, f.ApplicationProtocol)
+	}
+	up, port := 0, f.DstPort
+	if swap {
+		cli, srv, up, port = srv, cli, 1, f.SrcPort
 	}
 	down := 1 - up
+	serves := false
+	switch f.Transport {
+	case "tcp":
+		serves = midstream || f.TCPFlags[down]&(tcpSYN|tcpACK) == tcpSYN|tcpACK
+	case "udp":
+		serves = f.ApplicationProtocol != "" || port < 1024
+	}
 	app, ics := f.ApplicationProtocol, icsProtocols[f.ApplicationProtocol]
 	answered := f.Packets[down] > 0
 	s := c.lock(core)
