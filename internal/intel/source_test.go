@@ -172,6 +172,38 @@ func TestLocalReload(t *testing.T) {
 	r.check(t, "dst_ip")
 }
 
+// A changed feed is loaded even if its file metadata is the same.
+func TestLocalReloadComparesContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "indicators.txt")
+	mtime := time.Unix(1700000000, 0)
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("ip 192.0.2.1\n")
+	f := &feed{Source: Source{Name: "local", Path: path}}
+	if err := f.local(); err != nil {
+		t.Fatal(err)
+	}
+	first := f.current.Load()
+	if err := f.local(); err != nil || f.current.Load() != first {
+		t.Fatalf("unchanged feed reloaded, err %v", err)
+	}
+	write("invalid line\n")
+	if f.local() == nil || f.current.Load() != first {
+		t.Fatal("invalid feed replaced the index")
+	}
+	write("ip 192.0.2.2\n")
+	if err := f.local(); err != nil || f.current.Load() == first {
+		t.Fatalf("changed feed not loaded, err %v", err)
+	}
+}
+
 func TestRejectInvalidFeeds(t *testing.T) {
 	for _, s := range []Source{
 		{Name: "test"}, {Name: "test", URL: "file:///feed"}, {Name: "test", Path: "a", URL: "https://example.org"},

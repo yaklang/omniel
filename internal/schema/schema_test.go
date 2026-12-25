@@ -127,6 +127,71 @@ func TestOpenRowsExpireAndOverflow(t *testing.T) {
 	}
 }
 
+// An event far ahead of the others does not hold up expiry.
+func TestExpireAfterTimeMovesBack(t *testing.T) {
+	m, rows := collect()
+	m.Timeout = 10 * time.Second
+	query := func(port int, at time.Duration) *shark.Event {
+		e := event("dns", "10.0.0.1:"+strconv.Itoa(port), "10.0.0.53:53", at, map[string]any{"ID": uint16(port), "Questions": []any{}})
+		e.Transport, e.TransactionID = "udp", 1
+		return e
+	}
+	m.Event(query(1000, 100*time.Second))
+	m.Event(query(1001, 10*time.Second))
+	m.Event(query(1002, 25*time.Second))
+	if len(*rows) != 1 || (*rows)[0].(*DNS).SrcPort != 1001 {
+		t.Fatalf("expired %d rows, want the query from port 1001", len(*rows))
+	}
+}
+
+// Sweeps stay in proportion to the events when old and new event time
+// alternate, also after the open rows are gone.
+func TestSweepsWhenTimeAlternates(t *testing.T) {
+	const open, events = 1000, 4000
+	m := NewMapper(func(Row) {})
+	query := func(port int, at time.Duration) *shark.Event {
+		e := event("dns", "10.0.0.1:"+strconv.Itoa(port), "10.0.0.53:53", at, map[string]any{"ID": uint16(port), "Questions": []any{}})
+		e.Transport, e.TransactionID = "udp", 1
+		return e
+	}
+	// swept reports whether the event made the mapper look at every open row:
+	// a sweep always takes the row planted here.
+	planted := openKey{table: "planted"}
+	swept := func(e *shark.Event) int {
+		m.open[planted] = openRow{row: &DNS{}}
+		m.Event(e)
+		if _, ok := m.open[planted]; ok {
+			return 0
+		}
+		return 1
+	}
+	const now = 1000 * time.Second
+	for i := range open {
+		m.Event(query(1000+i, now))
+	}
+	alternate := func(name string) {
+		sweeps := 0
+		for i := range events / 2 {
+			sweeps += swept(query(1, now-2*m.Timeout))
+			sweeps += swept(query(2, now+time.Duration(i)*time.Microsecond))
+		}
+		if limit := 2*events/open + 1; sweeps > limit {
+			t.Errorf("%s: %d sweeps in %d events, want at most %d", name, sweeps, events, limit)
+		}
+	}
+	alternate("open rows")
+	clear(m.open)
+	alternate("after the rows closed")
+
+	sweeps := 0
+	for range open {
+		sweeps += swept(query(1, now-2*m.Timeout))
+	}
+	if sweeps == 0 {
+		t.Error("no sweep after time moved back for good")
+	}
+}
+
 func session(proto string, at time.Duration, s map[string]any) *shark.Event {
 	e := event(proto, "10.0.0.1:40000", "10.0.0.2:502", at, nil)
 	e.Session = s

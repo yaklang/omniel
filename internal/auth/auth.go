@@ -44,7 +44,8 @@ func DefaultConfig() Config {
 	return Config{Dir: "/var/lib/omniel/auth", TLS: TLSSelfSigned, SessionTTL: 12 * time.Hour}
 }
 
-func (c Config) validate() error {
+// Validate checks the values without touching the file system.
+func (c Config) Validate() error {
 	var errs []error
 	if c.Dir == "" {
 		errs = append(errs, errors.New("auth.dir is required"))
@@ -84,7 +85,7 @@ type Service struct {
 // the admin user, logging a random password once unless
 // cfg.InitialAdminPassword is set.
 func Open(cfg Config) (*Service, error) {
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {

@@ -1,7 +1,9 @@
 package intel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -58,7 +60,7 @@ func (s Source) validate() error {
 type feed struct {
 	Source
 	current        atomic.Pointer[index]
-	file           os.FileInfo
+	sum            [sha256.Size]byte // content of the loaded local file
 	etag, modified string
 }
 
@@ -193,23 +195,19 @@ func public(ip netip.Addr) bool {
 }
 
 func (f *feed) local() error {
-	file, err := os.Open(f.Path)
+	b, err := os.ReadFile(f.Path)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if prev := f.file; prev != nil && os.SameFile(info, prev) && info.Size() == prev.Size() && info.ModTime() == prev.ModTime() {
+	sum := sha256.Sum256(b)
+	if sum == f.sum {
 		return nil
 	}
-	x, err := f.parse(file)
+	x, err := f.parse(bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
-	f.file = info
+	f.sum = sum
 	f.publish(x)
 	return nil
 }

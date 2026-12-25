@@ -29,12 +29,17 @@ type Mapper struct {
 
 	emit    func(Row)
 	open    map[openKey]openRow
-	rate    map[string]rateWindow
-	sweepAt int64
+	rate    map[string]*rateWindows
+	sweepAt int64 // event time of the next sweep; never moves back
+	events  int   // since the last sweep
+	peak    int   // most rows ever open: what a sweep costs, as maps do not shrink
 	last    int64
 }
 
-type rateWindow struct {
+// rateWindows counts a protocol's rows per second, indexed by the second
+// modulo its length. Event time is only ordered within a session, so earlier
+// seconds keep their counts.
+type rateWindows [1024]struct {
 	sec int64
 	n   int
 }
@@ -53,7 +58,7 @@ type openRow struct {
 
 // NewMapper returns a Mapper that hands finished rows to emit.
 func NewMapper(emit func(Row)) *Mapper {
-	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}, rate: map[string]rateWindow{}}
+	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}, rate: map[string]*rateWindows{}}
 }
 
 // Event maps one shark event. Rows never alias event memory.
@@ -77,7 +82,11 @@ func (m *Mapper) Event(e *shark.Event) {
 		return
 	}
 	m.last = c.ts
-	if c.ts >= m.sweepAt {
+	m.events++
+	// Time more than Timeout behind the last sweep has moved back. It may
+	// do so for some sessions only, so these sweeps are paid for by events:
+	// at most two rows each.
+	if c.ts >= m.sweepAt || c.ts < m.sweepAt-int64(m.Timeout) && 2*m.events >= m.peak {
 		m.Expire(e.Timestamp)
 	}
 	fn(&c)
@@ -88,16 +97,21 @@ func (m *Mapper) admit(proto string, ts int64) bool {
 	if m.ProtocolEventsPerSec <= 0 {
 		return false
 	}
-	w := m.rate[proto]
-	if sec := ts / int64(time.Second); w.sec != sec {
-		w = rateWindow{sec: sec}
+	ws := m.rate[proto]
+	if ws == nil {
+		ws = new(rateWindows)
+		m.rate[proto] = ws
+	}
+	sec := ts / int64(time.Second)
+	w := &ws[uint64(sec)%uint64(len(ws))]
+	if w.sec != sec {
+		w.sec, w.n = sec, 0
 	}
 	if w.n >= m.ProtocolEventsPerSec {
 		m.Limited++
 		return false
 	}
 	w.n++
-	m.rate[proto] = w
 	return true
 }
 
@@ -129,7 +143,8 @@ func (m *Mapper) Expire(now time.Time) {
 			m.emit(o.row)
 		}
 	}
-	m.sweepAt = now.UnixNano() + int64(time.Second)
+	m.sweepAt = max(m.sweepAt, now.UnixNano()+int64(time.Second))
+	m.events = 0
 }
 
 // Close emits every open row.
@@ -222,6 +237,7 @@ func (c *msg) keep(id uint64, r Row) {
 		return
 	}
 	c.m.open[openKey{r.Table(), c.e.Domain, c.meta.CommunityID, id}] = openRow{r, c.ts}
+	c.m.peak = max(c.m.peak, len(c.m.open))
 }
 
 func (c *msg) emit(r Row) { c.m.emit(r) }

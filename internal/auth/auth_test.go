@@ -665,11 +665,11 @@ func TestConfigValidation(t *testing.T) {
 		{Dir: "x", TLS: TLSOff},
 		{Dir: "x", TLS: TLSOff, SessionTTL: time.Hour, InitialAdminPassword: "short"},
 	} {
-		if c.validate() == nil {
+		if c.Validate() == nil {
 			t.Errorf("%+v accepted", c)
 		}
 	}
-	if err := DefaultConfig().validate(); err != nil {
+	if err := DefaultConfig().Validate(); err != nil {
 		t.Fatal(err)
 	}
 }

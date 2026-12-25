@@ -344,3 +344,23 @@ func TestScalarsKeepsFirstKeys(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// Sessions interleave, so event time may step back to an earlier second.
+func TestProtocolEventsCapOutOfOrder(t *testing.T) {
+	m, rows := collect()
+	m.ProtocolEventsPerSec = 2
+	for range 3 {
+		for _, sec := range []time.Duration{1, 1, 2, 2, 90} {
+			e := event("stp", "fe:54:00:b9:4c:39", "01:80:c2:00:00:00", sec*time.Second, nil)
+			e.Transport = "ethernet"
+			m.Event(e)
+		}
+	}
+	perSec := map[int64]int{}
+	for _, r := range *rows {
+		perSec[r.(*ProtocolEvent).TS.Unix()-t0.Unix()]++
+	}
+	if want := map[int64]int{1: 2, 2: 2, 90: 2}; !reflect.DeepEqual(perSec, want) || m.Limited != 9 {
+		t.Fatalf("rows per second %v, want %v; limited %d, want 9", perSec, want, m.Limited)
+	}
+}
