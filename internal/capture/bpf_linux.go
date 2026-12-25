@@ -14,6 +14,9 @@ import (
 // the ring can deliver, so filters never truncate.
 const bpfSnapLen = 262144
 
+// dropAll is a filter that accepts nothing.
+var dropAll = []unix.SockFilter{{Code: unix.BPF_RET | unix.BPF_K, K: 0}}
+
 // compileBPF compiles a tcpdump expression for link; empty means no filter.
 // Filters see frames after the NIC has stripped offloaded VLAN tags.
 func compileBPF(link layers.LinkType, expr string) ([]unix.SockFilter, error) {

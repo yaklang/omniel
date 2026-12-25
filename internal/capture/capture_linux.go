@@ -41,8 +41,10 @@ type Engine struct {
 	filter  []unix.SockFilter // in effect on every ring
 }
 
-// Open creates every ring and analyzer. Frames start queueing in the rings
-// immediately; call Run promptly.
+// Open creates every ring and analyzer. The rings accept no frame until all
+// of them are in the fanout group: the kernel maps a flow to a core by the
+// number of members, so a flow seen earlier could change cores. Afterwards
+// frames queue in the rings immediately; call Run promptly.
 func Open(cfg Config) (*Engine, error) {
 	cfg = withDefaults(cfg)
 	iface, err := net.InterfaceByName(cfg.Interface)
@@ -58,7 +60,7 @@ func Open(cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{filter: filter}
-	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc, filter: filter}
+	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc}
 	for core := 0; core < cfg.Cores; core++ {
 		w, err := NewWorker(core, cfg.Options)
 		if err != nil {
@@ -72,6 +74,12 @@ func Open(cfg Config) (*Engine, error) {
 			return nil, fmt.Errorf("core %d: %w", core, err)
 		}
 		e.rings = append(e.rings, r)
+	}
+	for core, r := range e.rings {
+		if err := r.setFilter(filter); err != nil {
+			e.close()
+			return nil, fmt.Errorf("core %d: BPF filter: %w", core, err)
+		}
 	}
 	return e, nil
 }

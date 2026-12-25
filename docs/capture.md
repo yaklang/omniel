@@ -5,7 +5,10 @@
 mmap ring into that core's `pcaputil.PacketAnalyzer` (no copy; shark borrows
 the frame for the duration of `Feed`). The kernel's fanout hash is the
 symmetric flow hash, so both directions of a flow reach the same core;
-`TestFanoutKeepsFlowsOnOneCore` checks this on a veth pair.
+`TestFanoutKeepsFlowsOnOneCore` checks this on a veth pair. The core also
+depends on the number of sockets in the group, so `Open` keeps a drop-all
+filter on every socket until the last one has joined, then installs the
+configured filter.
 
 The fanout group ID defaults to `capture.DefaultFanoutID` (28525) instead of
 the process ID, so restarts and the Suricata template can rely on it. Groups

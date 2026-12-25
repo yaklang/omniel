@@ -106,6 +106,62 @@ func TestFanoutKeepsFlowsOnOneCore(t *testing.T) {
 	}
 }
 
+// Flows that are active while the group fills up must reach one core each.
+func TestOpenKeepsActiveFlowsOnOneCore(t *testing.T) {
+	tx, rx := veth(t)
+	rec := newRecorder()
+	type opened struct {
+		e   *Engine
+		err error
+	}
+	ready := make(chan opened, 1)
+	go func() {
+		e, err := Open(Config{Interface: rx, Cores: 8, FanoutID: uint16(os.Getpid()), Blocks: 8, Options: Options{Packets: rec}})
+		ready <- opened{e, err}
+	}()
+
+	send := rawSender(t, tx)
+	const flows = 8
+	var frames [flows][]byte
+	for i := range frames {
+		frames[i] = udpFrame(t, "10.9.0.1", "10.9.255.53", uint16(40000+i), 9, []byte("x"))
+	}
+	sendAll := func() {
+		for _, f := range frames {
+			send(f)
+		}
+	}
+	var o opened
+	for o.e == nil && o.err == nil {
+		sendAll()
+		select {
+		case o = <-ready:
+		default:
+		}
+	}
+	if o.err != nil {
+		t.Fatal(o.err)
+	}
+	sendAll() // every ring is open: each flow must show up
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- o.e.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.flowCore) != flows {
+		t.Errorf("captured %d flows, want %d", len(rec.flowCore), flows)
+	}
+	for h, cores := range rec.flowCore {
+		if len(cores) != 1 {
+			t.Errorf("flow %x split across cores %v", h, cores)
+		}
+	}
+}
+
 func total(e *Engine) CoreStats {
 	var s CoreStats
 	for _, c := range e.Stats() {

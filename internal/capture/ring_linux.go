@@ -35,11 +35,12 @@ type ringConfig struct {
 	blockTimeout time.Duration
 	fanoutID     uint16
 	promisc      bool
-	filter       []unix.SockFilter // nil: no BPF filter
 }
 
 const etherPAll = unix.ETH_P_ALL<<8&0xff00 | unix.ETH_P_ALL>>8 // network byte order
 
+// openRing returns a ring in its fanout group that drops every frame until
+// setFilter replaces the filter.
 func openRing(c ringConfig) (*ring, error) {
 	// Protocol 0 receives nothing until bind, after the ring is mapped.
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
@@ -75,7 +76,7 @@ func (r *ring) setup(c ringConfig) error {
 		return fmt.Errorf("mmap ring: %w", err)
 	}
 	r.mem = mem
-	if err := r.setFilter(c.filter); err != nil {
+	if err := r.setFilter(dropAll); err != nil {
 		return fmt.Errorf("BPF filter: %w", err)
 	}
 	if err := unix.Bind(r.fd, &unix.SockaddrLinklayer{Protocol: etherPAll, Ifindex: c.ifindex}); err != nil {
