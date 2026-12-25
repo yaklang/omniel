@@ -105,13 +105,7 @@ func newDispatcher(cfg Config, customSenders []Sender, now func() time.Time) (*D
 		return nil, fmt.Errorf("notify.filter: %w", err)
 	}
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConns:        32,
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     60 * time.Second,
-		},
-	}
+	httpClient := newHTTPClient()
 
 	channels := make([]*channelRunner, 0, len(cfg.Channels))
 	for i, chCfg := range cfg.Channels {
@@ -161,6 +155,28 @@ func newDispatcher(cfg Config, customSenders []Sender, now func() time.Time) (*D
 	}
 	go d.runRouter()
 	return d, nil
+}
+
+// newHTTPClient follows a redirect only if it repeats the POST (307, 308) to
+// the same host and does not leave HTTPS. Any other redirect is returned to
+// the sender, which treats it as a failed delivery.
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			last := via[len(via)-1].URL
+			if len(via) >= 10 || req.Method != http.MethodPost ||
+				!strings.EqualFold(req.URL.Hostname(), last.Hostname()) ||
+				last.Scheme == "https" && req.URL.Scheme != "https" {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+		Transport: &http.Transport{
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     60 * time.Second,
+		},
+	}
 }
 
 func buildSender(cfg ChannelConfig, client *http.Client) (Sender, error) {
