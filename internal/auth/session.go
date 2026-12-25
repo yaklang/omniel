@@ -71,7 +71,7 @@ const (
 	userMaxFails = 5
 	ipMaxFails   = 20
 	lockDuration = 15 * time.Minute
-	limiterCap   = 10000 // entries before stale ones are pruned
+	limiterCap   = 10000 // most entries kept, except for attempts being checked
 )
 
 // limiter counts failures per key. Attempts being checked are counted too,
@@ -138,11 +138,7 @@ func (l *limiter) entry(key string, now time.Time) *strikes {
 	s := l.m[key]
 	if s == nil {
 		if len(l.m) >= limiterCap {
-			for k, s := range l.m {
-				if s.pending == 0 && now.Sub(s.last) > lockDuration && now.After(s.until) {
-					delete(l.m, k)
-				}
-			}
+			l.prune(now)
 		}
 		s = &strikes{}
 		l.m[key] = s
@@ -151,6 +147,34 @@ func (l *limiter) entry(key string, now time.Time) *strikes {
 		s.fails = 0
 	}
 	return s
+}
+
+// prune drops the stale entries. If that does not get below limiterCap it
+// also drops the entry with the oldest failure, a locked key only when every
+// entry is locked. Refusal marks have no failure and go first. Callers hold mu.
+func (l *limiter) prune(now time.Time) {
+	var oldest string
+	var first time.Time
+	found := false
+	for k, s := range l.m {
+		if s.pending > 0 {
+			continue
+		}
+		if now.Sub(s.last) > lockDuration && now.After(s.until) {
+			delete(l.m, k)
+			continue
+		}
+		age := s.last
+		if now.Before(s.until) {
+			age = age.Add(lockDuration) // after every key that is not locked
+		}
+		if !found || age.Before(first) {
+			oldest, first, found = k, age, true
+		}
+	}
+	if found && len(l.m) >= limiterCap {
+		delete(l.m, oldest)
+	}
 }
 
 // finish ends an attempt reserved by begin, counting it as a failure of
