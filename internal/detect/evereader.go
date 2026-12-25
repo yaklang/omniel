@@ -194,14 +194,17 @@ func (r *EveReader) save(t *eveTail) error {
 }
 
 func (t *eveTail) open(f *os.File, pos evePosition) {
-	if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
-		pos = evePosition{Inode: pos.Inode}
-	}
 	if len(pos.Head) == 0 && pos.Offset > 0 {
 		// Checkpoint written before Head existed.
 		pos.Head = make([]byte, min(pos.Offset, eveHeadSize))
 		n, _ := f.ReadAt(pos.Head, 0)
 		pos.Head = pos.Head[:n]
+	}
+	if fi, err := f.Stat(); err == nil && fi.Size() < pos.Offset {
+		pos = evePosition{Inode: pos.Inode}
+	}
+	if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
+		pos = evePosition{Inode: pos.Inode}
 	}
 	t.f, t.pos = f, pos
 	if t.br == nil {
@@ -223,9 +226,7 @@ func (t *eveTail) checkTruncated() error {
 	if err != nil && err != io.EOF {
 		return err
 	}
-	// Without a head past the start, the file was empty when opened.
-	emptied := t.pos.Offset > 0 && len(t.pos.Head) == 0
-	if !emptied && fi.Size() >= t.pos.Offset && bytes.Equal(head[:n], t.pos.Head) {
+	if fi.Size() >= t.pos.Offset && bytes.Equal(head[:n], t.pos.Head) {
 		return nil
 	}
 	if _, err := t.f.Seek(0, io.SeekStart); err != nil {
