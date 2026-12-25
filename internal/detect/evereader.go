@@ -223,7 +223,9 @@ func (t *eveTail) checkTruncated() error {
 	if err != nil && err != io.EOF {
 		return err
 	}
-	if fi.Size() >= t.pos.Offset && bytes.Equal(head[:n], t.pos.Head) {
+	// Without a head past the start, the file was empty when opened.
+	emptied := t.pos.Offset > 0 && len(t.pos.Head) == 0
+	if !emptied && fi.Size() >= t.pos.Offset && bytes.Equal(head[:n], t.pos.Head) {
 		return nil
 	}
 	if _, err := t.f.Seek(0, io.SeekStart); err != nil {

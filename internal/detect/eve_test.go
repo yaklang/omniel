@@ -227,3 +227,22 @@ func TestEveReaderResumeWithoutHead(t *testing.T) {
 	h.waitSIDs(2, 3, 4, 5)
 	h.stop()
 }
+
+// A file that was empty when opened has no head to compare, and can outgrow
+// the old offset before the first pass.
+func TestEveReaderResumeEmptyWithoutHead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	f, ino, err := openInode(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := &eveTail{}
+	defer tail.close()
+	tail.open(f, evePosition{Inode: ino, Offset: int64(len(eveLine(1)))})
+	h.append(eveLine(2) + eveLine(3))
+	if err := (&EveReader{Path: h.path, Sink: h.sink}).drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	h.waitSIDs(2, 3)
+}
