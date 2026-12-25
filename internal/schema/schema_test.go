@@ -127,6 +127,23 @@ func TestOpenRowsExpireAndOverflow(t *testing.T) {
 	}
 }
 
+// An event far ahead of the others does not hold up expiry.
+func TestExpireAfterTimeMovesBack(t *testing.T) {
+	m, rows := collect()
+	m.Timeout = 10 * time.Second
+	query := func(port int, at time.Duration) *shark.Event {
+		e := event("dns", "10.0.0.1:"+strconv.Itoa(port), "10.0.0.53:53", at, map[string]any{"ID": uint16(port), "Questions": []any{}})
+		e.Transport, e.TransactionID = "udp", 1
+		return e
+	}
+	m.Event(query(1000, 100*time.Second))
+	m.Event(query(1001, 10*time.Second))
+	m.Event(query(1002, 25*time.Second))
+	if len(*rows) != 1 || (*rows)[0].(*DNS).SrcPort != 1001 {
+		t.Fatalf("expired %d rows, want the query from port 1001", len(*rows))
+	}
+}
+
 func session(proto string, at time.Duration, s map[string]any) *shark.Event {
 	e := event(proto, "10.0.0.1:40000", "10.0.0.2:502", at, nil)
 	e.Session = s

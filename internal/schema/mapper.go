@@ -29,12 +29,15 @@ type Mapper struct {
 
 	emit    func(Row)
 	open    map[openKey]openRow
-	rate    map[string]rateWindow
+	rate    map[string]*rateWindows
 	sweepAt int64
 	last    int64
 }
 
-type rateWindow struct {
+// rateWindows counts a protocol's rows per second, indexed by the second
+// modulo its length. Event time is only ordered within a session, so earlier
+// seconds keep their counts.
+type rateWindows [1024]struct {
 	sec int64
 	n   int
 }
@@ -53,7 +56,7 @@ type openRow struct {
 
 // NewMapper returns a Mapper that hands finished rows to emit.
 func NewMapper(emit func(Row)) *Mapper {
-	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}, rate: map[string]rateWindow{}}
+	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}, rate: map[string]*rateWindows{}}
 }
 
 // Event maps one shark event. Rows never alias event memory.
@@ -77,7 +80,8 @@ func (m *Mapper) Event(e *shark.Event) {
 		return
 	}
 	m.last = c.ts
-	if c.ts >= m.sweepAt {
+	// Time more than Timeout behind the last sweep has moved back.
+	if c.ts >= m.sweepAt || c.ts < m.sweepAt-int64(m.Timeout) {
 		m.Expire(e.Timestamp)
 	}
 	fn(&c)
@@ -88,16 +92,21 @@ func (m *Mapper) admit(proto string, ts int64) bool {
 	if m.ProtocolEventsPerSec <= 0 {
 		return false
 	}
-	w := m.rate[proto]
-	if sec := ts / int64(time.Second); w.sec != sec {
-		w = rateWindow{sec: sec}
+	ws := m.rate[proto]
+	if ws == nil {
+		ws = new(rateWindows)
+		m.rate[proto] = ws
+	}
+	sec := ts / int64(time.Second)
+	w := &ws[uint64(sec)%uint64(len(ws))]
+	if w.sec != sec {
+		w.sec, w.n = sec, 0
 	}
 	if w.n >= m.ProtocolEventsPerSec {
 		m.Limited++
 		return false
 	}
 	w.n++
-	m.rate[proto] = w
 	return true
 }
 
