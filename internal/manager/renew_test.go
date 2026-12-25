@@ -11,9 +11,11 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,4 +182,38 @@ func TestRenewalReplacesCertificate(t *testing.T) {
 	third := issued(renew(second))
 	beat("the third", third, 200)
 	beat("the second", second, 403)
+}
+
+func TestFailedRenewalKeepsCertificate(t *testing.T) {
+	m, _, _ := startManager(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "p1"}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, serial := writeDueIdentity(t, m, "p1")
+	before := *m.st.Probes["p1"]
+	cert := &x509.Certificate{Subject: pkix.Name{CommonName: "p1"}}
+	var ok bool
+	if cert.SerialNumber, ok = new(big.Int).SetString(serial, 16); !ok {
+		t.Fatalf("serial %q", serial)
+	}
+
+	path := m.path
+	m.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	for range 2 {
+		if rec := probeDo(t, m, cert, agent.PathRenew, agent.RenewRequest{CSR: csr}); rec.Code != 500 {
+			t.Fatalf("renewal without a writable state = %d %s", rec.Code, rec.Body)
+		}
+		if p := m.st.Probes["p1"]; !slices.Equal(p.Serials, before.Serials) || !p.CertExpires.Equal(before.CertExpires) {
+			t.Fatalf("failed renewal changed the probe: %+v, want %+v", *p, before)
+		}
+	}
+	m.path = path
+	if rec := probeDo(t, m, cert, agent.PathRenew, agent.RenewRequest{CSR: csr}); rec.Code != 200 {
+		t.Fatalf("renewal after the state is writable again = %d %s", rec.Code, rec.Body)
+	}
 }
