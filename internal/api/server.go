@@ -84,7 +84,24 @@ func NewServer(cfg ServerConfig) *Server {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	s.mux.ServeHTTP(w, EscapeFlowID(r))
+}
+
+// EscapeFlowID returns r with the slashes of a raw Community ID in
+// /api/v1/flows/{id} percent-encoded. The ID is base64 and may hold "//",
+// which http.ServeMux would otherwise collapse and redirect. Every mux in
+// front of the API needs it; other requests are returned unchanged.
+func EscapeFlowID(r *http.Request) *http.Request {
+	const prefix = "/api/v1/flows/"
+	id, ok := strings.CutPrefix(r.URL.EscapedPath(), prefix)
+	if !ok || !strings.Contains(id, "//") || !strings.HasPrefix(r.URL.Path, prefix+"1:") {
+		return r
+	}
+	u := *r.URL
+	u.RawPath = prefix + strings.ReplaceAll(id, "/", "%2F")
+	r2 := *r
+	r2.URL = &u
+	return &r2
 }
 
 func (s *Server) registerRoutes() {

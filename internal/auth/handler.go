@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/yaklang/omniel/internal/api"
 )
 
 const (
@@ -72,12 +74,12 @@ func (s *Service) Handler(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
-		mux.ServeHTTP(w, r)
+		mux.ServeHTTP(w, api.EscapeFlowID(r))
 	})
 }
 
 // guard authorizes a request to next by policy and audits it. The mux
-// has already cleaned the path.
+// has already cleaned the path, except for a raw Community ID.
 func (s *Service) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rule := policy(r.Method, r.URL.Path)

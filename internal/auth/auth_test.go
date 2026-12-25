@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -760,5 +761,41 @@ func TestPasswordHash(t *testing.T) {
 	}
 	if randomPassword() == randomPassword() || validPassword(randomPassword()) != nil {
 		t.Fatal("random password")
+	}
+}
+
+// flowStore answers GetFlow for a single Community ID.
+type flowStore struct {
+	api.Store
+	cid string
+}
+
+func (s flowStore) GetFlow(_ context.Context, cid string) (*api.FlowDetail, error) {
+	if cid != s.cid {
+		return nil, api.ErrNotFound
+	}
+	return &api.FlowDetail{Flow: api.Flow{CommunityID: cid}}, nil
+}
+
+func TestFlowDetailByPathThroughGuard(t *testing.T) {
+	const cid = "1:IJTttw2CV+Tw//0fNiUY6OszzFI="
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	analyst := e.addUser(admin, "ana", RoleAnalyst)
+	viewer := e.addUser(admin, "vic", RoleViewer)
+	// omniel-manager puts another mux between the guard and the API.
+	mux := http.NewServeMux()
+	mux.Handle("/", api.NewServer(api.ServerConfig{Store: flowStore{cid: cid}}))
+	e.h = e.s.Handler(mux)
+	for _, c := range []struct {
+		cred string
+		want int
+	}{{"", http.StatusUnauthorized}, {viewer, http.StatusForbidden}, {analyst, http.StatusOK}} {
+		if w := e.do("GET", "/api/v1/flows/"+cid, c.cred, nil); w.Code != c.want {
+			t.Errorf("status %d, location %q, want %d", w.Code, w.Header().Get("Location"), c.want)
+		}
+	}
+	if q := e.auditActions()[actionQuery]; len(q) != 1 || q[0].Target != "/api/v1/flows/"+cid {
+		t.Errorf("audited queries %+v", q)
 	}
 }
