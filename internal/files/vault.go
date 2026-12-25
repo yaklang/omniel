@@ -35,6 +35,11 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	// WalkDir does not follow a root that is a symbolic link.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
 	v := &Vault{dir: dir, maxBytes: maxBytes, sizes: map[string]int64{}}
 	type found struct {
 		hash string
@@ -42,7 +47,7 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 		mod  time.Time
 	}
 	var all []found
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}

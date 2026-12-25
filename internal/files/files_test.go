@@ -275,6 +275,47 @@ func TestVaultEvictsOldest(t *testing.T) {
 	}
 }
 
+func TestVaultSymlinkedDir(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "files")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	old, recent := []byte("0123456789"), []byte("abcdefghij")
+	_, oldSHA := hashes(old)
+	_, recentSHA := hashes(recent)
+	v, err := OpenVault(link, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Put(oldSHA, old); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err = OpenVault(link, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 1 || used != 10 {
+		t.Fatalf("reopened: %d files, %d bytes", n, used)
+	}
+	f, err := v.Open(oldSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// Files from before the restart count towards the size limit.
+	if _, err := v.Put(recentSHA, recent); err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(recentSHA) {
+		t.Fatalf("after eviction: %d files, %d bytes", n, used)
+	}
+	if _, err := os.Stat(filepath.Join(link, oldSHA[:2], oldSHA)); !os.IsNotExist(err) {
+		t.Error("evicted file still on disk")
+	}
+}
+
 func TestDownload(t *testing.T) {
 	v, err := OpenVault(t.TempDir(), 1<<20)
 	if err != nil {
