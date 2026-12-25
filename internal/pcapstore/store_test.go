@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
@@ -252,6 +253,39 @@ func TestSealFailure(t *testing.T) {
 			must(t, write(6)) // evicts the unsealed block
 			exported(t, s, Query{Tuple: &flow}, 4, 5, 6)
 		})
+	}
+}
+
+// The oldest block of a full ring is evicted only once its replacement exists.
+func TestCreateFailureKeepsBlocks(t *testing.T) {
+	s := openStore(t, Config{t.TempDir(), 1, time.Second, 128, 256}) // one 64-byte frame per block
+	d := frame(64, false)
+	write := func(ts int64) error { return s.WritePacket(0, info(ts, len(d)), eth, d) }
+	must(t, write(1))
+	must(t, write(2))
+	must(t, os.Mkdir(filepath.Join(s.cfg.Dir, blockName(3)), 0700))
+	if err := write(3); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("got %v, want %v", err, os.ErrExist)
+	}
+	exported(t, s, Query{Tuple: &flow}, 1, 2)
+	must(t, write(4))
+	exported(t, s, Query{Tuple: &flow}, 2, 4)
+}
+
+// A new block is discarded if the oldest one cannot be evicted to make room.
+func TestEvictFailureDiscardsNewBlock(t *testing.T) {
+	s := openStore(t, Config{t.TempDir(), 1, time.Second, 128, 128})
+	d := frame(64, false)
+	must(t, s.WritePacket(0, info(1, len(d)), eth, d))
+	must(t, s.Close())
+	idx := s.blocks[0].path + ".idx"
+	must(t, os.Remove(idx))
+	must(t, os.MkdirAll(filepath.Join(idx, "file"), 0700))
+	if _, err := s.create(2, eth, nil); err == nil {
+		t.Fatal("evicted")
+	}
+	if _, err := os.Stat(filepath.Join(s.cfg.Dir, blockName(2))); !os.IsNotExist(err) || len(s.blocks) != 1 {
+		t.Fatalf("new block kept: %v, %d blocks", err, len(s.blocks))
 	}
 }
 

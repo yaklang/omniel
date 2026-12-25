@@ -186,9 +186,6 @@ func (w *writer) append(ci gopacket.CaptureInfo, data []byte) error {
 func (s *Store) create(ts int64, link layers.LinkType, w *writer) (*writer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.trim(1); err != nil {
-		return nil, err
-	}
 	s.seq++
 	start := ts - ts%int64(s.cfg.BlockDuration)
 	b := &block{path: filepath.Join(s.cfg.Dir, blockName(s.seq)), link: link, start: start, end: start + int64(s.cfg.BlockDuration) - 1}
@@ -196,7 +193,11 @@ func (s *Store) create(ts int64, link layers.LinkType, w *writer) (*writer, erro
 	if err != nil {
 		return nil, err
 	}
-	if err = pcapgo.NewWriterNanos(f).WriteFileHeader(snaplen, link); err != nil {
+	err = pcapgo.NewWriterNanos(f).WriteFileHeader(snaplen, link)
+	if err == nil {
+		err = s.trim(1) // only once the new block exists
+	}
+	if err != nil {
 		f.Close()
 		os.Remove(b.path)
 		return nil, err
