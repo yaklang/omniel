@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/yaklang/omniel/internal/detect"
@@ -116,7 +119,8 @@ func (f *feed) run(ctx context.Context) {
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
-	client := &http.Client{Timeout: time.Minute}
+	u, _ := url.Parse(f.URL) // checked by validate, empty for a local feed
+	client := newClient(u.Hostname())
 	for {
 		select {
 		case <-ctx.Done():
@@ -134,6 +138,58 @@ func (f *feed) run(ctx context.Context) {
 			timer.Reset(f.Interval)
 		}
 	}
+}
+
+var errInternalRedirect = errors.New("redirect to an internal address on another host")
+
+// newClient fetches a feed from host. Redirects may not leave HTTPS, and
+// may lead to another host only at a public address.
+func newClient(host string) *http.Client {
+	return &http.Client{Timeout: time.Minute, Transport: feedTransport{host}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return errors.New("redirect from HTTPS to " + req.URL.Scheme)
+		}
+		// A proxy hides the address from publicTransport.
+		ip, err := netip.ParseAddr(req.URL.Hostname())
+		if err == nil && !strings.EqualFold(req.URL.Hostname(), host) && !public(ip) {
+			return errInternalRedirect
+		}
+		return nil
+	}}
+}
+
+// feedTransport reaches the configured host wherever it is, other hosts
+// through publicTransport unless a proxy connects to them.
+type feedTransport struct{ host string }
+
+func (t feedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if proxy, _ := http.ProxyFromEnvironment(req); proxy != nil || strings.EqualFold(req.URL.Hostname(), t.host) {
+		return http.DefaultTransport.RoundTrip(req)
+	}
+	return publicTransport.RoundTrip(req)
+}
+
+// publicTransport checks addresses after name resolution.
+var publicTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, addr string, _ syscall.RawConn) error {
+		if ap, err := netip.ParseAddrPort(addr); err != nil || !public(ap.Addr()) {
+			return errInternalRedirect
+		}
+		return nil
+	}}
+	t.DialContext = d.DialContext
+	return t
+}()
+
+var sharedNet = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598
+
+func public(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !sharedNet.Contains(ip)
 }
 
 func (f *feed) local() error {

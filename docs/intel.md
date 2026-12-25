@@ -10,9 +10,11 @@ must parse at startup. Replace them by atomic rename. Each source refreshes
 independently every `interval` (default 5m). Remote feeds start asynchronously
 with capture and have no matches until the first successful download. The
 HTTP client sends If-None-Match and If-Modified-Since when available, with a
-one-minute timeout and a 256 MiB response limit. A failed refresh leaves
-the previous index and validators intact. An empty valid feed clears its
-index. State is in memory only.
+one-minute timeout and a 256 MiB response limit. It follows redirects within
+the configured host and to public addresses on other hosts, never from HTTPS
+to HTTP; configure the final URL of a feed that moved elsewhere. A failed
+refresh leaves the previous index and validators intact. An empty valid feed
+clears its index. State is in memory only.
 
 The commented examples use the [Feodo recommended IP list](https://feodotracker.abuse.ch/blocklist/)
 and [SSLBL JA3 CSV](https://sslbl.abuse.ch/blacklist/). Check the provider's
