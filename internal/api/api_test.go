@@ -409,6 +409,30 @@ func pcapErrExporter(err error) PCAPExporter {
 	})
 }
 
+// An export that fails after the response started must not look complete.
+func TestAPIPCAPDownloadAbortsOnMidStreamError(t *testing.T) {
+	for _, exportErr := range []error{pcapstore.ErrEvicted, pcapstore.ErrMixedLinks} {
+		for _, size := range []int{64, 64 << 10} { // below and above the server's write buffer
+			srv := httptest.NewServer(NewServer(ServerConfig{PCAP: pcapErrExporterFunc(
+				func(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+					if _, err := dst.Write(make([]byte, pcapGlobalHeaderLen+size)); err != nil {
+						return err
+					}
+					return exportErr
+				})}))
+			resp, err := srv.Client().Get(srv.URL + "/api/v1/flows/pcap?community_id=1:abc")
+			if err == nil {
+				_, err = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+			srv.Close()
+			if err == nil {
+				t.Errorf("%v after %d bytes: download completed without an error", exportErr, size)
+			}
+		}
+	}
+}
+
 func TestOverviewKeepsLiveStatsWhenStoreFails(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	dead.Close()

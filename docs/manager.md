@@ -112,7 +112,9 @@ details only use services observed by the corresponding probe.
 in `omniel_fleet.conn` and picks the most recent one that is online. The
 request goes to that probe as a task on its long poll; the probe streams
 `pcapstore` export as the upload, which the manager passes through. Errors
-keep their meaning (400 invalid, 410 evicted, 404 nothing matched). The
+keep their meaning (400 invalid, 410 evicted, 404 nothing matched). An
+error after the first packet aborts the connection, so a truncated capture
+never looks like a complete download. The
 probe's own API and its authentication are not involved: it needs no
 inbound port.
 

@@ -337,9 +337,12 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 		filename: safePCAPFilename(pq),
 	}
 	if err := s.pcap.Export(r.Context(), pw, pq); err != nil {
-		if !pw.started {
-			writeStoreError(w, err)
+		if pw.started {
+			// The 200 is already sent. Abort the connection so the client
+			// cannot take the truncated capture for a complete one.
+			panic(http.ErrAbortHandler)
 		}
+		writeStoreError(w, err)
 		return
 	}
 	// pcapstore.Export emits a 24-byte header-only PCAP when no packets match;
