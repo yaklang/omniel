@@ -50,6 +50,12 @@ func TestFlowRoles(t *testing.T) {
 		// mid-stream, recorded from the server side: lower port serves
 		{Transport: "tcp", SrcIP: "10.0.0.5", DstIP: "10.0.0.6", SrcPort: 2404, DstPort: 40000, Packets: [2]uint64{4, 4},
 			TCPFlags: [2]uint8{tcpACK, tcpACK}, ApplicationProtocol: "iec104", FirstSeenNs: ns, LastSeenNs: ns},
+		// opening seen from the SYN-ACK on: its sender serves
+		{Transport: "tcp", SrcIP: "10.0.1.2", DstIP: "10.0.1.1", SrcPort: 502, DstPort: 50000, Packets: [2]uint64{2, 3}, Bytes: [2]uint64{200, 300},
+			TCPFlags: [2]uint8{tcpSYN | tcpACK, tcpACK}, ApplicationProtocol: "modbus", FirstSeenNs: ns, LastSeenNs: ns},
+		// SYN-ACK missing: the SYN's sender stays the client
+		{Transport: "tcp", SrcIP: "10.0.1.1", DstIP: "10.0.1.3", SrcPort: 50001, DstPort: 502, Packets: [2]uint64{3, 2},
+			TCPFlags: [2]uint8{tcpSYN | tcpACK, tcpACK}, ApplicationProtocol: "modbus", FirstSeenNs: ns, LastSeenNs: ns},
 		// outside Networks
 		{Transport: "tcp", SrcIP: "10.0.0.1", DstIP: "8.8.8.8", SrcPort: 50002, DstPort: 443, Packets: [2]uint64{1, 1},
 			TCPFlags: [2]uint8{tcpSYN, tcpSYN | tcpACK}, FirstSeenNs: ns, LastSeenNs: ns},
@@ -58,10 +64,10 @@ func TestFlowRoles(t *testing.T) {
 		c.WriteFlow(i%2, &flows[i])
 	}
 	hosts, svcs := drain(t, c)
-	if len(hosts) != 5 || hosts["10.0.0.4"] != nil || hosts["8.8.8.8"] != nil {
+	if len(hosts) != 8 || hosts["10.0.0.4"] != nil || hosts["8.8.8.8"] != nil {
 		t.Fatalf("hosts %v", keys(hosts))
 	}
-	if len(svcs) != 2 || svcs["10.0.0.2 tcp/502"] == nil || svcs["10.0.0.5 tcp/2404"] == nil {
+	if len(svcs) != 3 || svcs["10.0.0.2 tcp/502"] == nil || svcs["10.0.0.5 tcp/2404"] == nil || svcs["10.0.1.2 tcp/502"] == nil {
 		t.Fatalf("services %v", keys(svcs))
 	}
 	cl := hosts["10.0.0.1"]
@@ -71,11 +77,46 @@ func TestFlowRoles(t *testing.T) {
 	if !slices.Equal(hosts["10.0.0.2"].ICS, []string{"modbus server"}) || !slices.Equal(hosts["10.0.0.5"].ICS, []string{"iec104 server"}) {
 		t.Fatalf("ics %v %v", hosts["10.0.0.2"].ICS, hosts["10.0.0.5"].ICS)
 	}
+	if h := hosts["10.0.1.2"]; !slices.Equal(h.ICS, []string{"modbus server"}) || h.PacketsOut != 2 || h.BytesIn != 300 {
+		t.Fatalf("SYN-ACK sender %+v", h)
+	}
+	if h := hosts["10.0.1.1"]; !slices.Equal(h.ICS, []string{"modbus client"}) {
+		t.Fatalf("SYN-ACK receiver %+v", h)
+	}
 	if !hosts["10.0.0.2"].LastSeen.Equal(time.Unix(0, ns+5)) {
 		t.Fatalf("last seen %v", hosts["10.0.0.2"].LastSeen)
 	}
 	if h, _ := c.Drain(); len(h) != 0 {
 		t.Fatal("drain did not reset")
+	}
+}
+
+// A UDP flow may be recorded from the response on.
+func TestUDPFlowDirection(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sport, dport uint16
+		app          string
+		answers      uint64
+		want         []string
+	}{
+		"request first":              {40000, 53, "dns", 1, []string{"10.0.0.2 udp/53"}},
+		"response first":             {53, 40000, "dns", 1, []string{"10.0.0.1 udp/53"}},
+		"response only":              {53, 40000, "dns", 0, nil},
+		"response first, unknown":    {161, 40000, "", 1, []string{"10.0.0.1 udp/161"}},
+		"high port, request first":   {40000, 47808, "bacnet", 1, []string{"10.0.0.2 udp/47808"}},
+		"high port, response first":  {47808, 50000, "bacnet", 1, []string{"10.0.0.1 udp/47808"}},
+		"privileged client port":     {800, 2049, "onc-rpc", 1, []string{"10.0.0.2 udp/2049"}},
+		"privileged RPC client":      {800, 20048, "onc-rpc", 1, []string{"10.0.0.2 udp/20048"}},
+		"RPC response first":         {2049, 800, "onc-rpc", 1, []string{"10.0.0.1 udp/2049"}},
+		"same port":                  {47808, 47808, "bacnet", 1, []string{"10.0.0.2 udp/47808"}},
+		"neither port is well known": {40000, 50000, "stun", 1, []string{"10.0.0.2 udp/50000"}},
+	} {
+		c := NewCollector(Config{})
+		c.WriteFlow(0, &pipeline.FlowRecord{Transport: "udp", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: tc.sport, DstPort: tc.dport,
+			Packets: [2]uint64{1, tc.answers}, ApplicationProtocol: tc.app})
+		if _, svcs := drain(t, c); !slices.Equal(keys(svcs), tc.want) {
+			t.Errorf("%s: services %v, want %v", name, keys(svcs), tc.want)
+		}
 	}
 }
 
@@ -138,6 +179,35 @@ func TestDHCPAttribution(t *testing.T) {
 		if !slices.Equal(h.Hostnames, tc.names) || (len(h.MACs) == 1) != tc.mac {
 			t.Errorf("%s: host names %v, MACs %v", name, h.Hostnames, h.MACs)
 		}
+	}
+}
+
+// A flush between a client's REQUEST and the ACK keeps what the client said,
+// until the request is too old to be answered.
+func TestDHCPPendingAcrossDrain(t *testing.T) {
+	mac := []byte{0, 0, 0, 0, 0, 1}
+	request := event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "Xid": uint32(1), "CHADDR": mac,
+		"Hostname": []byte("a")}, nil, nil)
+	ack := event("dhcp", "udp", "10.0.0.254:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac,
+		"Offered IP": "10.0.0.5"}, nil, nil)
+	c := NewCollector(Config{})
+	c.WriteEvent(0, request)
+	c.Drain()
+	c.Drain()
+	c.WriteEvent(0, ack)
+	hosts, _ := drain(t, c)
+	if h := hosts["10.0.0.5"]; h == nil || !slices.Equal(h.Hostnames, []string{"a"}) {
+		t.Fatalf("after a flush: %+v", h)
+	}
+
+	c.WriteEvent(0, request)
+	for k, v := range c.dhcp {
+		v.seen = v.seen.Add(-dhcpTTL - time.Second)
+		c.dhcp[k] = v
+	}
+	c.Drain()
+	if len(c.dhcp) != 0 {
+		t.Fatalf("%d expired requests kept", len(c.dhcp))
 	}
 }
 

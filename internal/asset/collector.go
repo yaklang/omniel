@@ -74,7 +74,7 @@ type Collector struct {
 	dropped atomic.Uint64
 
 	dhcpMu sync.Mutex
-	dhcp   map[dhcpKey]dhcpClient // cleared by Drain
+	dhcp   map[dhcpKey]dhcpClient // Drain drops those older than dhcpTTL
 }
 
 type dhcpKey struct {
@@ -82,13 +82,20 @@ type dhcpKey struct {
 	xid uint32
 }
 
-type dhcpClient struct{ name, vendor, fqdn, prl string }
+// dhcpTTL is how long a client's message waits for the server's ACK.
+const dhcpTTL = 30 * time.Second
+
+type dhcpClient struct {
+	name, vendor, fqdn, prl string
+	seen                    time.Time
+}
 
 func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
 	if v == (dhcpClient{}) {
 		return
 	}
 	v.name, v.vendor, v.fqdn, v.prl = strings.Clone(v.name), strings.Clone(v.vendor), strings.Clone(v.fqdn), strings.Clone(v.prl)
+	v.seen = time.Now()
 	c.dhcpMu.Lock()
 	if _, ok := c.dhcp[k]; ok || len(c.dhcp) < c.cfg.MaxHosts {
 		c.dhcp[k] = v
@@ -262,7 +269,11 @@ func (c *Collector) Drain() ([]*Host, []*Service) {
 		}
 	}
 	c.dhcpMu.Lock()
-	c.dhcp = map[dhcpKey]dhcpClient{}
+	for k, v := range c.dhcp {
+		if time.Since(v.seen) > dhcpTTL {
+			delete(c.dhcp, k)
+		}
+	}
 	c.dhcpMu.Unlock()
 	outH := make([]*Host, 0, len(hosts))
 	for _, h := range hosts {

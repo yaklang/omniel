@@ -463,7 +463,7 @@ func (s *Service) handleUpdateUser(w http.ResponseWriter, r *http.Request, p pri
 	}
 	if hash != "" || view.Disabled {
 		keep := ""
-		if name == p.user {
+		if name == p.user && !view.Disabled {
 			keep = p.session
 		}
 		s.sessions.dropUser(name, keep)
