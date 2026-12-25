@@ -86,7 +86,8 @@ tokens), `audit.log` and the self-signed certificate.
   `curl -H "Authorization: Bearer omn_…" https://host:8080/api/v1/flows`.
   A token has its owner's role.
 - **Audit log**: JSON Lines in `auth.dir/audit.log`: logins, failures and
-  lockouts, logouts, queries with their parameters, PCAP downloads, denied
+  lockouts (one entry per lock and client address, not per refused login),
+  logouts, queries with their parameters, PCAP downloads, denied
   requests, user and token changes. Admins read the newest entries under
   审计日志 (`GET /api/v1/auth/audit?user=&action=&limit=`).
 

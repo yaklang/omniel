@@ -30,7 +30,7 @@ const (
 const actionFileDownload = "file_download"
 
 const (
-	auditDetailMax = 512
+	auditFieldMax  = 512     // bytes kept of a user, target or detail
 	auditTailBytes = 8 << 20 // how far back the API reads
 )
 
@@ -64,9 +64,7 @@ func openAudit(path string) (*auditLog, error) {
 // write appends e as one write call. Failures are logged, not returned:
 // the request already happened.
 func (a *auditLog) write(e AuditEvent) {
-	if len(e.Detail) > auditDetailMax {
-		e.Detail = e.Detail[:auditDetailMax] + "…"
-	}
+	e.User, e.Target, e.Detail = clip(e.User, auditFieldMax), clip(e.Target, auditFieldMax), clip(e.Detail, auditFieldMax)
 	line, _ := json.Marshal(e)
 	line = append(line, '\n')
 	a.mu.Lock()
@@ -75,6 +73,14 @@ func (a *auditLog) write(e AuditEvent) {
 	if err != nil {
 		slog.Error("audit log write failed", "path", a.path, "err", err, "action", e.Action, "user", e.User)
 	}
+}
+
+// clip shortens s to n bytes, marking the cut with "…".
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
 }
 
 // tail returns up to limit newest events matching keep, newest first, from

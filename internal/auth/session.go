@@ -74,54 +74,119 @@ const (
 	limiterCap   = 10000 // entries before stale ones are pruned
 )
 
+// limiter counts failures per key. Attempts being checked are counted too,
+// so concurrent ones cannot exceed the limit.
 type limiter struct {
-	mu sync.Mutex
-	m  map[string]*strikes
+	mu   sync.Mutex
+	done *sync.Cond // an attempt finished
+	m    map[string]*strikes
 }
 
 type strikes struct {
-	fails int
-	last  time.Time
-	until time.Time
+	fails   int
+	pending int // attempts being checked
+	last    time.Time
+	until   time.Time
 }
 
-func newLimiter() *limiter { return &limiter{m: map[string]*strikes{}} }
+// attempt is one key a login counts against.
+type attempt struct {
+	key     string
+	limit   int
+	forgive bool // a success clears earlier failures
+}
 
-// locked reports how long key stays locked.
-func (l *limiter) locked(key string, now time.Time) time.Duration {
+func newLimiter() *limiter {
+	l := &limiter{m: map[string]*strikes{}}
+	l.done = sync.NewCond(&l.mu)
+	return l
+}
+
+// begin reserves one attempt on every key, to be ended with finish. If a
+// key is locked it reserves nothing and returns that key and how long it
+// stays locked. While the attempts being checked could still lock a key,
+// begin waits for their outcome.
+func (l *limiter) begin(attempts []attempt, now time.Time) (string, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if s, ok := l.m[key]; ok && now.Before(s.until) {
-		return s.until.Sub(now)
+	for {
+		full := false
+		for _, a := range attempts {
+			s := l.m[a.key]
+			if s == nil {
+				continue
+			}
+			if now.Before(s.until) {
+				return a.key, s.until.Sub(now)
+			}
+			full = full || s.pending > 0 && s.fails+s.pending >= a.limit
+		}
+		if !full {
+			break
+		}
+		l.done.Wait()
 	}
-	return 0
+	for _, a := range attempts {
+		l.entry(a.key, now).pending++
+	}
+	return "", 0
 }
 
-func (l *limiter) fail(key string, limit int, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.m) >= limiterCap {
-		for k, s := range l.m {
-			if now.Sub(s.last) > lockDuration && now.After(s.until) {
-				delete(l.m, k)
+// entry returns the strikes of key, dropping failures older than
+// lockDuration. Callers hold mu.
+func (l *limiter) entry(key string, now time.Time) *strikes {
+	s := l.m[key]
+	if s == nil {
+		if len(l.m) >= limiterCap {
+			for k, s := range l.m {
+				if s.pending == 0 && now.Sub(s.last) > lockDuration && now.After(s.until) {
+					delete(l.m, k)
+				}
 			}
 		}
-	}
-	s := l.m[key]
-	if s == nil || now.Sub(s.last) > lockDuration {
 		s = &strikes{}
 		l.m[key] = s
 	}
-	s.fails++
-	s.last = now
-	if s.fails >= limit {
-		s.until = now.Add(lockDuration)
+	if now.Sub(s.last) > lockDuration {
 		s.fails = 0
 	}
+	return s
 }
 
-func (l *limiter) reset(key string) {
+// finish ends an attempt reserved by begin, counting it as a failure of
+// every key if failed.
+func (l *limiter) finish(attempts []attempt, failed bool, now time.Time) {
 	l.mu.Lock()
-	delete(l.m, key)
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	for _, a := range attempts {
+		s := l.entry(a.key, now)
+		s.pending--
+		if failed {
+			s.fails++
+			s.last = now
+			if s.fails >= a.limit {
+				s.until = now.Add(lockDuration)
+				s.fails = 0
+			}
+		} else if a.forgive {
+			s.fails = 0
+		}
+		if s.pending == 0 && s.fails == 0 && !now.Before(s.until) {
+			delete(l.m, a.key)
+		}
+	}
+	l.done.Broadcast()
+}
+
+// firstRefusal reports whether a lock of key ending at until refuses ip for
+// the first time, so that repeated attempts do not grow the audit log.
+func (l *limiter) firstRefusal(key, ip string, until, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.entry("refused:"+ip+" "+key, now)
+	if s.until.Equal(until) {
+		return false
+	}
+	s.until = until
+	return true
 }

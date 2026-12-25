@@ -185,6 +185,71 @@ func TestWebhookChannel(t *testing.T) {
 	}
 }
 
+func TestHTTPChannelRedirects(t *testing.T) {
+	alert := sampleAlert("Redirected", detect.SeverityHigh, "10.0.0.1", "10.0.0.2")
+	for _, typ := range []string{ChannelWebhook, ChannelFeishu} {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			from, to string // the httptest certificate covers both names
+			wantSent bool
+		}{
+			{"307 same host", http.StatusTemporaryRedirect, "https://127.0.0.1", "https://127.0.0.1", true},
+			{"308 upgrade", http.StatusPermanentRedirect, "http://127.0.0.1", "https://127.0.0.1", true},
+			{"301 same host", http.StatusMovedPermanently, "https://127.0.0.1", "https://127.0.0.1", false},
+			{"302 same host", http.StatusFound, "https://127.0.0.1", "https://127.0.0.1", false},
+			{"307 other host", http.StatusTemporaryRedirect, "https://127.0.0.1", "https://example.com", false},
+			{"308 downgrade", http.StatusPermanentRedirect, "https://127.0.0.1", "http://127.0.0.1", false},
+		} {
+			t.Run(typ+" "+tc.name, func(t *testing.T) {
+				var reached, delivered atomic.Int32
+				var target string
+				h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/old" {
+						http.Redirect(w, r, target, tc.status)
+						return
+					}
+					reached.Add(1)
+					if body, _ := io.ReadAll(r.Body); r.Method == http.MethodPost && strings.Contains(string(body), "Redirected") {
+						delivered.Add(1)
+					}
+				})
+				plain, secure := httptest.NewServer(h), httptest.NewTLSServer(h)
+				defer plain.Close()
+				defer secure.Close()
+				addr := func(base string) string {
+					srv := plain
+					if strings.HasPrefix(base, "https:") {
+						srv = secure
+					}
+					return base + srv.URL[strings.LastIndexByte(srv.URL, ':'):]
+				}
+				target = addr(tc.to) + "/new"
+
+				client := newHTTPClient()
+				tr := secure.Client().Transport.(*http.Transport).Clone()
+				tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+					_, port, _ := net.SplitHostPort(address)
+					return new(net.Dialer).DialContext(ctx, network, "127.0.0.1:"+port)
+				}
+				client.Transport = tr
+				defer client.CloseIdleConnections()
+				s, err := buildSender(ChannelConfig{Type: typ, URL: addr(tc.from) + "/old"}, client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = s.Send(context.Background(), singleNotification(*alert))
+				if (err == nil) != tc.wantSent || (delivered.Load() == 1) != tc.wantSent {
+					t.Errorf("err %v, delivered %d, want sent %v", err, delivered.Load(), tc.wantSent)
+				}
+				if !tc.wantSent && reached.Load() != 0 {
+					t.Errorf("target reached %d times, want no request", reached.Load())
+				}
+			})
+		}
+	}
+}
+
 var rfc5424Pattern = regexp.MustCompile(`^<(\d+)>1 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z \S+ omniel \d+ alert \[omniel@32473 [^\]]+\] .+$`)
 
 func TestSyslogUDPChannel(t *testing.T) {

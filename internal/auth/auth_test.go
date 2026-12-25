@@ -11,7 +11,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -231,6 +233,110 @@ func TestLoginThrottling(t *testing.T) {
 	acts := e.auditActions()
 	if len(acts[actionLoginFailed]) != userMaxFails+ipMaxFails || len(acts[actionLoginLocked]) != 2 || len(acts[actionLogin]) != 1 {
 		t.Fatalf("audit %d failed, %d locked, %d ok", len(acts[actionLoginFailed]), len(acts[actionLoginLocked]), len(acts[actionLogin]))
+	}
+}
+
+// loginAll sends one login per user name at the same time and counts the
+// response codes.
+func (e *env) loginAll(users []string, pw string) map[int]int {
+	e.t.Helper()
+	codes := make([]int, len(users))
+	var wg sync.WaitGroup
+	for i, u := range users {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, codes[i] = e.login(u, pw)
+		}()
+	}
+	wg.Wait()
+	n := map[int]int{}
+	for _, c := range codes {
+		n[c]++
+	}
+	return n
+}
+
+func TestLoginThrottlingCountsConcurrentAttempts(t *testing.T) {
+	e := newEnv(t)
+	var sameUser, manyUsers []string
+	for range 2 * userMaxFails {
+		sameUser = append(sameUser, "admin")
+	}
+	for i := range ipMaxFails + 5 {
+		manyUsers = append(manyUsers, "nobody"+strconv.Itoa(i))
+	}
+	for round := range 30 {
+		// Correct passwords are never refused, however many arrive at once.
+		if n := e.loginAll(sameUser, adminPW); n[http.StatusOK] != len(sameUser) {
+			t.Fatalf("round %d: right password: %v", round, n)
+		}
+		if n := e.loginAll(sameUser, "wrong-password"); n[http.StatusUnauthorized] != userMaxFails || n[http.StatusTooManyRequests] != len(sameUser)-userMaxFails {
+			t.Fatalf("round %d: one user: %v", round, n)
+		}
+		e.clock = e.clock.Add(lockDuration + time.Second)
+		if n := e.loginAll(manyUsers, "wrong-password"); n[http.StatusUnauthorized] != ipMaxFails || n[http.StatusTooManyRequests] != len(manyUsers)-ipMaxFails {
+			t.Fatalf("round %d: one address: %v", round, n)
+		}
+		e.clock = e.clock.Add(lockDuration + time.Second)
+	}
+	for key, s := range e.s.limiter.m {
+		if s.pending != 0 {
+			t.Errorf("%s: %d attempts left pending", key, s.pending)
+		}
+	}
+}
+
+func TestAuditBoundsNames(t *testing.T) {
+	e := newEnv(t)
+	long := strings.Repeat("a", 1000)
+	if _, code := e.login(long, "wrong-password"); code != http.StatusUnauthorized {
+		t.Fatalf("login: %d", code)
+	}
+	if ev := e.auditActions()[actionLoginFailed][0]; ev.User != long[:maxNameLen]+"…" {
+		t.Errorf("login user recorded with %d bytes", len(ev.User))
+	}
+	for key := range e.s.limiter.m {
+		if len(key) > 2*maxNameLen {
+			t.Errorf("limiter key of %d bytes", len(key))
+		}
+	}
+
+	admin := e.mustLogin("admin", adminPW)
+	viewer := e.addUser(admin, "vic", RoleViewer)
+	e.do("GET", "/api/v1/"+long, viewer, nil)
+	if ev := e.auditActions()[actionDenied][0]; ev.Target != ("/api/v1/" + long)[:auditFieldMax]+"…" {
+		t.Errorf("target recorded with %d bytes", len(ev.Target))
+	}
+}
+
+func TestLockoutAuditedOncePerAddress(t *testing.T) {
+	e := newEnv(t)
+	from := func(ip string) int {
+		r := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
+		r.RemoteAddr = ip + ":40000"
+		r.Header.Set(csrfHeader, "omniel")
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for lock := 1; lock <= 2; lock++ {
+		for range userMaxFails {
+			from("192.0.2.10")
+		}
+		e.clock = e.clock.Add(lockDuration / 2)
+		for range 3 {
+			for _, ip := range []string{"192.0.2.10", "192.0.2.11"} {
+				if code := from(ip); code != http.StatusTooManyRequests {
+					t.Fatalf("locked login: %d", code)
+				}
+			}
+		}
+		evs := e.auditActions()[actionLoginLocked]
+		if len(evs) != 2*lock || evs[0].IP != "192.0.2.11" || evs[1].IP != "192.0.2.10" {
+			t.Fatalf("lock %d: audit %+v", lock, evs)
+		}
+		e.clock = e.clock.Add(lockDuration/2 + time.Second)
 	}
 }
 
