@@ -1,13 +1,17 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/capture"
 )
 
@@ -140,6 +144,52 @@ func TestFanoutIDConfig(t *testing.T) {
 		cfg, err := parseArgs([]string{"-config", path})
 		if err != nil || cfg.Capture.FanoutID != want {
 			t.Errorf("%q: fanout ID %d, %v; want %d", in, cfg.Capture.FanoutID, err, want)
+		}
+	}
+}
+
+func TestRingConfig(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	page := os.Getpagesize()
+	for _, tc := range []struct {
+		size   string
+		blocks int
+		bad    string // offending key, empty if valid
+	}{
+		{"0", 0, ""}, // defaults
+		{fmt.Sprint(page), 1, ""},
+		{fmt.Sprint(3 * page), 5, ""},
+		{"1MiB", 64, ""},
+		{"1000", 64, "ring_block_size"},
+		{"2048", 64, "ring_block_size"},
+		{fmt.Sprint(page + 2048), 64, "ring_block_size"},
+		{"2GiB", 1, "ring_block_size"},
+		{"4GiB", 1, "ring_block_size"},
+		{"1MiB", 1 << 23, "ring_blocks"}, // 2^32 frames
+		{"0", 1 << 23, "ring_blocks"},
+	} {
+		doc := fmt.Sprintf("capture:\n  ring_block_size: %s\n  ring_blocks: %d\n", tc.size, tc.blocks)
+		_, err := overlay(base, agent.ManagedConfig{YAML: doc})
+		if tc.bad == "" && err != nil || tc.bad != "" && (err == nil || !strings.Contains(err.Error(), tc.bad+" ")) {
+			t.Errorf("%q: %v, want error about %q", doc, err, tc.bad)
+		}
+	}
+}
+
+func TestCaptureErrorHint(t *testing.T) {
+	c := CaptureConfig{Interface: "eth1", FanoutID: 7}
+	for _, tc := range []struct {
+		err  error
+		hint string
+	}{
+		{fmt.Errorf("core 0: %w: %w", capture.ErrFanout, syscall.EINVAL), "fanout_id 7"},
+		{fmt.Errorf("core 0: PACKET_RX_RING: %w", syscall.EINVAL), ""},
+		{fmt.Errorf("packet socket: %w", syscall.EPERM), "CAP_NET_RAW"},
+	} {
+		got := captureError(c, tc.err)
+		if !errors.Is(got, tc.err) || !strings.Contains(got.Error(), tc.hint) || tc.hint == "" && strings.Contains(got.Error(), "(") {
+			t.Errorf("%v: got %q, want hint %q", tc.err, got, tc.hint)
 		}
 	}
 }

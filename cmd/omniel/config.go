@@ -197,6 +197,9 @@ func (c *Config) validate() error {
 	if err := capture.CheckBPF(c.Capture.Interface, c.Capture.BPF); err != nil {
 		errs = append(errs, fmt.Errorf("capture.bpf: %w", err))
 	}
+	if err := capture.CheckRing(int(c.Capture.RingBlock), c.Capture.RingBlocks); err != nil {
+		errs = append(errs, fmt.Errorf("capture: %w", err))
+	}
 	check(c.API.Listen != "", "api.listen is required")
 	if err := checkListen(c.API.Listen); c.API.Listen != "" && err != nil {
 		errs = append(errs, fmt.Errorf("api.listen: %w", err))

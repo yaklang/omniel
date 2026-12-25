@@ -2,7 +2,10 @@ package capture
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,7 +40,27 @@ type ringConfig struct {
 	promisc      bool
 }
 
+// ErrFanout marks a failure to join the fanout group.
+var ErrFanout = errors.New("PACKET_FANOUT")
+
 const etherPAll = unix.ETH_P_ALL<<8&0xff00 | unix.ETH_P_ALL>>8 // network byte order
+
+// ringFrame is the nominal frame size. V3 frames are variable length; it only
+// has to divide the block.
+const ringFrame = 2048
+
+// CheckRing reports whether the kernel accepts a ring of this geometry; zero
+// values select the defaults, as in Config.
+func CheckRing(blockSize, blocks int) error {
+	c := withDefaults(Config{BlockSize: blockSize, Blocks: blocks})
+	if page := os.Getpagesize(); c.BlockSize%page != 0 || c.BlockSize > math.MaxInt32 {
+		return fmt.Errorf("ring_block_size (%d) must be a multiple of the page size (%d) and below 2GiB", c.BlockSize, page)
+	}
+	if limit := math.MaxUint32 / (c.BlockSize / ringFrame); c.Blocks > limit {
+		return fmt.Errorf("ring_blocks (%d) must be at most %d with this ring_block_size", c.Blocks, limit)
+	}
+	return nil
+}
 
 // openRing returns a ring in its fanout group that drops every frame until
 // setFilter replaces the filter.
@@ -59,13 +82,11 @@ func (r *ring) setup(c ringConfig) error {
 	if err := unix.SetsockoptInt(r.fd, unix.SOL_PACKET, unix.PACKET_VERSION, unix.TPACKET_V3); err != nil {
 		return fmt.Errorf("PACKET_VERSION: %w", err)
 	}
-	// V3 frames are variable length; frame size only has to divide the block.
-	const frame = 2048
 	req := unix.TpacketReq3{
 		Block_size:     uint32(c.blockSize),
 		Block_nr:       uint32(c.blocks),
-		Frame_size:     frame,
-		Frame_nr:       uint32(c.blockSize / frame * c.blocks),
+		Frame_size:     ringFrame,
+		Frame_nr:       uint32(c.blockSize / ringFrame * c.blocks),
 		Retire_blk_tov: uint32(c.blockTimeout / time.Millisecond),
 	}
 	if err := unix.SetsockoptTpacketReq3(r.fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err != nil {
@@ -85,7 +106,7 @@ func (r *ring) setup(c ringConfig) error {
 	// The kernel's FANOUT_HASH uses the symmetric flow hash, so both
 	// directions of a flow reach the same socket.
 	if err := unix.SetsockoptInt(r.fd, unix.SOL_PACKET, unix.PACKET_FANOUT, int(c.fanoutID)|unix.PACKET_FANOUT_HASH<<16); err != nil {
-		return fmt.Errorf("PACKET_FANOUT: %w", err)
+		return fmt.Errorf("%w: %w", ErrFanout, err)
 	}
 	if c.promisc {
 		mreq := unix.PacketMreq{Ifindex: int32(c.ifindex), Type: unix.PACKET_MR_PROMISC}

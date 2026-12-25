@@ -16,6 +16,7 @@ capture:
   fanout_id: 28525
   promisc: true
   # Kernel ring per core: ring_blocks x ring_block_size of locked memory.
+  # ring_block_size is a multiple of the page size, below 2GiB.
   ring_block_size: 1MiB
   ring_blocks: 64
   ring_block_timeout: 10ms

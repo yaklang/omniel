@@ -185,15 +185,21 @@ func (n *node) open(ctx context.Context) error {
 			Shark:      n.fileOptions(),
 		},
 	})
+	if err != nil {
+		return captureError(c, err)
+	}
+	return nil
+}
+
+// captureError adds the likely cause to an error from capture.Open.
+func captureError(c CaptureConfig, err error) error {
 	switch {
 	case errors.Is(err, syscall.EPERM):
 		return fmt.Errorf("capture %s: %w (needs CAP_NET_RAW, and CAP_NET_ADMIN for promisc)", c.Interface, err)
-	case errors.Is(err, syscall.EINVAL):
+	case errors.Is(err, capture.ErrFanout) && errors.Is(err, syscall.EINVAL):
 		return fmt.Errorf("capture %s: %w (fanout_id %d may be in use on another interface or with other settings)", c.Interface, err, c.FanoutID)
-	case err != nil:
-		return fmt.Errorf("capture %s: %w", c.Interface, err)
 	}
-	return nil
+	return fmt.Errorf("capture %s: %w", c.Interface, err)
 }
 
 // serve runs until ctx is done or a component fails, then stops capture
