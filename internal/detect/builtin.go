@@ -104,9 +104,12 @@ func tlsOddPort(e *Event) (string, bool) {
 
 var executableExts = []string{".exe", ".dll", ".sys", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".hta"}
 
+// smbWriteAccess names the access rights that allow writing file content.
+var smbWriteAccess = []string{"write-data", "append-data", "generic-write", "generic-all"}
+
 func smbExecutableWrite(e *Event) (string, bool) {
 	return smbCreate(e, func(name string, f map[string]any) (string, bool) {
-		if !slices.Contains(strs(f["Access Intent"]), "write-data") {
+		if !slices.ContainsFunc(strs(f["Access Intent"]), func(a string) bool { return slices.Contains(smbWriteAccess, a) }) {
 			return "", false
 		}
 		lower := strings.ToLower(name)
