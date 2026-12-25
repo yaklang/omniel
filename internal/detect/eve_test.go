@@ -191,3 +191,39 @@ func TestEveReaderResume(t *testing.T) {
 	h.waitSIDs(1, 2, 3, 4)
 	h.stop()
 }
+
+// A copy-truncated file can outgrow the old offset before the next poll.
+func TestEveReaderRewrittenPastOffset(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.waitOffset(int64(len(eveLine(1))))
+	h.write(h.path, os.O_TRUNC, eveLine(2)+eveLine(3)+eveLine(4))
+	h.waitSIDs(1, 2, 3, 4)
+	h.stop()
+
+	// The same while stopped.
+	h.write(h.path, os.O_TRUNC, eveLine(5)+eveLine(6)+eveLine(7)+eveLine(8))
+	h.start()
+	h.waitSIDs(1, 2, 3, 4, 5, 6, 7, 8)
+	h.stop()
+}
+
+// Checkpoints without a head resume at their offset and gain one.
+func TestEveReaderResumeWithoutHead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1) + eveLine(2))
+	fi, err := os.Stat(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := fmt.Sprintf(`{"inode":%d,"offset":%d}`, inode(fi), len(eveLine(1)))
+	h.write(filepath.Join(h.dir, "eve.pos"), os.O_TRUNC, checkpoint)
+	h.start()
+	h.waitSIDs(2)
+	h.waitOffset(fi.Size())
+	h.write(h.path, os.O_TRUNC, eveLine(3)+eveLine(4)+eveLine(5))
+	h.waitSIDs(2, 3, 4, 5)
+	h.stop()
+}
