@@ -97,7 +97,10 @@ The sink upgrades the database on every start
 (`internal/sink/clickhouse/migrate.go`):
 
 1. Pending versioned migrations run in order and are recorded in
-   `<db>.schema_migrations` (`version`, `name`, `applied_at`).
+   `<db>.schema_migrations` (`version`, `name`, `applied_at`). The table
+   `<db>.schema_migrations_lock` exists meanwhile, so instances starting
+   together on one database wait for the one that migrates. A lock left by a
+   crash expires after two minutes.
 2. Every table in `schema.Tables` is created if missing; missing columns are
    added with `ADD COLUMN IF NOT EXISTS ... AFTER <previous>` so upgraded and
    fresh tables have the same column order; missing skip indexes are added
