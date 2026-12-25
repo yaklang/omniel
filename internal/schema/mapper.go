@@ -30,7 +30,9 @@ type Mapper struct {
 	emit    func(Row)
 	open    map[openKey]openRow
 	rate    map[string]*rateWindows
-	sweepAt int64
+	sweepAt int64 // event time of the next sweep; never moves back
+	events  int   // since the last sweep
+	peak    int   // most rows ever open: what a sweep costs, as maps do not shrink
 	last    int64
 }
 
@@ -80,8 +82,11 @@ func (m *Mapper) Event(e *shark.Event) {
 		return
 	}
 	m.last = c.ts
-	// Time more than Timeout behind the last sweep has moved back.
-	if c.ts >= m.sweepAt || c.ts < m.sweepAt-int64(m.Timeout) {
+	m.events++
+	// Time more than Timeout behind the last sweep has moved back. It may
+	// do so for some sessions only, so these sweeps are paid for by events:
+	// at most two rows each.
+	if c.ts >= m.sweepAt || c.ts < m.sweepAt-int64(m.Timeout) && 2*m.events >= m.peak {
 		m.Expire(e.Timestamp)
 	}
 	fn(&c)
@@ -138,7 +143,8 @@ func (m *Mapper) Expire(now time.Time) {
 			m.emit(o.row)
 		}
 	}
-	m.sweepAt = now.UnixNano() + int64(time.Second)
+	m.sweepAt = max(m.sweepAt, now.UnixNano()+int64(time.Second))
+	m.events = 0
 }
 
 // Close emits every open row.
@@ -231,6 +237,7 @@ func (c *msg) keep(id uint64, r Row) {
 		return
 	}
 	c.m.open[openKey{r.Table(), c.e.Domain, c.meta.CommunityID, id}] = openRow{r, c.ts}
+	c.m.peak = max(c.m.peak, len(c.m.open))
 }
 
 func (c *msg) emit(r Row) { c.m.emit(r) }
