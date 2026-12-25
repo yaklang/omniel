@@ -40,9 +40,11 @@ last because its rings fill immediately.
 
 SIGINT/SIGTERM stops capture first; each core's analyzer flushes, so open
 flows are written as conn rows with `close_reason` `ctx-canceled`. Then the
-eve reader and the API stop, the ClickHouse sink flushes its buffers and
-closes, and the PCAP store seals its open blocks. On restart the store
-reopens the sealed blocks and they stay retrievable.
+eve reader and the API stop, the PCAP store seals its open blocks, and the
+ClickHouse sink flushes its buffers and closes. If ClickHouse does not take
+the logs within 30 seconds, the remaining rows are given up and counted in
+`failed` of the `clickhouse closed` log line. On restart the store reopens
+the sealed blocks and they stay retrievable.
 
 ## Privileges
 

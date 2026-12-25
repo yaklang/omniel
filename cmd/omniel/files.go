@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 
@@ -74,13 +73,4 @@ func (f *fileNode) stats() any {
 		return nil
 	}
 	return map[string]any{"recorder": f.recorder.Stats(), "rows": f.store.Stats()}
-}
-
-// close waits for queued files, then flushes their rows. Capture must have
-// stopped, and the alert sink must still be open.
-func (f *fileNode) close() error {
-	if f == nil {
-		return nil
-	}
-	return errors.Join(f.recorder.Close(), f.store.Close())
 }

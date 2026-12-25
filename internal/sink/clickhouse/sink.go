@@ -37,6 +37,7 @@ type Config struct {
 	QueueBatches  int           // queued batches awaiting a writer [one flush of every core: Cores*tables, at least 4*Writers]
 	MaxBlock      time.Duration // longest a core waits for queue space [10ms]
 	PairTimeout   time.Duration // how long a request waits for its response [1m]
+	CloseTimeout  time.Duration // longest Close keeps inserting [30s]
 	// ProtocolEventsPerSec caps protocol_events rows per protocol, core and
 	// second; 0 leaves protocols without a table out.
 	ProtocolEventsPerSec int
@@ -46,7 +47,7 @@ type Config struct {
 type Stats struct {
 	Rows, Batches      uint64 // inserted
 	DroppedRows        uint64 // queue stayed full for MaxBlock
-	FailedRows         uint64 // insert failed after retries
+	FailedRows         uint64 // insert failed after retries or cut off by Close
 	Unmapped, Overflow uint64 // see schema.Mapper
 	Undecoded, Limited uint64 // parts of Unmapped, see schema.Mapper
 }
@@ -74,6 +75,9 @@ type Sink struct {
 	idle  chan struct{} // closed when the ticker has returned
 	wg    sync.WaitGroup
 
+	ctx    context.Context // of every insert
+	cancel context.CancelFunc
+
 	rows, batches, dropped, failed atomic.Uint64
 }
 
@@ -98,7 +102,12 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		conn.Close()
 		return nil, err
 	}
+	return start(cfg, conn), nil
+}
+
+func start(cfg Config, conn driver.Conn) *Sink {
 	s := &Sink{cfg: cfg, conn: conn, queue: make(chan batch, cfg.QueueBatches), stop: make(chan struct{}), idle: make(chan struct{})}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	for range cfg.Cores + 1 {
 		c := &core{bufs: map[string][]schema.Row{}}
 		c.mapper = schema.NewMapper(func(r schema.Row) { s.buffer(c, r) })
@@ -111,7 +120,7 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		go s.writer()
 	}
 	go s.ticker()
-	return s, nil
+	return s
 }
 
 func withDefaults(c Config) Config {
@@ -141,6 +150,7 @@ func withDefaults(c Config) Config {
 	defDur(&c.FlushInterval, time.Second)
 	defDur(&c.MaxBlock, 10*time.Millisecond)
 	defDur(&c.PairTimeout, time.Minute)
+	defDur(&c.CloseTimeout, 30*time.Second)
 	return c
 }
 
@@ -302,7 +312,10 @@ func (s *Sink) insert(b batch) {
 	var err error
 	for attempt := range 3 {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * time.Second)
+			select {
+			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-s.ctx.Done():
+			}
 		}
 		if err = s.send(b); err == nil {
 			s.rows.Add(uint64(len(b.rows)))
@@ -314,9 +327,9 @@ func (s *Sink) insert(b batch) {
 }
 
 func (s *Sink) send(b batch) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
-	ib, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+s.cfg.Database+"."+b.table)
+	ib, err := s.prepare(ctx, "INSERT INTO "+s.cfg.Database+"."+b.table)
 	if err != nil {
 		return err
 	}
@@ -326,6 +339,26 @@ func (s *Sink) send(b batch) error {
 		}
 	}
 	return ib.Send()
+}
+
+// prepare does not wait for the driver once Close gives up: dials and
+// handshakes ignore the context.
+func (s *Sink) prepare(ctx context.Context, query string) (driver.Batch, error) {
+	type result struct {
+		ib  driver.Batch
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ib, err := s.conn.PrepareBatch(ctx, query)
+		done <- result{ib, err}
+	}()
+	select {
+	case r := <-done:
+		return r.ib, r.err
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
 }
 
 // Stats returns cumulative counters.
@@ -343,8 +376,11 @@ func (s *Sink) Stats() Stats {
 }
 
 // Close emits open rows, flushes every buffer and waits for the writers.
-// Callers must have stopped writing.
+// After CloseTimeout it gives up on the remaining rows and counts them as
+// failed. Callers must have stopped writing.
 func (s *Sink) Close() error {
+	defer s.cancel()
+	defer time.AfterFunc(s.cfg.CloseTimeout, s.cancel).Stop()
 	close(s.stop)
 	<-s.idle
 	for _, c := range s.cores {
