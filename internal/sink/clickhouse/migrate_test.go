@@ -162,6 +162,70 @@ func TestMigrateExpiredLock(t *testing.T) {
 	}
 }
 
+// An instance that saw a lock expire leaves the lock that replaced it alone.
+func TestMigrateExpireLockOnce(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	db := "omniel_test_migrate_lock_once"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
+	m := &migrator{ctx, conn, db}
+	must(t, m.lock())
+	must(t, m.expireLock("1"))
+	must(t, m.expireLock("1")) // no lock at the moment
+	must(t, m.lock())
+	must(t, m.expireLock("1"))
+	if held := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND name = ?", db, lockTable); len(held) != 1 {
+		t.Fatal("new lock removed")
+	}
+}
+
+// Instances that find the same expired lock take it over one at a time.
+func TestMigrateExpiredLockConcurrently(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	defer func(d time.Duration) { lockExpiry = d }(lockExpiry)
+	lockExpiry = 2 * time.Second
+	const instances = 12
+	conns := make([]driver.Conn, instances)
+	for i := range conns {
+		conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+		must(t, err)
+		defer conn.Close()
+		must(t, conn.Ping(ctx))
+		conns[i] = conn
+	}
+	conn := conns[0]
+	db := "omniel_test_migrate_lock_concurrent"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	createFirstSchema(t, conn, db)
+	must(t, (&migrator{ctx, conn, db}).lock())
+	time.Sleep(lockExpiry + 1100*time.Millisecond)
+
+	errs := make([]error, instances)
+	var wg sync.WaitGroup
+	for i, c := range conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = migrate(ctx, c, db, 7)
+		}()
+	}
+	wg.Wait()
+	must(t, errors.Join(errs...))
+	if versions := strs(t, conn, "SELECT toString(version) FROM "+db+".schema_migrations"); len(versions) != len(migrations) {
+		t.Errorf("recorded migrations %v", versions)
+	}
+	if left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?)", db, lockTable); len(left) != 0 {
+		t.Errorf("locks left behind: %v", left)
+	}
+}
+
 func createFirstSchema(t *testing.T, conn driver.Conn, db string) {
 	t.Helper()
 	ddl, err := os.ReadFile("testdata/ddl-757ff83.sql")
