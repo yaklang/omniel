@@ -267,7 +267,15 @@ func (a *Agent) renewIfDue(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.id.store(key, resp.Cert)
+	if err := a.id.store(key, resp.Cert); err != nil {
+		return err
+	}
+	// An open connection keeps the certificate of its handshake, so the new
+	// one needs new connections.
+	old := a.client
+	a.client = a.mtlsClient()
+	old.CloseIdleConnections()
+	return nil
 }
 
 func (a *Agent) pool() *x509.CertPool {
