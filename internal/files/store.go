@@ -217,9 +217,9 @@ func (s *Store) finalFlush() error {
 	for attempt := 1; attempt < 3 && err != nil && ctx.Err() == nil; attempt++ {
 		select {
 		case <-time.After(time.Duration(attempt) * time.Second):
+			err = s.flush(ctx)
 		case <-ctx.Done():
 		}
-		err = s.flush(ctx)
 	}
 	if err == nil {
 		return nil
