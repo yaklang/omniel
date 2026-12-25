@@ -3,6 +3,7 @@ package detect
 import (
 	"encoding/hex"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -89,6 +90,7 @@ func expect(t *testing.T, name string, got []*Alert, sid uint64, detail string) 
 }
 
 func TestCleartextCredentials(t *testing.T) {
+	longTag := strings.Repeat("a", 70)
 	for _, c := range []struct {
 		name   string
 		port   uint16
@@ -100,6 +102,13 @@ func TestCleartextCredentials(t *testing.T) {
 		{"imap", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 LOGIN bob secret\r\n"}, {1, "a1 OK done\r\n"}}, "imap LOGIN"},
 		{"smtp", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250-x\r\n250 AUTH PLAIN LOGIN\r\n"}, {0, "AUTH PLAIN AGJvYgBzZWNyZXQ=\r\n"}, {1, "235 ok\r\n"}}, "smtp AUTH PLAIN"},
 		{"http", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nauthorization: Basic Ym9iOnNlY3JldA==\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, "http basic auth"},
+		{"http no space", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization:Basic Ym9iOnNlY3JldA==\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, "http basic auth"},
+		{"http two spaces", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization:  Basic Ym9iOnNlY3JldA==\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, "http basic auth"},
+		{"http tabs", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization:\tBasic\tYm9iOnNlY3JldA==\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, "http basic auth"},
+		{"http proxy no space", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nProxy-Authorization:Basic Ym9iOnNlY3JldA==\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, "http basic auth"},
+		{"http other scheme", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Basically x\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, ""},
+		{"imap long tag", 143, []msg{{1, "* OK hi\r\n"}, {0, longTag + " LOGIN bob secret\r\n"}, {1, longTag + " OK done\r\n"}}, "imap LOGIN"},
+		{"imap long tag authenticate", 143, []msg{{1, "* OK hi\r\n"}, {0, longTag + " AUTHENTICATE PLAIN\r\n"}, {1, "+ \r\n"}}, "imap AUTHENTICATE PLAIN"},
 		{"http bearer", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer x\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, ""},
 	} {
 		got := run(sessionEvents(t, c.port, c.msgs...)...)

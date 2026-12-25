@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/yaklang/omniel/internal/pipeline"
 )
@@ -163,15 +164,18 @@ func cleartextCredentials(e *Event) (string, bool) {
 	if e.Protocol == "http" {
 		head, _, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
 		for _, line := range bytes.Split(head, []byte("\r\n")) {
-			for _, h := range []string{"authorization: basic ", "proxy-authorization: basic "} {
-				if len(line) >= len(h) && bytes.EqualFold(line[:len(h)], []byte(h)) {
-					return "http basic auth", true
-				}
+			name, value, _ := bytes.Cut(line, []byte(":"))
+			if !bytes.EqualFold(name, []byte("authorization")) && !bytes.EqualFold(name, []byte("proxy-authorization")) {
+				continue
+			}
+			value = bytes.TrimLeft(value, " \t")
+			if i := bytes.IndexAny(value, " \t"); i >= 0 && bytes.EqualFold(value[:i], []byte("basic")) {
+				return "http basic auth", true
 			}
 		}
 		return "", false
 	}
-	words := strings.Fields(strings.ToUpper(string(raw[:min(len(raw), 64)])))
+	words := upperWords(raw, 3)
 	switch {
 	case len(words) >= 2 && words[0] == "PASS" && (e.Protocol == "ftp" || e.Protocol == "pop3"):
 		return e.Protocol + " PASS", true
@@ -183,6 +187,20 @@ func cleartextCredentials(e *Event) (string, bool) {
 		return "imap AUTHENTICATE " + words[2], true
 	}
 	return "", false
+}
+
+// upperWords returns the first n words of raw in upper case.
+func upperWords(raw []byte, n int) []string {
+	var words []string
+	for raw = bytes.TrimSpace(raw); len(raw) > 0 && len(words) < n; raw = bytes.TrimSpace(raw) {
+		end := bytes.IndexFunc(raw, unicode.IsSpace)
+		if end < 0 {
+			end = len(raw)
+		}
+		words = append(words, string(bytes.ToUpper(raw[:end])))
+		raw = raw[end:]
+	}
+	return words
 }
 
 var (
