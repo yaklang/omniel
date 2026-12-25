@@ -211,6 +211,32 @@ func TestConcurrent(t *testing.T) {
 	must(t, s.Close())
 }
 
+// A PCAP that ends within its file header holds no packets. It is dropped
+// and the other blocks stay available.
+func TestRecoveryPartialHeader(t *testing.T) {
+	for _, size := range []int{0, 1, fileHeader - 1} {
+		cfg := Config{t.TempDir(), 1, time.Second, 1024, 4096}
+		s := openStore(t, cfg)
+		d := frame(64, false)
+		must(t, s.WritePacket(0, info(1, len(d)), eth, d))
+		must(t, s.Close())
+		header, err := os.ReadFile(s.blocks[0].path)
+		must(t, err)
+		partial := filepath.Join(cfg.Dir, blockName(2))
+		must(t, os.WriteFile(partial, header[:size], 0600))
+		s, err = Open(cfg)
+		if err != nil {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+		if _, err := os.Stat(partial); !os.IsNotExist(err) {
+			t.Fatalf("%d bytes: file kept: %v", size, err)
+		}
+		must(t, s.WritePacket(0, info(2, len(d)), eth, d))
+		must(t, s.Close())
+		exported(t, openStore(t, cfg), Query{Tuple: &flow}, 1, 2)
+	}
+}
+
 func TestErrors(t *testing.T) {
 	s := openStore(t, Config{t.TempDir(), 1, time.Second, 1024, 4096})
 	for _, q := range []Query{{}, {CommunityID: "1:bad"}, {CommunityID: flowID + flowID}, {Tuple: &flow, CommunityID: flowID}, {Tuple: &flow, StartNs: 3, EndNs: 2}} {

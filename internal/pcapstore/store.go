@@ -80,7 +80,8 @@ type writer struct {
 	spare     []byte
 }
 
-// Open restores sealed indexes and rebuilds missing ones from the PCAPs.
+// Open restores sealed indexes and rebuilds missing ones from the PCAPs. It
+// removes PCAPs whose file header is incomplete.
 func Open(cfg Config) (*Store, error) {
 	if cfg.Dir == "" || cfg.Cores <= 0 || cfg.BlockDuration <= 0 ||
 		cfg.BlockBytes < fileHeader+indexHeader+recordHeader+entrySize ||
@@ -100,7 +101,18 @@ func Open(cfg Config) (*Store, error) {
 		if _, err := fmt.Sscanf(f.Name(), "omniel-%020d.pcap", &seq); err != nil || f.Name() != blockName(seq) || !f.Type().IsRegular() {
 			continue
 		}
-		b, err := restore(filepath.Join(cfg.Dir, f.Name()), cfg.BlockBytes)
+		path := filepath.Join(cfg.Dir, f.Name())
+		info, err := f.Info()
+		if err != nil {
+			return nil, err
+		}
+		if info.Size() < fileHeader { // interrupted creation, holds no packets
+			if err := (&block{path: path}).remove(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		b, err := restore(path, cfg.BlockBytes)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.Name(), err)
 		}
