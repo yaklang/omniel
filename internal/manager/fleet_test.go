@@ -70,12 +70,27 @@ func TestFleetFlowProbe(t *testing.T) {
 	if len(list.Items) != 2 || list.Items[0].Probe != "west" || list.Items[1].Probe != "east" {
 		t.Fatalf("flows %+v", list.Items)
 	}
-	for path, want := range map[string]string{"/detail?community_id=same&probe=east": "east", "/same": "west"} {
-		var detail api.FlowDetail
-		get(path, &detail)
-		if detail.Flow.Probe != want || len(detail.Alerts) != 1 || detail.Alerts[0].Detail != want ||
-			len(detail.Protocols) != 1 || detail.Protocols[0].Fields["query"] != want {
-			t.Fatalf("%s: %+v", path, detail)
+	details := func() {
+		t.Helper()
+		for path, want := range map[string]string{"/detail?community_id=same&probe=east": "east", "/same": "west"} {
+			var detail api.FlowDetail
+			get(path, &detail)
+			if detail.Flow.Probe != want || len(detail.Alerts) != 1 || detail.Alerts[0].Detail != want ||
+				len(detail.Protocols) != 1 || detail.Protocols[0].Fields["query"] != want {
+				t.Fatalf("%s: %+v", path, detail)
+			}
 		}
 	}
+	details()
+
+	// Probes of a release without the encapsulation column.
+	for _, probe := range []string{"east", "west"} {
+		for _, table := range []string{"dns", "alerts"} {
+			exec("ALTER TABLE " + f.database(probe) + "." + table + " DROP COLUMN encapsulation")
+		}
+	}
+	if err := f.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	details()
 }

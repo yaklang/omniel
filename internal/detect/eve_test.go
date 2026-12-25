@@ -60,6 +60,10 @@ func TestParseEve(t *testing.T) {
 			t.Errorf("community id %s, suricata %s", id, a.CommunityID)
 		}
 	}
+	tagged, err := ParseEve([]byte(`{"event_type":"alert","timestamp":"2023-07-10T22:39:50.753113+0000","vlan":[10,20],"alert":{}}`))
+	if err != nil || tagged.Encapsulation != "/vlan:10/vlan:20" || got[0].Encapsulation != "" {
+		t.Errorf("vlan alert: %+v %v", tagged, err)
+	}
 	if _, err := ParseEve([]byte(`{"event_type":"alert","timestamp":"bad"}`)); err == nil {
 		t.Error("bad timestamp accepted")
 	}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/shark"
+	"github.com/yaklang/shark/pcaputil"
 )
 
 // Mapper turns one worker core's events into rows. Requests wait for their
@@ -39,9 +40,10 @@ type rateWindow struct {
 }
 
 type openKey struct {
-	table string
-	cid   string
-	id    uint64
+	table  string
+	domain pcaputil.CaptureDomain // the same tuple in another VLAN or tunnel is another connection
+	cid    string
+	id     uint64
 }
 
 type openRow struct {
@@ -159,7 +161,7 @@ func (c *msg) endpoints() {
 		CommunityID: pipeline.CommunityID(c.e.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port()),
 		SrcIP:       src.Addr(), SrcPort: src.Port(),
 		DstIP: dst.Addr(), DstPort: dst.Port(),
-		Transport: c.e.Transport,
+		Transport: c.e.Transport, Encapsulation: pipeline.Encapsulation(c.e),
 	}
 }
 
@@ -203,7 +205,7 @@ func (c *msg) client() Meta {
 // take removes and returns the open row of this connection with the given
 // table and id.
 func (c *msg) take(table string, id uint64) Row {
-	k := openKey{table, c.meta.CommunityID, id}
+	k := openKey{table, c.e.Domain, c.meta.CommunityID, id}
 	o, ok := c.m.open[k]
 	if !ok {
 		return nil
@@ -219,7 +221,7 @@ func (c *msg) keep(id uint64, r Row) {
 		c.m.emit(r)
 		return
 	}
-	c.m.open[openKey{r.Table(), c.meta.CommunityID, id}] = openRow{r, c.ts}
+	c.m.open[openKey{r.Table(), c.e.Domain, c.meta.CommunityID, id}] = openRow{r, c.ts}
 }
 
 func (c *msg) emit(r Row) { c.m.emit(r) }

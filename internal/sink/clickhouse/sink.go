@@ -184,6 +184,7 @@ func (s *Sink) WriteAlert(a *detect.Alert) error {
 		Meta: schema.Meta{
 			TS: time.Unix(0, a.TsNs).UTC(), CommunityID: a.CommunityID, Transport: a.Transport,
 			SrcIP: addr(a.SrcIP), SrcPort: a.SrcPort, DstIP: addr(a.DstIP), DstPort: a.DstPort,
+			Encapsulation: a.Encapsulation,
 		},
 		Source: a.Source, Type: a.Type, SignatureID: a.SignatureID, Signature: a.Signature,
 		Category: a.Category, Severity: a.Severity, AppProto: a.AppProto, Action: a.Action, Detail: a.Detail,

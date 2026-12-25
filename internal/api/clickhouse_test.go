@@ -137,6 +137,48 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 	}
 }
 
+// Flows with the same Community ID in different VLANs only show their own
+// protocol logs and alerts. Rows without a recorded encapsulation, such as
+// those of earlier releases, belong to either.
+func TestFlowDetailKeepsVLANsApart(t *testing.T) {
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_api_vlan"
+	conn, err := ch.Open(&ch.Options{Addr: []string{native}})
+	must(t, err)
+	t.Cleanup(func() {
+		conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+		conn.Close()
+	})
+	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: db})
+	must(t, err)
+	must(t, sink.Close())
+	for i, encap := range []string{"", "/", "/vlan:10", "/vlan:20/vlan:10", "/vlan:100"} {
+		must(t, conn.Exec(ctx, "INSERT INTO "+db+".dns (ts, community_id, query, encapsulation) VALUES (?, '1:x', ?, ?)", time.Unix(int64(1700000000+i), 0), encap, encap))
+		must(t, conn.Exec(ctx, "INSERT INTO "+db+".alerts (ts, community_id, detail, encapsulation) VALUES (?, '1:x', ?, ?)", time.Unix(int64(1700000000+i), 0), encap, encap))
+	}
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: endpoint, Schema: ClickHouseSchema{Database: db}})
+	must(t, err)
+	for i, c := range []struct {
+		vlan  uint16
+		encap string
+	}{{0, "/"}, {10, "/vlan:10"}, {20, "/vlan:20/vlan:10"}} {
+		must(t, conn.Exec(ctx, "INSERT INTO "+db+".conn (ts, community_id, vlan) VALUES (?, '1:x', ?)", time.Unix(int64(1700000000+i), 0), c.vlan))
+		d, err := store.GetFlow(ctx, "1:x") // the latest flow
+		must(t, err)
+		if d.Flow.VLAN != c.vlan || len(d.Protocols) != 2 || d.Protocols[0].Fields["query"] != c.encap || d.Protocols[1].Fields["query"] != "" ||
+			d.Flow.AlertCount != 2 || len(d.Alerts) != 2 || d.Alerts[0].Detail != c.encap || d.Alerts[1].Detail != "" {
+			t.Errorf("vlan %d: %+v", c.vlan, d)
+		}
+	}
+	if all, err := store.QueryProtocols(ctx, ProtocolFilter{CommunityID: "1:x", Page: 1, PageSize: 10}); err != nil || all.Total != 5 {
+		t.Errorf("search by community id %+v %v", all, err)
+	}
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

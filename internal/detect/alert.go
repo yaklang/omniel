@@ -41,6 +41,9 @@ type Alert struct {
 	AppProto    string `json:"app_proto,omitempty"`
 	Action      string `json:"action,omitempty"` // Suricata alert action
 	Detail      string `json:"detail,omitempty"` // rule evidence or anomaly layer and code
+	// Encapsulation is that of the event or flow (see package pipeline),
+	// empty when not known. Notifications do not carry it.
+	Encapsulation string `json:"-"`
 }
 
 // AlertSink stores alerts. It is called from capture cores and the eve

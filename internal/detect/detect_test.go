@@ -204,6 +204,7 @@ func TestSMBLateral(t *testing.T) {
 func TestEngineAlertFields(t *testing.T) {
 	e := smb2Create(false, "PSEXESVC")
 	e.Timestamp = time.Unix(1700000000, 123)
+	e.Domain.Encapsulation = "/vlan:10"
 	got := run(e)
 	if len(got) != 1 {
 		t.Fatalf("got %d alerts", len(got))
@@ -211,7 +212,7 @@ func TestEngineAlertFields(t *testing.T) {
 	a := got[0]
 	want := Alert{TsNs: 1700000000_000000123, CommunityID: a.CommunityID, Source: SourceRule, Type: TypeAlert, SignatureID: 9100005,
 		Signature: "OMNIEL SMB PsExec-style service pipe opened", Category: "Lateral movement", Severity: SeverityHigh,
-		Transport: "tcp", SrcIP: "172.16.66.1", SrcPort: 52445, DstIP: "172.16.66.36", DstPort: 445, AppProto: "smb2", Detail: "pipe=PSEXESVC"}
+		Transport: "tcp", SrcIP: "172.16.66.1", SrcPort: 52445, DstIP: "172.16.66.36", DstPort: 445, AppProto: "smb2", Detail: "pipe=PSEXESVC", Encapsulation: "/vlan:10"}
 	if *a != want || a.CommunityID == "" {
 		t.Errorf("got %+v", *a)
 	}
@@ -221,12 +222,12 @@ func TestLargeUpload(t *testing.T) {
 	sink := &alerts{}
 	g := NewEngine(sink, BuiltinRules())
 	flow := func(src, dst string, up uint64) *pipeline.FlowRecord {
-		return &pipeline.FlowRecord{CommunityID: "1:x", Transport: "tcp", SrcIP: src, DstIP: dst, SrcPort: 50000, DstPort: 443, LastSeenNs: 42, Bytes: [2]uint64{up, 10}}
+		return &pipeline.FlowRecord{CommunityID: "1:x", Transport: "tcp", SrcIP: src, DstIP: dst, SrcPort: 50000, DstPort: 443, VLAN: 10, LastSeenNs: 42, Bytes: [2]uint64{up, 10}}
 	}
 	g.WriteFlow(0, flow("10.0.0.1", "8.8.8.8", 2<<30))
 	g.WriteFlow(0, flow("10.0.0.1", "10.0.0.2", 2<<30))
 	g.WriteFlow(0, flow("10.0.0.1", "8.8.8.8", 1<<20))
-	if len(sink.list) != 1 || sink.list[0].SignatureID != 9100008 || sink.list[0].CommunityID != "1:x" || sink.list[0].TsNs != 42 {
+	if len(sink.list) != 1 || sink.list[0].SignatureID != 9100008 || sink.list[0].CommunityID != "1:x" || sink.list[0].TsNs != 42 || sink.list[0].Encapsulation != "/vlan:10" {
 		t.Fatalf("got %d alerts: %+v", len(sink.list), sink.list)
 	}
 }

@@ -22,6 +22,9 @@ type Meta struct {
 	DstIP       netip.Addr `ch:"dst_ip"`
 	DstPort     uint16     `ch:"dst_port"`
 	Transport   string     `ch:"transport" type:"LowCardinality(String)"`
+	// Encapsulation is pipeline.Encapsulation of the message; empty when
+	// not known.
+	Encapsulation string `ch:"encapsulation" type:"LowCardinality(String)"`
 }
 
 // Row is one normalized log record.

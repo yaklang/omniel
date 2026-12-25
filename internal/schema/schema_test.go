@@ -173,6 +173,41 @@ func TestModbusPairsByRole(t *testing.T) {
 	}
 }
 
+func TestDomainsWithTheSameTuplePairSeparately(t *testing.T) {
+	for _, domains := range [][2]string{
+		{"/vlan:10", "/vlan:20"},
+		{"/vxlan:192.0.2.1~192.0.2.2:100", "/vxlan:192.0.2.1~192.0.2.2:200"},
+		{"", "/vlan:20"},
+	} {
+		m, rows := collect()
+		send := func(domain, role string, at time.Duration, function int) {
+			e := session("modbus", at, map[string]any{"Role": role, "Transaction ID": 1, "Unit ID": 1, "Function Code": function})
+			if role == "response" {
+				e.Source, e.Destination, e.Direction = e.Destination, e.Source, 1
+			}
+			e.Domain.Encapsulation = domain
+			m.Event(e)
+		}
+		send(domains[0], "request", 0, 3)
+		send(domains[1], "request", time.Millisecond, 6)
+		send(domains[0], "response", 2*time.Millisecond, 3)
+		send(domains[1], "response", 3*time.Millisecond, 6)
+		if len(*rows) != 2 {
+			t.Fatalf("%q: got %d rows, want 2", domains, len(*rows))
+		}
+		for i, function := range []uint8{3, 6} {
+			r := (*rows)[i].(*Modbus)
+			want := domains[i]
+			if want == "" {
+				want = "/"
+			}
+			if r.Func != function || !r.Answered || r.Encapsulation != want {
+				t.Errorf("%q: row %d = %+v", domains, i, r)
+			}
+		}
+	}
+}
+
 func TestICSFromSession(t *testing.T) {
 	m, rows := collect()
 	m.Event(session("dnp3", 0, map[string]any{
