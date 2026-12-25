@@ -2,8 +2,10 @@ package capture
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,13 @@ func TestCompileBPF(t *testing.T) {
 	}
 	if _, err := compileBPF(layers.LinkTypeEthernet, "udp portt 53"); err == nil {
 		t.Fatal("bad expression compiled")
+	}
+	terms := make([]string, 2100)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("ether[%d] = 1", i)
+	}
+	if f, err := compileBPF(layers.LinkTypeEthernet, strings.Join(terms, " or ")); err == nil {
+		t.Fatalf("filter of %d instructions accepted", len(f))
 	}
 }
 

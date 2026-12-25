@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -274,14 +275,30 @@ func (b ByteSize) String() string {
 	return "0"
 }
 
+var (
+	hostName = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\.?$`)
+	numeric  = regexp.MustCompile(`^[0-9.]+$`)
+)
+
 // checkListen checks the form of a listen address without resolving the host.
 func checkListen(hostport string) error {
-	_, port, err := net.SplitHostPort(hostport)
+	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
 		return err
 	}
-	_, err = net.LookupPort("tcp", port)
-	return err
+	if _, err := net.LookupPort("tcp", port); err != nil {
+		return err
+	}
+	if host == "" {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if hostport[0] == '[' || len(host) > 253 || numeric.MatchString(host) || !hostName.MatchString(host) {
+		return fmt.Errorf("invalid host %q", host)
+	}
+	return nil
 }
 
 func isLoopback(hostport string) bool {

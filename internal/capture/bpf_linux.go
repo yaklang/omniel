@@ -24,6 +24,9 @@ func compileBPF(link layers.LinkType, expr string) ([]unix.SockFilter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("BPF %q: %w", expr, err)
 	}
+	if len(ins) > unix.BPF_MAXINSNS {
+		return nil, fmt.Errorf("BPF filter has %d instructions, the kernel accepts %d", len(ins), unix.BPF_MAXINSNS)
+	}
 	out := make([]unix.SockFilter, len(ins))
 	for i, in := range ins {
 		out[i] = unix.SockFilter{Code: in.Code, Jt: in.Jt, Jf: in.Jf, K: in.K}

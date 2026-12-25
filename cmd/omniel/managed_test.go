@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -41,10 +42,18 @@ func TestManagedOverlay(t *testing.T) {
 func TestListenAddresses(t *testing.T) {
 	c := defaultConfig()
 	c.Capture.Interface = "eth1"
-	for _, addr := range []string{":8080", "0.0.0.0:0", "[::1]:8080", "localhost:http"} {
+	for _, addr := range []string{":8080", "0.0.0.0:0", "[::1]:8080", "[fe80::1%eth0]:8080", "localhost:http",
+		"probe-1.example.org.:8080", "my_host:8080", "10-0-0-1:8080"} {
 		c.API.Listen = addr
 		if err := c.validate(); err != nil {
 			t.Errorf("%q: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"*:8080", " 127.0.0.1:8080", "127.0.0.1 :8080", "bad host:8080", "foo/bar:8080", "a\x00b:8080",
+		"999.999.999.999:8080", "127.1:8080", "[not-an-ip]:8080", "[::g]:8080", "a..b:8080", ".:8080", "-a:8080", "a-:8080",
+		strings.Repeat("a", 64) + ":8080", strings.Repeat("a.", 127) + "a:8080"} {
+		if _, err := overlay(c, agent.ManagedConfig{YAML: fmt.Sprintf("api:\n  listen: %q\n", addr)}); err == nil || !strings.Contains(err.Error(), "api.listen") {
+			t.Errorf("%q: overlay returned %v", addr, err)
 		}
 	}
 }
