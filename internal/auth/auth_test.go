@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -408,6 +409,100 @@ func TestUserChangesTakeEffect(t *testing.T) {
 		t.Fatalf("after logout: %d", code)
 	}
 	e.mustLogin("admin", "new-admin-password")
+}
+
+// duringPasswordCheck runs fn while the given requests, started by it, wait
+// to verify a password they have looked up already.
+func duringPasswordCheck(fn func(), requests ...func()) {
+	for range cap(hashSlots) {
+		hashSlots <- struct{}{}
+	}
+	var wg sync.WaitGroup
+	for _, req := range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req()
+		}()
+	}
+	time.Sleep(20 * time.Millisecond) // let them reach the wait
+	fn()
+	for range cap(hashSlots) {
+		<-hashSlots
+	}
+	wg.Wait()
+}
+
+func TestPasswordResetEndsConcurrentLogin(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	e.addUser(admin, "vic", RoleViewer)
+	pw := "vic-password-1"
+	for round := range 30 {
+		next := fmt.Sprintf("reset-password-%d", round)
+		var cookie string
+		var code, reset int
+		duringPasswordCheck(func() {
+			reset = e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": next}).Code
+		}, func() { cookie, code = e.login("vic", pw) })
+		if reset != http.StatusOK || code != http.StatusUnauthorized || cookie != "" {
+			t.Fatalf("round %d: reset %d, login with the replaced password %d", round, reset, code)
+		}
+		for id, s := range e.s.sessions.m {
+			if s.user == "vic" {
+				t.Fatalf("round %d: session %s left", round, id)
+			}
+		}
+		e.mustLogin("vic", next)
+		pw = next
+	}
+}
+
+func TestPasswordChangeKeepsConcurrentReset(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	vic := e.addUser(admin, "vic", RoleViewer)
+	pw := "vic-password-1"
+	for round := range 30 {
+		next := fmt.Sprintf("reset-password-%d", round)
+		var change, reset int
+		duringPasswordCheck(func() {
+			reset = e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": next}).Code
+		}, func() {
+			change = e.do("POST", "/api/v1/auth/password", vic, map[string]string{"current": pw, "new": "own-password-1"}).Code
+		})
+		if reset != http.StatusOK || change != http.StatusConflict {
+			t.Fatalf("round %d: reset %d, change %d", round, reset, change)
+		}
+		vic = e.mustLogin("vic", next)
+		pw = next
+	}
+}
+
+func TestConcurrentPasswordChangesApplyOnce(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	vic := e.addUser(admin, "vic", RoleViewer)
+	pw := "vic-password-1"
+	for round := range 30 {
+		var codes [2]int
+		next := [2]string{fmt.Sprintf("first-password-%d", round), fmt.Sprintf("second-password-%d", round)}
+		change := func(i int) func() {
+			return func() {
+				codes[i] = e.do("POST", "/api/v1/auth/password", vic, map[string]string{"current": pw, "new": next[i]}).Code
+			}
+		}
+		duringPasswordCheck(func() {}, change(0), change(1))
+		won := 0
+		if codes[1] == http.StatusNoContent {
+			won = 1
+		}
+		if codes[won] != http.StatusNoContent || codes[1-won] == http.StatusNoContent {
+			t.Fatalf("round %d: %v", round, codes)
+		}
+		pw = next[won]
+		vic = e.mustLogin("vic", pw)
+	}
 }
 
 func TestAPITokens(t *testing.T) {

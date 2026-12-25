@@ -183,6 +183,14 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.now()
 	id, exp := s.sessions.create(u.Name, now)
+	// A change saved while the password was checked may have dropped the
+	// user's sessions before this one existed.
+	if cur, ok := s.users.get(u.Name); !ok || cur.Password != u.Password {
+		s.sessions.delete(id)
+		s.record(r, principal{user: u.Name}, actionLoginFailed, actionLogin, "", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, errBadCredentials.Error())
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: id, Path: "/", Expires: exp, MaxAge: int(exp.Sub(now).Seconds()),
 		HttpOnly: true, Secure: s.secure(r), SameSite: http.SameSiteStrictMode,
@@ -255,13 +263,17 @@ func (s *Service) handlePassword(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, status := s.checkCredentials(w, r, p.user, req.Current, actionPassword); status != http.StatusOK {
+	checked, status := s.checkCredentials(w, r, p.user, req.Current, actionPassword)
+	if status != http.StatusOK {
 		return
 	}
 	err := s.users.update(func(users map[string]*userRecord) error {
 		u, ok := users[p.user]
 		if !ok {
 			return errNotFound
+		}
+		if u.Password != checked.Password {
+			return errPasswordChanged
 		}
 		u.Password = hashPassword(req.New)
 		return nil
@@ -500,7 +512,7 @@ func (s *Service) writeUpdateError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, errExists), errors.Is(err, errLastAdmin):
+	case errors.Is(err, errExists), errors.Is(err, errLastAdmin), errors.Is(err, errPasswordChanged):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())

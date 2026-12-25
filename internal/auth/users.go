@@ -16,9 +16,10 @@ import (
 )
 
 var (
-	errNotFound  = errors.New("not found")
-	errExists    = errors.New("user already exists")
-	errLastAdmin = errors.New("at least one enabled admin must remain")
+	errNotFound        = errors.New("not found")
+	errExists          = errors.New("user already exists")
+	errLastAdmin       = errors.New("at least one enabled admin must remain")
+	errPasswordChanged = errors.New("password was changed by another request")
 )
 
 type userRecord struct {
