@@ -411,6 +411,31 @@ func TestUserChangesTakeEffect(t *testing.T) {
 	e.mustLogin("admin", "new-admin-password")
 }
 
+// Disabling an account ends all its sessions, also the one used to do it.
+func TestSelfDisableEndsSession(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	bob := e.addUser(admin, "bob", RoleAdmin)
+	if w := e.do("PATCH", "/api/v1/auth/users/admin", admin, map[string]any{"disabled": true}); w.Code != http.StatusOK {
+		t.Fatalf("disable: %d %s", w.Code, w.Body)
+	}
+	if w := e.do("PATCH", "/api/v1/auth/users/admin", bob, map[string]any{"disabled": false}); w.Code != http.StatusOK {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	if code := e.do("GET", "/api/v1/auth/me", admin, nil).Code; code != http.StatusUnauthorized {
+		t.Fatalf("session from before the account was disabled: %d", code)
+	}
+
+	// Resetting one's own password keeps the current session.
+	admin = e.mustLogin("admin", adminPW)
+	if w := e.do("PATCH", "/api/v1/auth/users/admin", admin, map[string]any{"password": "new-admin-password"}); w.Code != http.StatusOK {
+		t.Fatalf("password: %d %s", w.Code, w.Body)
+	}
+	if code := e.do("GET", "/api/v1/auth/me", admin, nil).Code; code != http.StatusOK {
+		t.Fatalf("own session after password reset: %d", code)
+	}
+}
+
 // duringPasswordCheck runs fn while the given requests, started by it, wait
 // to verify a password they have looked up already.
 func duringPasswordCheck(fn func(), requests ...func()) {
