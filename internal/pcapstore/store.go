@@ -5,11 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gopacket/gopacket"
@@ -38,6 +41,7 @@ type Store struct {
 	cfg      Config
 	cores    []*writer
 	closed   atomic.Bool
+	closing  sync.Once
 	mu       sync.Mutex // ring membership only
 	blocks   []*block   // oldest creation first
 	seq      uint64
@@ -61,9 +65,14 @@ type batch struct {
 	used  atomic.Uint32
 }
 
+type blockFile interface {
+	io.WriterAt
+	io.Closer
+}
+
 type writer struct {
 	*block
-	file      *os.File
+	file      blockFile
 	remaining int64
 	offset    uint32
 	current   atomic.Pointer[batch]
@@ -108,6 +117,8 @@ func blockName(n uint64) string { return fmt.Sprintf("omniel-%020d.pcap", n) }
 
 // WritePacket is serial per core, as required by pipeline.PacketSink.
 // Appends and batch flushes use no mutex. Only block rotation coordinates cores.
+// A full disk evicts the oldest blocks like a full ring does. A block that
+// cannot be written for another reason is rotated out.
 func (s *Store) WritePacket(core int, ci gopacket.CaptureInfo, link layers.LinkType, data []byte) error {
 	if s.closed.Load() {
 		return os.ErrClosed
@@ -126,18 +137,24 @@ func (s *Store) WritePacket(core int, ci gopacket.CaptureInfo, link layers.LinkT
 		w := s.cores[core]
 		if w != nil && !w.retired.Load() && w.remaining >= cost && w.link == link && ts >= w.start && ts <= w.end {
 			err := w.append(ci, data)
-			if !w.retired.Load() {
-				return err
+			for s.reclaim(err, w.block) {
+				err = w.append(ci, data)
+			}
+			if err == nil && !w.retired.Load() {
+				return nil
 			}
 		}
 		if w != nil {
 			s.cores[core] = nil
-			if err := w.seal(); err != nil {
+			if err := s.seal(w); err != nil {
 				return err
 			}
 		}
-		var err error
-		s.cores[core], err = s.create(ts, link, w)
+		next, err := s.create(ts, link, w)
+		for s.reclaim(err, nil) {
+			next, err = s.create(ts, link, w)
+		}
+		s.cores[core] = next
 		if err != nil {
 			return err
 		}
@@ -206,14 +223,32 @@ func (s *Store) create(ts int64, link layers.LinkType, w *writer) (*writer, erro
 // An idle core cannot pin an old block indefinitely.
 func (s *Store) trim(extra int) error {
 	for int64(len(s.blocks)+extra) > s.cfg.MaxBytes/s.cfg.BlockBytes {
-		b := s.blocks[0]
-		if err := b.remove(); err != nil {
+		if err := s.evict(0); err != nil {
 			return err
 		}
-		s.blocks[0] = nil
-		s.blocks = s.blocks[1:]
 	}
 	return nil
+}
+
+// evict runs under s.mu.
+func (s *Store) evict(i int) error {
+	if err := s.blocks[i].remove(); err != nil {
+		return err
+	}
+	s.blocks = slices.Delete(s.blocks, i, i+1)
+	return nil
+}
+
+// reclaim evicts the oldest block other than keep if err means the disk is
+// full. It reports whether the failed write is worth another try.
+func (s *Store) reclaim(err error, keep *block) bool {
+	if !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.blocks, func(b *block) bool { return b != keep })
+	return i >= 0 && s.evict(i) == nil
 }
 
 func (b *block) remove() error {
@@ -266,18 +301,30 @@ func (w *writer) flush(next int) error {
 	return nil
 }
 
+func (s *Store) seal(w *writer) error {
+	err := w.seal()
+	for s.reclaim(err, w.block) {
+		err = w.seal()
+	}
+	return err
+}
+
 // A block that fails to seal stays active, so exports keep reading its
-// index and unflushed tail from memory until it is evicted.
+// index and unflushed tail from memory until it is evicted. Its file stays
+// open: sealing can be tried again.
 func (w *writer) seal() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.retired.Load() {
 		return nil
 	}
-	if err := errors.Join(w.flush(0), w.file.Close()); err != nil {
+	if err := w.flush(0); err != nil {
 		return err
 	}
 	if err := w.save(w.current.Load().index); err != nil {
+		return err
+	}
+	if err := w.file.Close(); err != nil {
 		return err
 	}
 	w.active = nil
@@ -286,15 +333,14 @@ func (w *writer) seal() error {
 
 // Close seals all cores after capture has stopped. Export remains available.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closed.Swap(true) {
+	s.closing.Do(func() {
+		s.closed.Store(true)
 		for i, w := range s.cores {
 			if w != nil {
-				s.closeErr = errors.Join(s.closeErr, w.seal())
+				s.closeErr = errors.Join(s.closeErr, s.seal(w))
 				s.cores[i] = nil
 			}
 		}
-	}
+	})
 	return s.closeErr
 }

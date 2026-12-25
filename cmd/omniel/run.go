@@ -344,8 +344,14 @@ func (n *node) sampleStats(ctx context.Context, stats *liveStats) {
 // close flushes the sinks and the PCAP store. Capture must have stopped.
 func (n *node) close() error {
 	var errs []error
-	// Files alert through the ClickHouse sink: close them first.
-	errs = append(errs, n.files.close())
+	// Sealing the PCAP blocks does not wait for ClickHouse.
+	if n.pcaps != nil {
+		errs = append(errs, n.pcaps.Close())
+	}
+	// Files alert through the ClickHouse sink: finish them first.
+	if n.files != nil {
+		errs = append(errs, n.files.recorder.Close())
+	}
 	if n.events != nil {
 		slog.Info("flushing logs to ClickHouse")
 		errs = append(errs, n.events.Close())
@@ -357,8 +363,8 @@ func (n *node) close() error {
 		st := n.notifier.Stats()
 		slog.Info("notifier closed", "sent", st.Sent, "failed", st.Failed, "deduped", st.Deduped, "rate_limited", st.RateLimited, "dropped", st.Dropped)
 	}
-	if n.pcaps != nil {
-		errs = append(errs, n.pcaps.Close())
+	if n.files != nil {
+		errs = append(errs, n.files.store.Close())
 	}
 	if n.ln != nil {
 		n.ln.Close()
