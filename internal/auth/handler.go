@@ -196,12 +196,15 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 // it writes the response and audits it; action names the attempt.
 func (s *Service) checkCredentials(w http.ResponseWriter, r *http.Request, name, pw, action string) (userRecord, int) {
 	now, ip := s.now(), s.clientIP(r)
+	name = clip(name, maxNameLen) // a clipped name matches no user
 	// The address counter survives a success: a known password must not
 	// unlock guessing on other accounts.
 	attempts := []attempt{{"user:" + name, userMaxFails, true}, {"ip:" + ip, ipMaxFails, false}}
 	anon := principal{user: name}
 	if key, d := s.limiter.begin(attempts, now); d > 0 {
-		s.record(r, anon, actionLoginLocked, action, "locked "+strings.SplitN(key, ":", 2)[0], http.StatusTooManyRequests)
+		if s.limiter.firstRefusal(key, ip, now.Add(d), now) {
+			s.record(r, anon, actionLoginLocked, action, "locked "+strings.SplitN(key, ":", 2)[0], http.StatusTooManyRequests)
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "too many failed attempts, try again later")
 		return userRecord{}, http.StatusTooManyRequests

@@ -287,6 +287,59 @@ func TestLoginThrottlingCountsConcurrentAttempts(t *testing.T) {
 	}
 }
 
+func TestAuditBoundsNames(t *testing.T) {
+	e := newEnv(t)
+	long := strings.Repeat("a", 1000)
+	if _, code := e.login(long, "wrong-password"); code != http.StatusUnauthorized {
+		t.Fatalf("login: %d", code)
+	}
+	if ev := e.auditActions()[actionLoginFailed][0]; ev.User != long[:maxNameLen]+"…" {
+		t.Errorf("login user recorded with %d bytes", len(ev.User))
+	}
+	for key := range e.s.limiter.m {
+		if len(key) > 2*maxNameLen {
+			t.Errorf("limiter key of %d bytes", len(key))
+		}
+	}
+
+	admin := e.mustLogin("admin", adminPW)
+	viewer := e.addUser(admin, "vic", RoleViewer)
+	e.do("GET", "/api/v1/"+long, viewer, nil)
+	if ev := e.auditActions()[actionDenied][0]; ev.Target != ("/api/v1/" + long)[:auditFieldMax]+"…" {
+		t.Errorf("target recorded with %d bytes", len(ev.Target))
+	}
+}
+
+func TestLockoutAuditedOncePerAddress(t *testing.T) {
+	e := newEnv(t)
+	from := func(ip string) int {
+		r := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
+		r.RemoteAddr = ip + ":40000"
+		r.Header.Set(csrfHeader, "omniel")
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for lock := 1; lock <= 2; lock++ {
+		for range userMaxFails {
+			from("192.0.2.10")
+		}
+		e.clock = e.clock.Add(lockDuration / 2)
+		for range 3 {
+			for _, ip := range []string{"192.0.2.10", "192.0.2.11"} {
+				if code := from(ip); code != http.StatusTooManyRequests {
+					t.Fatalf("locked login: %d", code)
+				}
+			}
+		}
+		evs := e.auditActions()[actionLoginLocked]
+		if len(evs) != 2*lock || evs[0].IP != "192.0.2.11" || evs[1].IP != "192.0.2.10" {
+			t.Fatalf("lock %d: audit %+v", lock, evs)
+		}
+		e.clock = e.clock.Add(lockDuration/2 + time.Second)
+	}
+}
+
 func TestCSRFHeaderRequiredForCookies(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)

@@ -177,3 +177,16 @@ func (l *limiter) finish(attempts []attempt, failed bool, now time.Time) {
 	}
 	l.done.Broadcast()
 }
+
+// firstRefusal reports whether a lock of key ending at until refuses ip for
+// the first time, so that repeated attempts do not grow the audit log.
+func (l *limiter) firstRefusal(key, ip string, until, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.entry("refused:"+ip+" "+key, now)
+	if s.until.Equal(until) {
+		return false
+	}
+	s.until = until
+	return true
+}

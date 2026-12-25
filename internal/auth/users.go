@@ -65,6 +65,8 @@ type userFile struct {
 
 type tokenRef struct{ user, id string }
 
+const maxNameLen = 64
+
 var validName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 func loadUsers(path string) (*userFile, error) {
