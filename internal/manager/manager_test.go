@@ -24,6 +24,7 @@ type fakeNode struct {
 	applied []agent.ManagedConfig
 	pcap    []byte
 	err     error
+	query   pcapstore.Query // last one exported
 }
 
 func (f *fakeNode) Status(context.Context) agent.Heartbeat {
@@ -37,9 +38,10 @@ func (f *fakeNode) Apply(mc agent.ManagedConfig) ([]string, error) {
 	return []string{"capture.cores"}, nil
 }
 
-func (f *fakeNode) ExportPCAP(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+func (f *fakeNode) ExportPCAP(_ context.Context, dst io.Writer, q pcapstore.Query) error {
 	f.mu.Lock()
 	err := f.err
+	f.query = q
 	f.mu.Unlock()
 	if err != nil {
 		return err
@@ -158,10 +160,14 @@ func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
 
 	// PCAP retrieval goes through the long poll.
 	var buf bytes.Buffer
-	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x"}); err != nil || buf.String() != "pcap-bytes" {
+	var vlan uint16 = 10
+	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x", VLAN: &vlan}); err != nil || buf.String() != "pcap-bytes" {
 		t.Fatalf("export = %q, %v", buf.String(), err)
 	}
 	node.mu.Lock()
+	if q := node.query; q.CommunityID != "1:x" || q.VLAN == nil || *q.VLAN != vlan {
+		t.Errorf("probe got query %+v", q)
+	}
 	node.err = pcapstore.ErrEvicted
 	node.mu.Unlock()
 	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x"}); !errors.Is(err, pcapstore.ErrEvicted) {

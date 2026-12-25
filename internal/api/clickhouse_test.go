@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -97,6 +98,9 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 		t.Fatalf("missing flow: %v", err)
 	}
 
+	if past, err := store.QueryFlows(ctx, FlowFilter{Page: math.MaxInt, PageSize: 200}); err != nil || past.Total != 1 || len(past.Items) != 0 {
+		t.Fatalf("page past the end: %+v, %v", past, err)
+	}
 	protos, err := store.QueryProtocols(ctx, ProtocolFilter{Protocol: "tls", Query: "t13d3112h2", Page: 1, PageSize: 10})
 	if err != nil || protos.Total != 1 {
 		t.Fatalf("protocol search %+v %v", protos, err)

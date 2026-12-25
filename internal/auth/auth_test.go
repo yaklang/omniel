@@ -288,6 +288,57 @@ func TestLoginThrottlingCountsConcurrentAttempts(t *testing.T) {
 	}
 }
 
+func TestLimiterStaysBelowCap(t *testing.T) {
+	l, now := newLimiter(), time.Now()
+	fail := func(key string, n int) {
+		for range n {
+			a := []attempt{{key, userMaxFails, true}}
+			if k, _ := l.begin(a, now); k != "" {
+				t.Fatalf("%s is locked", k)
+			}
+			l.finish(a, true, now)
+		}
+	}
+	fail("user:locked", userMaxFails)
+	pending := []attempt{{"user:pending", userMaxFails, true}}
+	l.begin(pending, now)
+	for i := range limiterCap + 500 {
+		now = now.Add(time.Millisecond)
+		fail("user:"+strconv.Itoa(i), 1)
+		if len(l.m) > limiterCap {
+			t.Fatalf("%d entries, cap %d", len(l.m), limiterCap)
+		}
+	}
+	// The oldest failures made room, not the lock or the attempt under way.
+	if l.m["user:0"] != nil || l.m["user:"+strconv.Itoa(limiterCap+499)] == nil {
+		t.Error("newer failures evicted before older ones")
+	}
+	if key, _ := l.begin([]attempt{{"user:locked", userMaxFails, true}}, now); key == "" {
+		t.Error("lock evicted")
+	}
+	l.finish(pending, true, now)
+	if s := l.m["user:pending"]; s == nil || s.pending != 0 || s.fails != 1 {
+		t.Errorf("attempt under way: %+v", s)
+	}
+
+	// Refusal marks are bounded too and never displace a lock.
+	for i := range limiterCap + 500 {
+		l.firstRefusal("user:locked", strconv.Itoa(i), now.Add(time.Minute), now)
+	}
+	if len(l.m) > limiterCap || l.m["user:locked"] == nil {
+		t.Errorf("%d entries, lock kept: %v", len(l.m), l.m["user:locked"] != nil)
+	}
+	// With every key locked the oldest lock goes.
+	l, now = newLimiter(), time.Now()
+	for i := range limiterCap + 1 {
+		now = now.Add(time.Millisecond)
+		fail("user:"+strconv.Itoa(i), userMaxFails)
+	}
+	if len(l.m) != limiterCap || l.m["user:0"] != nil || l.m["user:1"] == nil {
+		t.Errorf("%d locked entries", len(l.m))
+	}
+}
+
 func TestAuditBoundsNames(t *testing.T) {
 	e := newEnv(t)
 	long := strings.Repeat("a", 1000)

@@ -45,7 +45,7 @@ func (m *Manager) Export(ctx context.Context, dst io.Writer, q pcapstore.Query) 
 	if cid == "" && q.Tuple != nil {
 		cid = q.Tuple.CommunityID()
 	}
-	probes, err := m.fleet.locate(ctx, cid, q.StartNs, q.EndNs)
+	probes, err := m.fleet.locate(ctx, cid, q)
 	if err != nil {
 		return err
 	}

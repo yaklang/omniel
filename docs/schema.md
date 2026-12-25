@@ -21,6 +21,8 @@ Suricata alerts without a `vlan` field, alerts on files and rows written
 before the column existed. Alerts on flows know the outermost VLAN only.
 The flow detail API returns the protocol logs and alerts whose outermost
 VLAN is the flow's or whose encapsulation is empty.
+`/api/v1/flows/pcap` takes the outermost VLAN as `vlan` (0: untagged);
+without it the packets of every VLAN are exported.
 
 - Request/response tables (http, dns, kerberos, ldap, mysql, modbus,
   dcerpc, postgresql): one row per transaction, `ts` and `src` are the

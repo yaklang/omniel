@@ -96,4 +96,10 @@ func TestStoreRoundTrip(t *testing.T) {
 	if w.Code != 400 {
 		t.Errorf("bad filter: %d", w.Code)
 	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/files?page=2305843009213693953&page_size=200", nil))
+	var past pageJSON
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &past) != nil || len(past.Items) != 0 || past.Total != 2 {
+		t.Errorf("page past the end: %d %s", w.Code, w.Body)
+	}
 }

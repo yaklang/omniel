@@ -77,6 +77,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		"?q=192.168":                {"192.168.1.5"},
 		"?q=6ES7":                   {"10.0.0.2"},
 		"?ics=1&page=2&page_size=1": {"10.0.0.2"},
+		"?page=2305843009213693953&page_size=200": nil,
 	} {
 		var got []string
 		for _, a := range handlerJSON[pageJSON](t, s.Store, "/api/v1/assets"+query).Items {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
@@ -42,7 +43,7 @@ func TestFleetFlowProbe(t *testing.T) {
 		if err := sink.Close(); err != nil {
 			t.Fatal(err)
 		}
-		exec(fmt.Sprintf("INSERT INTO %s.conn (ts, community_id) VALUES (%d, 'same')", name, 1700000000+i))
+		exec(fmt.Sprintf("INSERT INTO %s.conn (ts, community_id, vlan) VALUES (%d, 'same', %d)", name, 1700000000+i, 10*i))
 		exec(fmt.Sprintf("INSERT INTO %s.dns (community_id, query) VALUES ('same', '%s')", name, probe))
 		exec(fmt.Sprintf("INSERT INTO %s.alerts (community_id, detail) VALUES ('same', '%s')", name, probe))
 	}
@@ -63,6 +64,11 @@ func TestFleetFlowProbe(t *testing.T) {
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for want, vlan := range map[string]*uint16{"[west east]": nil, "[east]": new(uint16)} {
+		if probes, err := f.locate(ctx, "same", pcapstore.Query{VLAN: vlan}); err != nil || fmt.Sprint(probes) != want {
+			t.Fatalf("probes %v, %v, want %s", probes, err, want)
 		}
 	}
 	var list api.PageResult[api.Flow]
