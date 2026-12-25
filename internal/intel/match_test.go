@@ -79,6 +79,48 @@ func TestTLSCapture(t *testing.T) {
 	r.check(t, "sni", "ja3", "ja4", "ja3s")
 }
 
+// engine holds one feed with the given type and value pairs.
+func engine(t *testing.T, indicators ...string) (*Engine, *recorder) {
+	t.Helper()
+	x := new(index)
+	for i := 0; i < len(indicators); i += 2 {
+		if err := x.add(Indicator{Type: indicators[i], Value: indicators[i+1], Source: "test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, r := new(feed), new(recorder)
+	f.current.Store(x)
+	return &Engine{feeds: []*feed{f}, sink: r}, r
+}
+
+// The capture holds the protected client and server Initials of RFC 9001
+// appendix A.
+func TestQUICCapture(t *testing.T) {
+	g, r := engine(t, "domain", "example.com", "ja3", "41bc9ae914d6cb3bd0bd0a5453ab7d7f",
+		"ja4", "q13d0211an_62ed6f6ca7ad_4d634acda6c0", "ja3s", "eb1d94daa7e0344597e756a1fb6e7054")
+	f, err := os.Open("testdata/quic-rfc9001.pcap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := shark.Analyze(context.Background(), f, func(e *shark.Event) error { return g.WriteEvent(0, e) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range r.alerts {
+		if a.AppProto != "quic" || a.Transport != "udp" || a.CommunityID == "" {
+			t.Fatalf("bad metadata %+v", a)
+		}
+	}
+	r.check(t, "sni", "ja3", "ja4", "ja3s")
+}
+
+func TestQUICMatchesHandshakeOnce(t *testing.T) {
+	g, r := engine(t, "domain", "example.com")
+	// Later packets of the connection repeat the SNI without a handshake.
+	g.WriteEvent(0, &shark.Event{Protocol: "quic", Status: "decoded", Session: map[string]any{"SNI": "example.com"}})
+	r.check(t)
+}
+
 func TestFlowAndDNS(t *testing.T) {
 	g, r := fixture(t)
 	flow := pipeline.FlowRecord{CommunityID: "cid", LastSeenNs: 17, SrcIP: "::ffff:192.0.2.42", DstIP: "2001:db8:1::42", DstPort: 53}
@@ -137,6 +179,8 @@ func TestCertAndFileHashes(t *testing.T) {
 	g, r := fixture(t)
 	msgs := []map[string]any{{"Type": byte(11), "Certificates": []map[string]any{{"SHA256": strings.Repeat("a", 64)}, {"SHA256": strings.Repeat("b", 64)}}}}
 	g.WriteEvent(0, &shark.Event{Protocol: "tls", Status: "decoded", Session: map[string]any{"Handshake Messages": msgs}})
+	r.check(t, "cert_sha256")
+	g.WriteEvent(0, &shark.Event{Protocol: "dtls", Status: "decoded", Session: map[string]any{"Records": []map[string]any{{"Handshakes": msgs}}}})
 	r.check(t, "cert_sha256")
 	for alg, d := range map[string]string{"md5": "0149f47eabf9a20d0893e2a44e5a6323", "sha1": strings.Repeat("A", 40), "sha256": strings.Repeat("A", 64)} {
 		hits := g.LookupFileHash(alg, d)

@@ -2,8 +2,11 @@ package intel
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,6 +60,74 @@ func TestConditionalRefresh(t *testing.T) {
 		if (f.current.Load().count == 1) != (n < 4) {
 			t.Fatalf("step %d: count %d", n, f.current.Load().count)
 		}
+	}
+}
+
+func TestRedirectPolicy(t *testing.T) {
+	const from = "https://feed.example/list"
+	for _, tc := range []struct {
+		from, to string
+		ok       bool
+	}{
+		{from, "https://feed.example/v2/list", true},
+		{from, "https://cdn.example/list", true},
+		{from, "https://203.0.113.7/list", true},
+		{"http://feed.example/list", "https://feed.example/list", true},
+		{"http://10.0.0.5/list", "http://10.0.0.5/v2/list", true},
+		{from, "http://feed.example/list", false},
+		{from, "http://cdn.example/list", false},
+		{from, "https://127.0.0.1/list", false},
+		{from, "https://10.0.0.5/list", false},
+		{from, "https://169.254.0.1/list", false},
+		{from, "https://100.64.0.1/list", false},
+		{from, "https://[::1]/list", false},
+		{from, "https://[fd00::1]/list", false},
+		{from, "https://[::ffff:10.0.0.5]/list", false},
+	} {
+		f := &feed{Source: Source{Name: "test", URL: tc.from, Type: "ip"}}
+		u, err := url.Parse(tc.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := newClient(u.Hostname())
+		var requests []string
+		client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			requests = append(requests, r.URL.String())
+			res := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("192.0.2.1\n")), Request: r}
+			if len(requests) == 1 {
+				res.StatusCode = 302
+				res.Header.Set("Location", tc.to)
+			}
+			return res, nil
+		})
+		err = f.fetch(context.Background(), client)
+		if (err == nil) != tc.ok || (len(requests) == 2) != tc.ok || (f.current.Load() != nil) != tc.ok {
+			t.Errorf("%s to %s: requests %v, err %v", tc.from, tc.to, requests, err)
+		}
+	}
+}
+
+// A name is only known to be internal once it is resolved.
+func TestRedirectResolvesInternal(t *testing.T) {
+	served := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if to := r.URL.Query().Get("to"); to != "" {
+			http.Redirect(w, r, to, http.StatusFound)
+			return
+		}
+		served++
+		io.WriteString(w, "192.0.2.1\n")
+	}))
+	defer s.Close()
+	f := &feed{Source: Source{Name: "test", Type: "ip"}}
+	client := newClient("127.0.0.1")
+	f.URL = s.URL + "/?to=" + strings.Replace(s.URL, "127.0.0.1", "localhost", 1)
+	if err := f.fetch(context.Background(), client); !errors.Is(err, errInternalRedirect) || served != 0 {
+		t.Fatalf("served %d, err %v", served, err)
+	}
+	f.URL = s.URL + "/?to=/list"
+	if err := f.fetch(context.Background(), client); err != nil || served != 1 {
+		t.Fatalf("same host: served %d, err %v", served, err)
 	}
 }
 

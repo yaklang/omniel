@@ -10,9 +10,11 @@ must parse at startup. Replace them by atomic rename. Each source refreshes
 independently every `interval` (default 5m). Remote feeds start asynchronously
 with capture and have no matches until the first successful download. The
 HTTP client sends If-None-Match and If-Modified-Since when available, with a
-one-minute timeout and a 256 MiB response limit. A failed refresh leaves
-the previous index and validators intact. An empty valid feed clears its
-index. State is in memory only.
+one-minute timeout and a 256 MiB response limit. It follows redirects within
+the configured host and to public addresses on other hosts, never from HTTPS
+to HTTP; configure the final URL of a feed that moved elsewhere. A failed
+refresh leaves the previous index and validators intact. An empty valid feed
+clears its index. State is in memory only.
 
 The commented examples use the [Feodo recommended IP list](https://feodotracker.abuse.ch/blocklist/)
 and [SSLBL JA3 CSV](https://sslbl.abuse.ch/blacklist/). Check the provider's
@@ -53,15 +55,17 @@ url,http://example.test/path?q=1
 - `ip` and `cidr` cover both families. An IP list can also contain CIDRs.
   Both endpoints are inspected at flow close and answer addresses on DNS
   responses. Overlapping prefixes and multiple sources can each match.
-- `domain` matches a DNS question on a query, TLS ClientHello SNI and
-  HTTP Host, including subdomains at label boundaries. Case and the final
-  dot are ignored. Supply the base name without a wildcard.
+- `domain` matches a DNS question on a query, the ClientHello SNI of TLS,
+  QUIC and DTLS, and HTTP Host, including subdomains at label boundaries.
+  Case and the final dot are ignored. Supply the base name without a
+  wildcard.
 - `url` matches HTTP request targets. Origin form uses http and Host.
   Absolute form carries its own http or https scheme. Default ports are
   normalized. The escaped path and query are case-sensitive. HTTPS paths
   inside encrypted TLS records are unavailable.
-- `ja3`, `ja4`, `ja3s` and `cert_sha256` match TLS hellos and visible
-  certificates in the chain. Hex digests use contiguous digits.
+- `ja3`, `ja4` and `ja3s` match TLS and QUIC hellos, `cert_sha256` visible
+  certificates in the chain of TLS and DTLS. Hex digests use contiguous
+  digits.
   `md5`, `sha1` and `sha256` match files rebuilt from traffic, see
   [files.md](files.md).
 

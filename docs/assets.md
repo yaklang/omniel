@@ -14,7 +14,7 @@ shark events carry no VLAN and TCP flow records report 0.
 | Attribute | Source |
 | --- | --- |
 | MAC | ARP sender; DHCP client hardware address of an address the client owns or the server acknowledges |
-| Host names | DHCP option 12 and 81 (client FQDN); NTLM CHALLENGE target info (NetBIOS and DNS computer name of the server); NBNS registrations and answers for the sender (workstation/server names, no groups); NetBIOS datagram source name; mDNS/LLMNR A/AAAA and PTR records the host announces for itself; Kerberos machine accounts (`NAME$`); NTLMSSP workstation in SMB |
+| Host names | DHCP option 12 and 81 (client FQDN) of the client's own messages, for the address it sends from or the server acknowledges in the same transaction; NTLM CHALLENGE target info (NetBIOS and DNS computer name of the server); NBNS registrations and answers for the sender (workstation/server names, no groups); NetBIOS datagram source name; mDNS/LLMNR A/AAAA and PTR records the host announces for itself; Kerberos machine accounts (`NAME$`); NTLMSSP workstation in SMB |
 | OS hints | DHCP vendor class; SMB1 native OS; HTTP User-Agent platform; server banners naming an OS; mDNS `_device-info` model; initial TTL of SYN packets |
 | Identity facts | Fields a host reported about itself, kept as `<protocol> <field>: <value>` with shark's field name (table below). Conclusions are drawn from them when reading |
 | Services | Responder port of a flow it accepted (TCP SYN-ACK; mid-stream TCP with a known protocol, lower port as server) or answered (UDP on a port below 1024 or with a known protocol), with shark's application protocol and software: HTTP `Server`, SSH server identification, FTP 220 greeting, MySQL server version |
