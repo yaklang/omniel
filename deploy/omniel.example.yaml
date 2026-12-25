@@ -34,7 +34,7 @@ capture:
 
 pcap:
   # Full packet retention. The oldest blocks are deleted when max_size is
-  # reached. Needs one block_size per core at least.
+  # reached or the disk is full. Needs one block_size per core at least.
   dir: /var/lib/omniel/pcap
   max_size: 100GiB
   block_size: 256MiB           # below 4GiB

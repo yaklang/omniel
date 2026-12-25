@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -252,4 +253,82 @@ func TestSealFailure(t *testing.T) {
 			exported(t, s, Query{Tuple: &flow}, 4, 5, 6)
 		})
 	}
+}
+
+// brokenFile fails writes with the error fail returns.
+type brokenFile struct {
+	blockFile
+	fail func() error
+}
+
+func (f brokenFile) WriteAt(p []byte, off int64) (int, error) {
+	if err := f.fail(); err != nil {
+		return 0, err
+	}
+	return f.blockFile.WriteAt(p, off)
+}
+
+// A full disk evicts the oldest block, whether it shows up while the block
+// is being filled or when it is sealed, and no packet is lost.
+func TestDiskFull(t *testing.T) {
+	const window = int64(time.Second)
+	for name, more := range map[string]func(*testing.T, *Store, func(int64)){
+		"append": func(t *testing.T, _ *Store, write func(int64)) {
+			for i := range int64(400) { // more than one batch
+				write(2*window + 1 + i)
+			}
+		},
+		"rotate": func(t *testing.T, _ *Store, write func(int64)) { write(3 * window) },
+		"close":  func(t *testing.T, s *Store, _ func(int64)) { must(t, s.Close()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := openStore(t, Config{t.TempDir(), 1, time.Second, 1 << 20, 16 << 20})
+			d := frame(600, false)
+			write := func(ts int64) {
+				t.Helper()
+				must(t, s.WritePacket(0, info(ts, len(d)), eth, d))
+			}
+			for i := range int64(3) {
+				write(i * window)
+			}
+			oldest, second := s.blocks[0], s.blocks[1]
+			w := s.cores[0]
+			w.file = brokenFile{w.file, func() error {
+				if _, err := os.Stat(oldest.path); err == nil {
+					return &os.PathError{Op: "write", Path: w.path, Err: syscall.ENOSPC}
+				}
+				return nil
+			}}
+			more(t, s, write)
+			if !oldest.retired.Load() || second.retired.Load() {
+				t.Fatalf("retired: oldest %v, second %v", oldest.retired.Load(), second.retired.Load())
+			}
+			exported(t, s, Query{Tuple: &flow, EndNs: 2 * window}, window, 2*window)
+		})
+	}
+}
+
+// A block that cannot be written costs one packet, not the rest of its
+// window, and no older block.
+func TestWriteFailureRotates(t *testing.T) {
+	s := openStore(t, Config{t.TempDir(), 1, time.Second, 1 << 20, 16 << 20})
+	d := frame(600, false)
+	const window = int64(time.Second)
+	must(t, s.WritePacket(0, info(0, len(d)), eth, d))
+	must(t, s.WritePacket(0, info(window, len(d)), eth, d))
+	w := s.cores[0]
+	w.file = brokenFile{w.file, func() error { return syscall.EIO }}
+	failed := 0
+	for i := range int64(600) {
+		if err := s.WritePacket(0, info(window+1+i, len(d)), eth, d); err != nil {
+			if !errors.Is(err, syscall.EIO) {
+				t.Fatal(err)
+			}
+			failed++
+		}
+	}
+	if failed != 1 || len(s.blocks) != 3 {
+		t.Fatalf("%d packets failed, %d blocks", failed, len(s.blocks))
+	}
+	exported(t, s, Query{Tuple: &flow, EndNs: window + 1}, 0, window, window+1)
 }
