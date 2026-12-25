@@ -87,7 +87,7 @@ func (g *Engine) matchEvent(rules []*Rule, e *Event) error {
 		dst, _ := netip.ParseAddrPort(e.Destination)
 		a := r.alert(e.Timestamp.UnixNano(), detail)
 		a.CommunityID = pipeline.CommunityID(e.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port())
-		a.Transport, a.AppProto = e.Transport, e.Protocol
+		a.Transport, a.AppProto, a.Encapsulation = e.Transport, e.Protocol, pipeline.Encapsulation(e.Event)
 		a.SrcIP, a.SrcPort = addrString(src), src.Port()
 		a.DstIP, a.DstPort = addrString(dst), dst.Port()
 		if err := g.sink.WriteAlert(a); err != nil {
@@ -105,6 +105,7 @@ func (g *Engine) WriteFlow(_ int, f *pipeline.FlowRecord) error {
 		}
 		a := r.alert(f.LastSeenNs, detail)
 		a.CommunityID, a.Transport, a.AppProto = f.CommunityID, f.Transport, f.ApplicationProtocol
+		a.Encapsulation = f.Encapsulation()
 		a.SrcIP, a.SrcPort, a.DstIP, a.DstPort = f.SrcIP, f.SrcPort, f.DstIP, f.DstPort
 		if err := g.sink.WriteAlert(a); err != nil {
 			return err

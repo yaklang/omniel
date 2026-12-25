@@ -241,7 +241,7 @@ func (m *match) emit(head *entry, field, observed string) {
 			Signature: "OMNIEL intel " + e.Type + " match", Category: "Threat intelligence", Severity: detect.SeverityMedium, Detail: string(detail)}
 		if f := m.flow; f != nil {
 			a.TsNs, a.CommunityID = f.LastSeenNs, f.CommunityID
-			a.Transport, a.AppProto = f.Transport, f.ApplicationProtocol
+			a.Transport, a.AppProto, a.Encapsulation = f.Transport, f.ApplicationProtocol, f.Encapsulation()
 			a.SrcIP, a.SrcPort, a.DstIP, a.DstPort = f.SrcIP, f.SrcPort, f.DstIP, f.DstPort
 		} else {
 			ev := m.event
@@ -249,6 +249,7 @@ func (m *match) emit(head *entry, field, observed string) {
 			dst, _ := netip.ParseAddrPort(ev.Destination)
 			a.TsNs, a.Transport, a.AppProto = ev.Timestamp.UnixNano(), ev.Transport, ev.Protocol
 			a.CommunityID = pipeline.CommunityID(ev.Transport, src.Addr(), dst.Addr(), src.Port(), dst.Port())
+			a.Encapsulation = pipeline.Encapsulation(ev)
 			if src.IsValid() {
 				a.SrcIP, a.SrcPort = src.Addr().Unmap().String(), src.Port()
 			}

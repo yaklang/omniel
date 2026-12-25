@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -24,9 +25,15 @@ const (
 // probeRecord is an enrolled probe.
 type probeRecord struct {
 	Name        string    `json:"name"`
-	Serials     []string  `json:"serials"` // current certificate first, then the one it renewed
+	Serials     []string  `json:"serials"` // current certificate first, then the one it replaces until the probe uses it
 	EnrolledAt  time.Time `json:"enrolled_at"`
 	CertExpires time.Time `json:"cert_expires"`
+}
+
+// accepts reports whether the certificate with this serial may act for the
+// probe; p is nil for an unknown probe.
+func (p *probeRecord) accepts(serial string) bool {
+	return p != nil && slices.Contains(p.Serials, serial)
 }
 
 // Revision is one saved version of a configuration scope.

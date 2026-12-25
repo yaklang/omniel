@@ -183,7 +183,8 @@ type FlowFilter struct {
 
 // ProtocolFilter defines query parameters for protocol log search.
 type ProtocolFilter struct {
-	probeDB     string // restrict fleet flow details to one probe
+	probeDB     string  // restrict fleet flow details to one probe
+	flowVLAN    *uint16 // restrict flow details to the flow's outermost VLAN
 	StartNs     int64
 	EndNs       int64
 	Protocol    string
@@ -196,7 +197,8 @@ type ProtocolFilter struct {
 
 // AlertFilter defines query parameters for alert listing.
 type AlertFilter struct {
-	probeDB     string // restrict fleet flow details to one probe
+	probeDB     string  // restrict fleet flow details to one probe
+	flowVLAN    *uint16 // restrict flow details to the flow's outermost VLAN
 	StartNs     int64
 	EndNs       int64
 	Severity    string

@@ -2,6 +2,7 @@ package detect
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,6 +21,7 @@ type eveRecord struct {
 	Proto       string `json:"proto"`
 	AppProto    string `json:"app_proto"`
 	CommunityID string `json:"community_id"`
+	VLAN        []int  `json:"vlan"` // outermost first; absent when untagged or not tracked
 	Alert       *struct {
 		Action      string `json:"action"`
 		SignatureID uint64 `json:"signature_id"`
@@ -60,6 +62,9 @@ func ParseEve(line []byte) (*Alert, error) {
 		DstIP:       r.DestIP,
 		DstPort:     r.DestPort,
 		AppProto:    r.AppProto,
+	}
+	for _, id := range r.VLAN {
+		a.Encapsulation += "/vlan:" + strconv.Itoa(id)
 	}
 	switch {
 	case r.Alert != nil:

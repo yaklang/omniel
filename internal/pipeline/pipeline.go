@@ -6,6 +6,7 @@ package pipeline
 
 import (
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/gopacket/gopacket"
@@ -43,6 +44,26 @@ type FlowRecord struct {
 	TCPFlags            [2]uint8
 	CloseReason         string
 	ApplicationProtocol string
+}
+
+// Encapsulation is the VLANs and tunnels around e's message, outermost
+// first, e.g. "/vlan:10/vxlan:192.0.2.1~192.0.2.2:100", or "/" when there
+// are none. Flows with the same Community ID in different encapsulations are
+// different connections.
+func Encapsulation(e *shark.Event) string {
+	if e.Domain.Encapsulation == "" {
+		return "/"
+	}
+	return e.Domain.Encapsulation
+}
+
+// Encapsulation is what a flow record tells of its events' encapsulation:
+// the outermost VLAN.
+func (f *FlowRecord) Encapsulation() string {
+	if f.VLAN == 0 {
+		return "/"
+	}
+	return "/vlan:" + strconv.Itoa(int(f.VLAN))
 }
 
 // IPProtocol maps a transport name as used in FlowRecord.Transport and

@@ -193,11 +193,11 @@ func (s *ClickHouseStore) GetFlowOnProbe(ctx context.Context, communityID, probe
 	}
 	flow := rows[0].toFlow(s.schema.ProbePrefix)
 	db := rows[0].ProbeDB
-	protos, err := s.QueryProtocols(ctx, ProtocolFilter{CommunityID: communityID, probeDB: db, Page: 1, PageSize: 200})
+	protos, err := s.QueryProtocols(ctx, ProtocolFilter{CommunityID: communityID, probeDB: db, flowVLAN: &rows[0].VLAN, Page: 1, PageSize: 200})
 	if err != nil {
 		return nil, err
 	}
-	alerts, err := s.QueryAlerts(ctx, AlertFilter{CommunityID: communityID, probeDB: db, Page: 1, PageSize: 200})
+	alerts, err := s.QueryAlerts(ctx, AlertFilter{CommunityID: communityID, probeDB: db, flowVLAN: &rows[0].VLAN, Page: 1, PageSize: 200})
 	if err != nil {
 		return nil, err
 	}
@@ -444,6 +444,17 @@ func (w *where) probe(db string) {
 	}
 }
 
+// vlan keeps rows whose outermost VLAN is id (0: untagged) or that have no
+// recorded encapsulation. row is the row as JSON: unlike a column reference
+// it also works on fleet tables of probes that do not have the column yet.
+func (w *where) vlan(row string, id *uint16) {
+	if id != nil {
+		encap := "JSONExtractString(" + row + ", 'encapsulation')"
+		w.add("("+encap+" = '' OR toUInt16OrZero(extract("+encap+", '^/vlan:([0-9]+)')) = {vlan:UInt16})",
+			"vlan", strconv.Itoa(int(*id)))
+	}
+}
+
 // ip adds an endpoint condition; addresses are matched as stored (IPv6,
 // IPv4 mapped).
 func (w *where) ip(cond, name, value string) error {
@@ -530,6 +541,7 @@ func buildProtocolWhere(f ProtocolFilter) (string, map[string]string, error) {
 	var w where
 	w.time(f.StartNs, f.EndNs)
 	w.probe(f.probeDB)
+	w.vlan("fields", f.flowVLAN)
 	if f.CommunityID != "" {
 		w.add("community_id = {cid:String}", "cid", f.CommunityID)
 	}
@@ -546,6 +558,7 @@ func buildAlertWhere(f AlertFilter) (string, map[string]string, error) {
 	var w where
 	w.time(f.StartNs, f.EndNs)
 	w.probe(f.probeDB)
+	w.vlan("formatRowNoNewline('JSONEachRow', *)", f.flowVLAN)
 	if f.Severity != "" {
 		n := severityNum(f.Severity)
 		if n == 0 {

@@ -9,7 +9,18 @@ columns, DDL is generated from them (`clickhouse.DDL`).
 
 Every table starts with `ts DateTime64(9,'UTC')`, `community_id` (Community
 ID v1, seed 0), `src_ip/dst_ip IPv6` (IPv4 stored as `::ffff:a.b.c.d`),
-`src_port/dst_port`, `transport`.
+`src_port/dst_port`, `transport` and `encapsulation`, the VLANs and tunnels
+around the message from the outermost in, e.g. `/vlan:10` or
+`/vxlan:192.0.2.1~192.0.2.2:100`, `/` when there are none.
+
+The Community ID does not cover the encapsulation: the same addresses and
+ports in two VLANs or tunnels are two connections with one Community ID.
+Messages pair only within their encapsulation. `encapsulation` is empty
+where it is not known: `conn` rows (they have the outermost VLAN in `vlan`),
+Suricata alerts without a `vlan` field, alerts on files and rows written
+before the column existed. Alerts on flows know the outermost VLAN only.
+The flow detail API returns the protocol logs and alerts whose outermost
+VLAN is the flow's or whose encapsulation is empty.
 
 - Request/response tables (http, dns, kerberos, ldap, mysql, modbus,
   dcerpc, postgresql): one row per transaction, `ts` and `src` are the

@@ -21,8 +21,10 @@ probe (omniel + internal/agent) ──mTLS, outbound only──► omniel-manage
    the leaf is valid for the URL's host. The manager signs a one-year
    client certificate with CN = probe name.
 3. From then on every request is mTLS; the manager admits a certificate
-   only while it is the probe's current (or just-renewed) one. Probes renew
-   once two thirds of the lifetime are gone.
+   only while it is the probe's current one. Probes renew once two thirds
+   of the lifetime are gone and reconnect with the new certificate; its
+   first use revokes the one it replaced. Until then the old certificate
+   stays valid, so a probe that missed the response can renew again.
 
 A name can be enrolled once. Deleting a probe on the manager revokes its
 certificate (it gets 403) and drops its configuration scope; its
