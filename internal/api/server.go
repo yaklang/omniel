@@ -279,9 +279,16 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 	srcIPRaw := strings.TrimSpace(q.Get("src_ip"))
 	dstIPRaw := strings.TrimSpace(q.Get("dst_ip"))
 
+	vlan, err := parseOptionalVLAN(q.Get("vlan"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid vlan: "+err.Error())
+		return
+	}
+
 	pq := pcapstore.Query{
 		StartNs: startNs,
 		EndNs:   endNs,
+		VLAN:    vlan,
 	}
 
 	switch {
@@ -525,6 +532,19 @@ func parseOptionalPort(raw string) (uint16, error) {
 		return 0, fmt.Errorf("port out of range: %q", raw)
 	}
 	return uint16(v), nil
+}
+
+func parseOptionalVLAN(raw string) (*uint16, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	v, err := strconv.ParseUint(raw, 10, 12)
+	if err != nil {
+		return nil, fmt.Errorf("VLAN ID out of range: %q", raw)
+	}
+	id := uint16(v)
+	return &id, nil
 }
 
 func parsePositiveInt(raw string, def int) int {

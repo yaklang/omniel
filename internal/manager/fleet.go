@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
 // ClickHouseConfig points at the cluster every probe writes to. Each probe
@@ -193,17 +194,22 @@ func (f *fleet) createMerge(ctx context.Context, table string, cols [][2]string)
 	return nil
 }
 
-// locate returns the probes that logged the flow, most recent first.
-func (f *fleet) locate(ctx context.Context, communityID string, startNs, endNs int64) ([]string, error) {
+// locate returns the probes that logged the flow in q's VLAN and time range,
+// most recent first.
+func (f *fleet) locate(ctx context.Context, communityID string, q pcapstore.Query) ([]string, error) {
 	where := "community_id = {cid:String}"
 	params := map[string]string{"cid": communityID}
-	if startNs > 0 {
-		where += " AND ts >= fromUnixTimestamp64Nano({start:Int64}) - INTERVAL 1 HOUR"
-		params["start"] = fmt.Sprint(startNs)
+	if q.VLAN != nil {
+		where += " AND vlan = {vlan:UInt16}"
+		params["vlan"] = fmt.Sprint(*q.VLAN)
 	}
-	if endNs > 0 {
+	if q.StartNs > 0 {
+		where += " AND ts >= fromUnixTimestamp64Nano({start:Int64}) - INTERVAL 1 HOUR"
+		params["start"] = fmt.Sprint(q.StartNs)
+	}
+	if q.EndNs > 0 {
 		where += " AND ts <= fromUnixTimestamp64Nano({end:Int64})"
-		params["end"] = fmt.Sprint(endNs)
+		params["end"] = fmt.Sprint(q.EndNs)
 	}
 	out, err := f.query(ctx, fmt.Sprintf(
 		"SELECT _database FROM %s.conn WHERE %s GROUP BY _database ORDER BY max(ts) DESC FORMAT TabSeparated",

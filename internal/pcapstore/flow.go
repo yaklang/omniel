@@ -41,30 +41,29 @@ func parseCommunityID(s string) (digest, bool) {
 	return digest(buf[:sha1.Size]), err == nil && n == sha1.Size
 }
 
-// Only the outer IP flow is indexed. Frames without a complete flow key
-// (including non-initial fragments) are still retained verbatim.
-func packetID(link layers.LinkType, d []byte) (digest, bool) {
+// network returns the EtherType and bytes of a frame's network layer and its
+// outermost VLAN ID, 0 when untagged. The EtherType is 0 when unknown.
+func network(link layers.LinkType, d []byte) (typ, vlan uint16, payload []byte) {
 	be := binary.BigEndian
-	var typ uint16
 	switch link {
 	case layers.LinkTypeEthernet:
 		if len(d) < 14 {
-			return digest{}, false
+			return 0, 0, nil
 		}
 		typ, d = be.Uint16(d[12:]), d[14:]
 	case layers.LinkTypeLinuxSLL:
 		if len(d) < 16 {
-			return digest{}, false
+			return 0, 0, nil
 		}
 		typ, d = be.Uint16(d[14:]), d[16:]
 	case layers.LinkTypeLinuxSLL2:
 		if len(d) < 20 {
-			return digest{}, false
+			return 0, 0, nil
 		}
 		typ, d = be.Uint16(d), d[20:]
 	case layers.LinkTypeRaw, layers.LinkTypeIPv4, layers.LinkTypeIPv6:
 		if len(d) == 0 {
-			return digest{}, false
+			return 0, 0, nil
 		}
 		switch d[0] >> 4 {
 		case 4:
@@ -73,11 +72,22 @@ func packetID(link layers.LinkType, d []byte) (digest, bool) {
 			typ = 0x86dd
 		}
 	default:
-		return digest{}, false
+		return 0, 0, nil
 	}
-	for (typ == 0x8100 || typ == 0x88a8 || typ == 0x9100) && len(d) >= 4 {
+	for outer := true; (typ == 0x8100 || typ == 0x88a8 || typ == 0x9100) && len(d) >= 4; outer = false {
+		if outer {
+			vlan = be.Uint16(d) & 0xfff
+		}
 		typ, d = be.Uint16(d[2:]), d[4:]
 	}
+	return typ, vlan, d
+}
+
+// Only the outer IP flow is indexed. Frames without a complete flow key
+// (including non-initial fragments) are still retained verbatim.
+func packetID(link layers.LinkType, d []byte) (digest, bool) {
+	be := binary.BigEndian
+	typ, _, d := network(link, d)
 	var t Tuple
 	switch typ {
 	case 0x800:

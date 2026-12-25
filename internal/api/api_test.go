@@ -400,6 +400,80 @@ func TestAPIPCAPDownloadRealPcapStore(t *testing.T) {
 	}
 }
 
+// One flow captured untagged and in two VLANs, the second one double tagged.
+func TestAPIPCAPDownloadByVLAN(t *testing.T) {
+	ps, err := pcapstore.Open(pcapstore.Config{Dir: t.TempDir(), Cores: 1, BlockDuration: time.Minute, BlockBytes: 1 << 20, MaxBytes: 4 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+	flow := Flow{Transport: "udp", SrcIP: "192.0.2.1", DstIP: "192.0.2.2", SrcPort: 5000, DstPort: 53, FirstSeenNs: time.Now().UnixNano(),
+		CommunityID: pipeline.CommunityID("udp", netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 5000, 53)}
+	frames, err := buildSyntheticFrames(flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The tag's priority bits are not part of the ID.
+	tags := map[string][]byte{"0": nil, "10": {0x81, 0, 0xe0, 10}, "20": {0x88, 0xa8, 0, 20, 0x81, 0, 0, 10}}
+	for _, fr := range frames {
+		for _, tag := range tags {
+			d := slices.Concat(fr.data[:12], tag, fr.data[12:])
+			if err := ps.WritePacket(0, gopacket.CaptureInfo{Timestamp: time.Unix(0, fr.tsNs), CaptureLength: len(d), Length: len(d)}, layers.LinkTypeEthernet, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	srv := NewServer(ServerConfig{PCAP: ps})
+	get := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?"+query, nil))
+		return rec
+	}
+	count := func(query string, tag []byte) int {
+		t.Helper()
+		rec := get(query)
+		r, err := pcapgo.NewReader(rec.Body)
+		if err != nil {
+			t.Fatalf("%s: %d %v", query, rec.Code, err)
+		}
+		for n := 0; ; n++ {
+			d, _, err := r.ReadPacketData()
+			if err == io.EOF {
+				return n
+			}
+			if err != nil || !bytes.HasPrefix(d[12:], append(slices.Clone(tag), 8, 0)) && strings.Contains(query, "vlan") {
+				t.Fatalf("%s: packet % x, %v", query, d[:min(len(d), 24)], err)
+			}
+		}
+	}
+	check := func() {
+		t.Helper()
+		for _, key := range []string{"community_id=" + url.QueryEscape(flow.CommunityID), "src_ip=192.0.2.1&dst_ip=192.0.2.2&src_port=5000&dst_port=53&transport=udp"} {
+			if n := count(key, nil); n != len(frames)*len(tags) {
+				t.Errorf("%s: %d packets", key, n)
+			}
+			for id, tag := range tags {
+				if n := count(key+"&vlan="+id, tag); n != len(frames) {
+					t.Errorf("%s in VLAN %s: %d packets", key, id, n)
+				}
+			}
+			if code := get(key + "&vlan=30").Code; code != http.StatusNotFound {
+				t.Errorf("%s in another VLAN: %d", key, code)
+			}
+			for _, bad := range []string{"4096", "-1", "x"} {
+				if code := get(key + "&vlan=" + bad).Code; code != http.StatusBadRequest {
+					t.Errorf("vlan=%s: %d", bad, code)
+				}
+			}
+		}
+	}
+	check() // buffered packets
+	if err := ps.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check() // packets on disk
+}
+
 // A page past the end is empty, however large its number is.
 func TestPageNumberDoesNotOverflow(t *testing.T) {
 	var offsets []uint64

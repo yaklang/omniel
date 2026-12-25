@@ -18,6 +18,9 @@ type Query struct {
 	CommunityID    string
 	Tuple          *Tuple
 	StartNs, EndNs int64
+	// VLAN keeps packets whose outermost VLAN ID is this one, 0 those
+	// without a tag. Nil exports the flow from every VLAN.
+	VLAN *uint16
 }
 
 var (
@@ -92,6 +95,18 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, q Query) error {
 	return nil
 }
 
+// match reports whether the frame belongs to the queried flow.
+func (x *export) match(link layers.LinkType, frame []byte) bool {
+	if id, ok := packetID(link, frame); !ok || id != x.id {
+		return false
+	}
+	if x.VLAN == nil {
+		return true
+	}
+	_, vlan, _ := network(link, frame)
+	return vlan == *x.VLAN
+}
+
 type record struct {
 	ts        int64
 	src       io.ReaderAt
@@ -128,7 +143,7 @@ func (x *export) window(ctx context.Context, blocks []*block) error {
 		r := bytes.NewReader(tail)
 		for off := 0; off < len(tail); {
 			n := recordHeader + int(le.Uint32(tail[off+8:]))
-			if id, ok := packetID(b.link, tail[off+recordHeader:off+n]); ok && id == x.id {
+			if x.match(b.link, tail[off+recordHeader:off+n]) {
 				records = x.collect(records, tail[off:], r, uint32(off), b.link)
 			}
 			off += n
@@ -162,7 +177,7 @@ func (x *export) emit(rec record) error {
 	if _, err := rec.src.ReadAt(data, int64(rec.off)); err != nil {
 		return err
 	}
-	if id, ok := packetID(rec.link, data[recordHeader:]); !ok || id != x.id {
+	if !x.match(rec.link, data[recordHeader:]) {
 		return nil
 	}
 	if !x.started {
