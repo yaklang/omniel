@@ -163,26 +163,58 @@ func cleartextCredentials(e *Event) (string, bool) {
 	if e.Protocol == "http" {
 		head, _, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
 		for _, line := range bytes.Split(head, []byte("\r\n")) {
-			for _, h := range []string{"authorization: basic ", "proxy-authorization: basic "} {
-				if len(line) >= len(h) && bytes.EqualFold(line[:len(h)], []byte(h)) {
-					return "http basic auth", true
-				}
+			name, value, _ := bytes.Cut(line, []byte(":"))
+			if !bytes.EqualFold(name, []byte("authorization")) && !bytes.EqualFold(name, []byte("proxy-authorization")) {
+				continue
+			}
+			value = bytes.TrimLeft(value, " \t")
+			if i := bytes.IndexAny(value, " \t"); i >= 0 && bytes.EqualFold(value[:i], []byte("basic")) {
+				return "http basic auth", true
 			}
 		}
 		return "", false
 	}
-	words := strings.Fields(strings.ToUpper(string(raw[:min(len(raw), 64)])))
+	// IMAP literals can be large, so only the first line is split, in place.
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	first, line := cutWord(line)
+	second, line := cutWord(line)
+	third, _ := cutWord(line)
 	switch {
-	case len(words) >= 2 && words[0] == "PASS" && (e.Protocol == "ftp" || e.Protocol == "pop3"):
+	case len(second) > 0 && bytes.EqualFold(first, []byte("PASS")) && (e.Protocol == "ftp" || e.Protocol == "pop3"):
 		return e.Protocol + " PASS", true
-	case len(words) >= 3 && words[1] == "LOGIN" && e.Protocol == "imap":
+	case len(third) > 0 && bytes.EqualFold(second, []byte("LOGIN")) && e.Protocol == "imap":
 		return "imap LOGIN", true
-	case len(words) >= 2 && words[0] == "AUTH" && (words[1] == "PLAIN" || words[1] == "LOGIN"):
-		return e.Protocol + " AUTH " + words[1], true
-	case len(words) >= 3 && words[1] == "AUTHENTICATE" && (words[2] == "PLAIN" || words[2] == "LOGIN"):
-		return "imap AUTHENTICATE " + words[2], true
+	case bytes.EqualFold(first, []byte("AUTH")) && cleartextMechanism(second) != "":
+		return e.Protocol + " AUTH " + cleartextMechanism(second), true
+	case bytes.EqualFold(second, []byte("AUTHENTICATE")) && cleartextMechanism(third) != "":
+		return "imap AUTHENTICATE " + cleartextMechanism(third), true
 	}
 	return "", false
+}
+
+// cutWord returns the first word of line and what follows it. Words are
+// separated by spaces and tabs.
+func cutWord(line []byte) (word, rest []byte) {
+	line = bytes.TrimLeft(line, " \t")
+	word = line
+	for _, sep := range []byte(" \t") {
+		if i := bytes.IndexByte(word, sep); i >= 0 {
+			word = word[:i]
+		}
+	}
+	return word, line[len(word):]
+}
+
+// cleartextMechanism returns the name of a SASL mechanism that sends the
+// password unprotected, or "".
+func cleartextMechanism(word []byte) string {
+	for _, m := range []string{"PLAIN", "LOGIN"} {
+		if bytes.EqualFold(word, []byte(m)) {
+			return m
+		}
+	}
+	return ""
 }
 
 var (

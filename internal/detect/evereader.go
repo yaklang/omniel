@@ -2,6 +2,7 @@ package detect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,16 +24,22 @@ type EveReader struct {
 	Sink       AlertSink
 }
 
+// eveHeadSize covers the timestamp and flow of the first record.
+const eveHeadSize = 256
+
+// evePosition is a read position. Head holds the first bytes read from the
+// file, up to eveHeadSize, and tells when the file was rewritten in place.
 type evePosition struct {
 	Inode  uint64 `json:"inode"`
 	Offset int64  `json:"offset"`
+	Head   []byte `json:"head,omitempty"`
 }
 
 type eveTail struct {
 	f     *os.File
 	br    *bufio.Reader
 	pos   evePosition
-	saved evePosition
+	saved []byte // checkpoint content
 }
 
 // Run reads until ctx is done or the sink fails. A malformed line is skipped.
@@ -71,8 +78,8 @@ func (r *EveReader) resume(ctx context.Context, t *eveTail) error {
 	var pos evePosition
 	if b, err := os.ReadFile(r.Checkpoint); err == nil {
 		_ = json.Unmarshal(b, &pos)
+		t.saved = b
 	}
-	t.saved = pos
 	if pos.Inode != 0 {
 		paths, _ := filepath.Glob(r.Path + "*")
 		for _, p := range paths {
@@ -112,10 +119,14 @@ func (r *EveReader) reopen(t *eveTail) error {
 	return r.save(t)
 }
 
-// drain delivers every complete line and checkpoints the new position.
+// drain delivers every complete line and checkpoints the new position. It
+// starts over if the file was truncated since the last pass.
 func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 	if t.f == nil {
 		return nil
+	}
+	if err := t.checkTruncated(); err != nil {
+		return err
 	}
 	for ctx.Err() == nil {
 		line, err := t.br.ReadBytes('\n')
@@ -136,12 +147,15 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 			}
 		}
 		t.pos.Offset += int64(len(line))
+		if n := eveHeadSize - len(t.pos.Head); n > 0 {
+			t.pos.Head = append(t.pos.Head, line[:min(n, len(line))]...)
+		}
 	}
 	return r.save(t)
 }
 
 // follow is called at end of file and switches to a new eve.json after
-// rotation, or rewinds after truncation.
+// rotation.
 func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	fi, err := os.Stat(r.Path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -150,29 +164,24 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	switch {
-	case inode(fi) != t.pos.Inode:
-		// Pick up lines written to the old file just before the rename.
-		if err := r.drain(ctx, t); err != nil {
-			return false, err
-		}
-		return true, r.reopen(t)
-	case fi.Size() < t.pos.Offset:
-		if _, err := t.f.Seek(0, io.SeekStart); err != nil {
-			return false, err
-		}
-		t.br.Reset(t.f)
-		t.pos.Offset = 0
-		return true, r.save(t)
+	if inode(fi) == t.pos.Inode {
+		return false, nil
 	}
-	return false, nil
+	// Pick up lines written to the old file just before the rename.
+	if err := r.drain(ctx, t); err != nil {
+		return false, err
+	}
+	return true, r.reopen(t)
 }
 
 func (r *EveReader) save(t *eveTail) error {
-	if r.Checkpoint == "" || t.pos == t.saved {
+	if r.Checkpoint == "" {
 		return nil
 	}
 	b, _ := json.Marshal(t.pos)
+	if bytes.Equal(b, t.saved) {
+		return nil
+	}
 	tmp := r.Checkpoint + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
@@ -180,16 +189,22 @@ func (r *EveReader) save(t *eveTail) error {
 	if err := os.Rename(tmp, r.Checkpoint); err != nil {
 		return err
 	}
-	t.saved = t.pos
+	t.saved = b
 	return nil
 }
 
 func (t *eveTail) open(f *os.File, pos evePosition) {
+	if len(pos.Head) == 0 && pos.Offset > 0 {
+		// Checkpoint written before Head existed.
+		pos.Head = make([]byte, min(pos.Offset, eveHeadSize))
+		n, _ := f.ReadAt(pos.Head, 0)
+		pos.Head = pos.Head[:n]
+	}
 	if fi, err := f.Stat(); err == nil && fi.Size() < pos.Offset {
-		pos.Offset = 0
+		pos = evePosition{Inode: pos.Inode}
 	}
 	if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
-		pos.Offset = 0
+		pos = evePosition{Inode: pos.Inode}
 	}
 	t.f, t.pos = f, pos
 	if t.br == nil {
@@ -197,6 +212,29 @@ func (t *eveTail) open(f *os.File, pos evePosition) {
 	} else {
 		t.br.Reset(f)
 	}
+}
+
+// checkTruncated rewinds when the file is shorter than the position or no
+// longer starts with the bytes read before, as after copy-truncate rotation.
+func (t *eveTail) checkTruncated() error {
+	fi, err := t.f.Stat()
+	if err != nil {
+		return err
+	}
+	head := make([]byte, len(t.pos.Head))
+	n, err := t.f.ReadAt(head, 0)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	if fi.Size() >= t.pos.Offset && bytes.Equal(head[:n], t.pos.Head) {
+		return nil
+	}
+	if _, err := t.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	t.br.Reset(t.f)
+	t.pos = evePosition{Inode: t.pos.Inode}
+	return nil
 }
 
 func (t *eveTail) close() {

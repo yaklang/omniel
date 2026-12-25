@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -129,6 +130,26 @@ func (h *eveHarness) waitSIDs(want ...int) {
 	h.t.Fatalf("got sids %v, want %v", got, want)
 }
 
+// waitRewritten waits until the alerts after the first n end with all of want,
+// in order. Delivery is at least once: a pass that overlaps the rewrite may
+// deliver some of want before the file is read again from the top.
+func (h *eveHarness) waitRewritten(n int, want ...int) {
+	h.t.Helper()
+	var got []int
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		got = got[:0]
+		for _, a := range h.sink.snapshot()[n:] {
+			got = append(got, int(a.SignatureID))
+		}
+		replayed := len(got) - len(want)
+		if replayed >= 0 && slices.Equal(got[replayed:], want) &&
+			!slices.ContainsFunc(got[:replayed], func(sid int) bool { return !slices.Contains(want, sid) }) {
+			return
+		}
+	}
+	h.t.Fatalf("got sids %v after the first %d, want %v", got, n, want)
+}
+
 func (h *eveHarness) waitOffset(off int64) {
 	h.t.Helper()
 	var pos evePosition
@@ -190,4 +211,89 @@ func TestEveReaderResume(t *testing.T) {
 	h.start()
 	h.waitSIDs(1, 2, 3, 4)
 	h.stop()
+}
+
+// A copy-truncated file can outgrow the old offset before the next poll.
+func TestEveReaderRewrittenPastOffset(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.waitOffset(int64(len(eveLine(1))))
+	h.write(h.path, os.O_TRUNC, eveLine(2)+eveLine(3)+eveLine(4))
+	h.waitRewritten(1, 2, 3, 4)
+	h.stop()
+
+	// The same while stopped.
+	n := len(h.sink.snapshot())
+	h.write(h.path, os.O_TRUNC, eveLine(5)+eveLine(6)+eveLine(7)+eveLine(8))
+	h.start()
+	h.waitRewritten(n, 5, 6, 7, 8)
+	h.stop()
+}
+
+type sinkFunc func(*Alert) error
+
+func (f sinkFunc) WriteAlert(a *Alert) error { return f(a) }
+
+// A rewrite in the middle of a pass repeats lines but loses none.
+func TestEveReaderRewrittenDuringPass(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	r := &EveReader{Path: h.path, Sink: sinkFunc(func(a *Alert) error {
+		if a.SignatureID == 1 {
+			h.write(h.path, os.O_TRUNC, eveLine(2)+eveLine(3)+eveLine(4))
+		}
+		return h.sink.WriteAlert(a)
+	})}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.reopen(tail); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitRewritten(1, 2, 3, 4)
+}
+
+// Checkpoints without a head resume at their offset and gain one.
+func TestEveReaderResumeWithoutHead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1) + eveLine(2))
+	fi, err := os.Stat(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := fmt.Sprintf(`{"inode":%d,"offset":%d}`, inode(fi), len(eveLine(1)))
+	h.write(filepath.Join(h.dir, "eve.pos"), os.O_TRUNC, checkpoint)
+	h.start()
+	h.waitSIDs(2)
+	h.waitOffset(fi.Size())
+	h.write(h.path, os.O_TRUNC, eveLine(3)+eveLine(4)+eveLine(5))
+	h.waitRewritten(1, 3, 4, 5)
+	h.stop()
+}
+
+// A file that was shorter than a checkpoint without a head when opened can
+// outgrow the old offset before the first pass.
+func TestEveReaderResumeShorterWithoutHead(t *testing.T) {
+	for _, before := range []string{"", eveLine(2)} {
+		h := newEveHarness(t)
+		h.append(before)
+		f, ino, err := openInode(h.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tail := &eveTail{}
+		defer tail.close()
+		tail.open(f, evePosition{Inode: ino, Offset: int64(2 * len(eveLine(1)))})
+		h.write(h.path, os.O_TRUNC, eveLine(2)+eveLine(3)+eveLine(4))
+		if err := (&EveReader{Path: h.path, Sink: h.sink}).drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		h.waitSIDs(2, 3, 4)
+	}
 }
