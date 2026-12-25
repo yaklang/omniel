@@ -127,6 +127,57 @@ func TestFeishuChannel(t *testing.T) {
 	}
 }
 
+func TestFeishuReply(t *testing.T) {
+	pad := strings.Repeat("x", 8192)
+	for _, tc := range []struct {
+		name, reply string
+		length      string // Content-Length when it differs from the reply
+		wantSent    bool
+	}{
+		{name: "code", reply: `{"code":0,"msg":"success","data":{}}`, wantSent: true},
+		{name: "legacy status code", reply: `{"Extra":null,"StatusCode":0,"StatusMessage":"success"}`, wantSent: true},
+		{name: "long success", reply: `{"msg":"` + pad + `","code":0}`, wantSent: true},
+		{name: "empty body", wantSent: true},
+		{name: "long error", reply: `{"msg":"` + pad + `","code":11232}`},
+		{name: "html page", reply: `<html><body>Bad Gateway</body></html>`},
+		{name: "partial json", reply: `{"code":0,"msg":"succ`},
+		{name: "connection cut", reply: `{"code":0}`, length: "100"},
+		{name: "no result code", reply: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				}
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer srv.Close()
+			d, err := New(Config{
+				RetryMax:     1,
+				RetryBackoff: time.Millisecond,
+				Timeout:      2 * time.Second,
+				Channels:     []ChannelConfig{{Name: "feishu", Type: ChannelFeishu, URL: srv.URL}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = d.WriteAlert(sampleAlert("Reply", detect.SeverityHigh, "10.0.0.1", "10.0.0.2"))
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			wantCalls, wantSent, wantFailed := int32(2), uint64(0), uint64(1)
+			if tc.wantSent {
+				wantCalls, wantSent, wantFailed = 1, 1, 0
+			}
+			if st := d.Stats(); calls.Load() != wantCalls || st.Sent != wantSent || st.Failed != wantFailed {
+				t.Errorf("calls %d, stats %+v, want sent %v", calls.Load(), st, tc.wantSent)
+			}
+		})
+	}
+}
+
 func TestWebhookChannel(t *testing.T) {
 	var (
 		mu      sync.Mutex
