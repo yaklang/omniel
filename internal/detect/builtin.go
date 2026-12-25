@@ -30,6 +30,7 @@ const (
 	dnsMaxLabel    = 50
 	dnsMaxTXT      = 200
 	uploadMinBytes = 1 << 30
+	ephemeralPort  = 32768 // lowest default client port on current systems
 )
 
 // The DNS rules skip messages too short to qualify before decoding.
@@ -208,9 +209,7 @@ func icsWrite(e *Event) (string, bool) {
 				return modbusWrite(f)
 			})
 		}
-		// A capture starting with a single-write echo looks like a
-		// request to shark until it learns the client direction.
-		if s["Role"] == "request" && s["Exception"] != true && endpointPort(e.Source) != 502 {
+		if s["Role"] == "request" && s["Exception"] != true && !modbusEcho(e, s) {
 			return modbusWrite(s)
 		}
 	case "s7comm":
@@ -226,6 +225,22 @@ func icsWrite(e *Event) (string, bool) {
 		return dnp3Write(s)
 	}
 	return "", false
+}
+
+// modbusEcho reports whether a request may be the reply to a write whose
+// request was not captured. Replies to FC 5, 6 and 22 repeat the request, so
+// shark takes the first one for a request and only the ports tell them
+// apart: a reply goes from the server port to an ephemeral one. Other
+// writes differ from their replies and need no port check.
+func modbusEcho(e *Event, s map[string]any) bool {
+	if fc, _ := num(s["Function Code"]); fc != 5 && fc != 6 && fc != 22 {
+		return false
+	}
+	src, dst := endpointPort(e.Source), endpointPort(e.Destination)
+	if src == 502 || dst == 502 {
+		return dst != 502
+	}
+	return src < ephemeralPort && dst >= ephemeralPort
 }
 
 func modbusWrite(f map[string]any) (string, bool) {

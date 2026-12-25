@@ -37,7 +37,13 @@ type msg struct {
 // sessionEvents runs bytes through a real shark session.
 func sessionEvents(t *testing.T, port uint16, msgs ...msg) []*shark.Event {
 	t.Helper()
-	s, err := shark.NewSession("tcp", 50000, port, shark.Budget{})
+	return portEvents(t, 50000, port, msgs...)
+}
+
+// portEvents is sessionEvents with a chosen client port.
+func portEvents(t *testing.T, client, port uint16, msgs ...msg) []*shark.Event {
+	t.Helper()
+	s, err := shark.NewSession("tcp", client, port, shark.Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +53,7 @@ func sessionEvents(t *testing.T, port uint16, msgs ...msg) []*shark.Event {
 	}
 	out = append(out, s.Close("eof")...)
 	for _, e := range out {
-		e.Source, e.Destination = "10.0.0.1:50000", "10.0.0.2:"+strconv.Itoa(int(port))
+		e.Source, e.Destination = "10.0.0.1:"+strconv.Itoa(int(client)), "10.0.0.2:"+strconv.Itoa(int(port))
 		if e.Direction == 1 {
 			e.Source, e.Destination = e.Destination, e.Source
 		}
@@ -149,6 +155,35 @@ func TestICSWrite(t *testing.T) {
 	}
 	dnp3 := &shark.Event{Protocol: "dnp3", Transport: "tcp", Source: "10.0.0.1:1", Destination: "10.0.0.2:20000", Fields: map[string]any{"Function": "FC 5"}}
 	expect(t, "dnp3", run(dnp3), 9100007, "dnp3 direct operate")
+}
+
+func TestModbusWriteDirection(t *testing.T) {
+	single := unhex("00020000000601060064002a") // the reply is identical
+	mask := unhex("0002000000080116000100fffe00")
+	multi := unhex("00030000000b0110000000020400010002")
+	multiReply := unhex("000300000006011000000002")
+	const (
+		singleDetail = "modbus unit=1 fc=6 write register address=100"
+		multiDetail  = "modbus unit=1 fc=16 write registers address=0 quantity=2"
+	)
+	for _, c := range []struct {
+		name         string
+		client, port uint16
+		msgs         []msg
+		detail       string
+	}{
+		{"single write between 502 ports", 502, 502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"multiple write between 502 ports", 502, 502, []msg{{0, multi}, {1, multiReply}}, multiDetail},
+		{"multiple write from 502 off port", 502, 1502, []msg{{0, multi}, {1, multiReply}}, multiDetail},
+		{"single write off port", 50000, 1502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"single write off port, low client port", 1024, 1502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"echo only", 50000, 502, []msg{{1, single}}, ""},
+		{"echo only, low client port", 1024, 502, []msg{{1, single}}, ""},
+		{"echo only off port", 50000, 1502, []msg{{1, single}}, ""},
+		{"mask write echo only off port", 50000, 1502, []msg{{1, mask}}, ""},
+	} {
+		expect(t, c.name, run(portEvents(t, c.client, c.port, c.msgs...)...), 9100007, c.detail)
+	}
 }
 
 func TestDNSTunnel(t *testing.T) {
