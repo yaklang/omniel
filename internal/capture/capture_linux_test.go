@@ -199,3 +199,9 @@ func TestRingFailureStopsOtherCores(t *testing.T) {
 		t.Fatal("capture did not stop after a ring failed")
 	}
 }
+
+func TestFanoutIDZeroIsKept(t *testing.T) {
+	if c := withDefaults(Config{FanoutID: 0}); c.FanoutID != 0 {
+		t.Fatalf("fanout ID 0 became %d", c.FanoutID)
+	}
+}

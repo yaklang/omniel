@@ -15,17 +15,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// DefaultFanoutID is the PACKET_FANOUT group ID used when Config.FanoutID
-// is zero ("om" in ASCII). Groups are shared per network namespace: a
+// DefaultFanoutID is the PACKET_FANOUT group ID omniel uses unless
+// configured otherwise ("om" in ASCII). Groups are shared per network namespace: a
 // Suricata on the same interface needs another cluster-id (its template
 // default is 99), and two captures on different interfaces need different IDs.
 const DefaultFanoutID = 0x6f6d
 
-// Config describes a live capture. Zero values select the defaults.
+// Config describes a live capture. Zero values select the defaults, except
+// for FanoutID.
 type Config struct {
 	Interface    string
 	Cores        int           // fanout members, default runtime.NumCPU()
-	FanoutID     uint16        // default DefaultFanoutID
+	FanoutID     uint16        // used as is: 0 is a valid group
 	BlockSize    int           // ring block bytes, default 1 MiB
 	Blocks       int           // ring blocks per core, default 64
 	BlockTimeout time.Duration // retire partially filled blocks, default 10ms
@@ -87,9 +88,6 @@ func Open(cfg Config) (*Engine, error) {
 func withDefaults(c Config) Config {
 	if c.Cores <= 0 {
 		c.Cores = runtime.NumCPU()
-	}
-	if c.FanoutID == 0 {
-		c.FanoutID = DefaultFanoutID
 	}
 	if c.BlockSize <= 0 {
 		c.BlockSize = 1 << 20

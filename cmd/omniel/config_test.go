@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yaklang/omniel/internal/capture"
 )
 
 func TestParseArgsFlagsOverrideFile(t *testing.T) {
@@ -126,5 +128,18 @@ notify:
 	}
 	if _, err := parseArgs([]string{"-config", invalidPath}); err == nil {
 		t.Fatalf("expected validation error for feishu channel without url")
+	}
+}
+
+func TestFanoutIDConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "omniel.yaml")
+	for in, want := range map[string]uint16{"": capture.DefaultFanoutID, "  fanout_id: 0\n": 0, "  fanout_id: 7\n": 7} {
+		if err := os.WriteFile(path, []byte("capture:\n  interface: eth1\n"+in), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := parseArgs([]string{"-config", path})
+		if err != nil || cfg.Capture.FanoutID != want {
+			t.Errorf("%q: fanout ID %d, %v; want %d", in, cfg.Capture.FanoutID, err, want)
+		}
 	}
 }
