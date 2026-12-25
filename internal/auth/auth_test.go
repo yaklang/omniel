@@ -11,7 +11,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -231,6 +233,57 @@ func TestLoginThrottling(t *testing.T) {
 	acts := e.auditActions()
 	if len(acts[actionLoginFailed]) != userMaxFails+ipMaxFails || len(acts[actionLoginLocked]) != 2 || len(acts[actionLogin]) != 1 {
 		t.Fatalf("audit %d failed, %d locked, %d ok", len(acts[actionLoginFailed]), len(acts[actionLoginLocked]), len(acts[actionLogin]))
+	}
+}
+
+// loginAll sends one login per user name at the same time and counts the
+// response codes.
+func (e *env) loginAll(users []string, pw string) map[int]int {
+	e.t.Helper()
+	codes := make([]int, len(users))
+	var wg sync.WaitGroup
+	for i, u := range users {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, codes[i] = e.login(u, pw)
+		}()
+	}
+	wg.Wait()
+	n := map[int]int{}
+	for _, c := range codes {
+		n[c]++
+	}
+	return n
+}
+
+func TestLoginThrottlingCountsConcurrentAttempts(t *testing.T) {
+	e := newEnv(t)
+	var sameUser, manyUsers []string
+	for range 2 * userMaxFails {
+		sameUser = append(sameUser, "admin")
+	}
+	for i := range ipMaxFails + 5 {
+		manyUsers = append(manyUsers, "nobody"+strconv.Itoa(i))
+	}
+	for round := range 30 {
+		// Correct passwords are never refused, however many arrive at once.
+		if n := e.loginAll(sameUser, adminPW); n[http.StatusOK] != len(sameUser) {
+			t.Fatalf("round %d: right password: %v", round, n)
+		}
+		if n := e.loginAll(sameUser, "wrong-password"); n[http.StatusUnauthorized] != userMaxFails || n[http.StatusTooManyRequests] != len(sameUser)-userMaxFails {
+			t.Fatalf("round %d: one user: %v", round, n)
+		}
+		e.clock = e.clock.Add(lockDuration + time.Second)
+		if n := e.loginAll(manyUsers, "wrong-password"); n[http.StatusUnauthorized] != ipMaxFails || n[http.StatusTooManyRequests] != len(manyUsers)-ipMaxFails {
+			t.Fatalf("round %d: one address: %v", round, n)
+		}
+		e.clock = e.clock.Add(lockDuration + time.Second)
+	}
+	for key, s := range e.s.limiter.m {
+		if s.pending != 0 {
+			t.Errorf("%s: %d attempts left pending", key, s.pending)
+		}
 	}
 }
 

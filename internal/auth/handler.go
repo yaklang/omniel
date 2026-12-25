@@ -196,15 +196,15 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 // it writes the response and audits it; action names the attempt.
 func (s *Service) checkCredentials(w http.ResponseWriter, r *http.Request, name, pw, action string) (userRecord, int) {
 	now, ip := s.now(), s.clientIP(r)
-	userKey, ipKey := "user:"+name, "ip:"+ip
+	// The address counter survives a success: a known password must not
+	// unlock guessing on other accounts.
+	attempts := []attempt{{"user:" + name, userMaxFails, true}, {"ip:" + ip, ipMaxFails, false}}
 	anon := principal{user: name}
-	for _, key := range []string{userKey, ipKey} {
-		if d := s.limiter.locked(key, now); d > 0 {
-			s.record(r, anon, actionLoginLocked, action, "locked "+strings.SplitN(key, ":", 2)[0], http.StatusTooManyRequests)
-			w.Header().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
-			writeError(w, http.StatusTooManyRequests, "too many failed attempts, try again later")
-			return userRecord{}, http.StatusTooManyRequests
-		}
+	if key, d := s.limiter.begin(attempts, now); d > 0 {
+		s.record(r, anon, actionLoginLocked, action, "locked "+strings.SplitN(key, ":", 2)[0], http.StatusTooManyRequests)
+		w.Header().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "too many failed attempts, try again later")
+		return userRecord{}, http.StatusTooManyRequests
 	}
 	u, ok := s.users.get(name)
 	hash := dummyHash
@@ -214,16 +214,13 @@ func (s *Service) checkCredentials(w http.ResponseWriter, r *http.Request, name,
 	hashSlots <- struct{}{}
 	match := checkPassword(hash, pw)
 	<-hashSlots
-	if !match || !ok {
-		s.limiter.fail(userKey, userMaxFails, now)
-		s.limiter.fail(ipKey, ipMaxFails, now)
+	failed := !match || !ok
+	s.limiter.finish(attempts, failed, now)
+	if failed {
 		s.record(r, anon, actionLoginFailed, action, "", http.StatusUnauthorized)
 		writeError(w, http.StatusUnauthorized, errBadCredentials.Error())
 		return userRecord{}, http.StatusUnauthorized
 	}
-	// The address counter is kept: a known password must not unlock
-	// guessing on other accounts.
-	s.limiter.reset(userKey)
 	return u, http.StatusOK
 }
 
