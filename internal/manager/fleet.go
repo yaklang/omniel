@@ -114,7 +114,7 @@ func (f *fleet) run(ctx context.Context) {
 
 // sync gives the federated database one Merge table per probe table, with
 // the columns of the probe database that has the most (the newest schema).
-// Merge tables hold no data, so a stale one is simply recreated.
+// Merge tables hold no data, so a stale one is simply replaced.
 func (f *fleet) sync(ctx context.Context) error {
 	c := f.cfg
 	if _, err := f.query(ctx, "CREATE DATABASE IF NOT EXISTS "+c.Database, nil); err != nil {
@@ -183,10 +183,8 @@ func (f *fleet) createMerge(ctx context.Context, table string, cols [][2]string)
 		fmt.Fprintf(&b, "`%s` %s", strings.ReplaceAll(col[0], "`", ""), col[1])
 	}
 	c := f.cfg
-	if _, err := f.query(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s.%s", c.Database, table), nil); err != nil {
-		return err
-	}
-	ddl := fmt.Sprintf("CREATE TABLE %s.%s (%s) ENGINE = Merge(REGEXP('^%s'), '^%s$')", c.Database, table, b.String(), c.ProbePrefix, table)
+	// Atomic: queries see the old table until the new one is in place.
+	ddl := fmt.Sprintf("CREATE OR REPLACE TABLE %s.%s (%s) ENGINE = Merge(REGEXP('^%s'), '^%s$')", c.Database, table, b.String(), c.ProbePrefix, table)
 	if _, err := f.query(ctx, ddl, nil); err != nil {
 		return err
 	}
