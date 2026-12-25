@@ -234,20 +234,21 @@ func icsWrite(e *Event) (string, bool) {
 	return "", false
 }
 
-// modbusEcho reports whether a request may be the reply to a write whose
-// request was not captured. Replies to FC 5, 6 and 22 repeat the request, so
-// shark takes the first one for a request and only the ports tell them
-// apart: a reply goes from the server port to an ephemeral one. Other
-// writes differ from their replies and need no port check.
+// modbusEcho reports whether a request is the reply to a write whose request
+// was not captured. Replies to FC 5, 6 and 22 repeat the request, so shark
+// takes the first one for a request. Port 502 on one side only marks the
+// server. Otherwise the side seen first is the client, unless the capture
+// began with server traffic and the ports show it. Other writes differ from
+// their replies.
 func modbusEcho(e *Event, s map[string]any) bool {
 	if fc, _ := num(s["Function Code"]); fc != 5 && fc != 6 && fc != 22 {
 		return false
 	}
 	src, dst := endpointPort(e.Source), endpointPort(e.Destination)
-	if src == 502 || dst == 502 {
-		return dst != 502
+	if (src == 502) != (dst == 502) {
+		return src == 502
 	}
-	return src < ephemeralPort && dst >= ephemeralPort
+	return e.Direction == 1 && (src < ephemeralPort || dst >= ephemeralPort)
 }
 
 func modbusWrite(f map[string]any) (string, bool) {

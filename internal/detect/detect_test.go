@@ -40,7 +40,8 @@ func sessionEvents(t *testing.T, port uint16, msgs ...msg) []*shark.Event {
 	return portEvents(t, 50000, port, msgs...)
 }
 
-// portEvents is sessionEvents with a chosen client port.
+// portEvents is sessionEvents with a chosen client port. Direction 0 is the
+// side seen first.
 func portEvents(t *testing.T, client, port uint16, msgs ...msg) []*shark.Event {
 	t.Helper()
 	s, err := shark.NewSession("tcp", client, port, shark.Budget{})
@@ -164,6 +165,7 @@ func TestModbusWriteDirection(t *testing.T) {
 	multiReply := unhex("000300000006011000000002")
 	const (
 		singleDetail = "modbus unit=1 fc=6 write register address=100"
+		maskDetail   = "modbus unit=1 fc=22 mask write register address=1"
 		multiDetail  = "modbus unit=1 fc=16 write registers address=0 quantity=2"
 	)
 	for _, c := range []struct {
@@ -177,9 +179,16 @@ func TestModbusWriteDirection(t *testing.T) {
 		{"multiple write from 502 off port", 502, 1502, []msg{{0, multi}, {1, multiReply}}, multiDetail},
 		{"single write off port", 50000, 1502, []msg{{0, single}, {1, single}}, singleDetail},
 		{"single write off port, low client port", 1024, 1502, []msg{{0, single}, {1, single}}, singleDetail},
+		{"single write to high port, low client port", 1024, 50200, []msg{{0, single}, {1, single}}, singleDetail},
+		{"mask write to high port, low client port", 1024, 50200, []msg{{0, mask}, {1, mask}}, maskDetail},
+		{"single write, server seen first", 502, 50000, []msg{{1, single}, {0, single}}, singleDetail},
+		{"single write off port, server seen first", 1502, 50000, []msg{{1, single}, {0, single}}, singleDetail},
 		{"echo only", 50000, 502, []msg{{1, single}}, ""},
 		{"echo only, low client port", 1024, 502, []msg{{1, single}}, ""},
 		{"echo only off port", 50000, 1502, []msg{{1, single}}, ""},
+		{"echo only off port, low client port", 1024, 1502, []msg{{1, single}}, ""},
+		{"echo only from high port", 50000, 50200, []msg{{1, single}}, ""},
+		{"echo only between 502 ports", 502, 502, []msg{{1, single}}, ""},
 		{"mask write echo only off port", 50000, 1502, []msg{{1, mask}}, ""},
 	} {
 		expect(t, c.name, run(portEvents(t, c.client, c.port, c.msgs...)...), 9100007, c.detail)
