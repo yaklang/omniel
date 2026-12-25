@@ -63,6 +63,7 @@ type core struct {
 	bufs   map[string][]schema.Row
 	oldest time.Time // wall time of the oldest buffered row
 	seen   time.Time // wall time of the last event
+	send   func(batch)
 }
 
 // Sink is a pipeline.EventSink and detect.AlertSink writing to ClickHouse.
@@ -109,7 +110,7 @@ func start(cfg Config, conn driver.Conn) *Sink {
 	s := &Sink{cfg: cfg, conn: conn, queue: make(chan batch, cfg.QueueBatches), stop: make(chan struct{}), idle: make(chan struct{})}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	for range cfg.Cores + 1 {
-		c := &core{bufs: map[string][]schema.Row{}}
+		c := &core{bufs: map[string][]schema.Row{}, send: s.enqueue}
 		c.mapper = schema.NewMapper(func(r schema.Row) { s.buffer(c, r) })
 		c.mapper.Timeout = cfg.PairTimeout
 		c.mapper.ProtocolEventsPerSec = cfg.ProtocolEventsPerSec
@@ -223,7 +224,7 @@ func (s *Sink) buffer(c *core, r schema.Row) {
 		return
 	}
 	delete(c.bufs, t)
-	s.enqueue(batch{t, buf})
+	c.send(batch{t, buf})
 }
 
 func (s *Sink) enqueue(b batch) {
@@ -258,7 +259,7 @@ func (s *Sink) ticker() {
 					c.mapper.Expire(c.mapper.Last().Add(idle))
 				}
 				if !c.oldest.IsZero() && now.Sub(c.oldest) >= s.cfg.FlushInterval {
-					s.flush(c, s.enqueue)
+					s.flush(c)
 				}
 				c.mu.Unlock()
 			}
@@ -267,10 +268,10 @@ func (s *Sink) ticker() {
 }
 
 // flush runs under c.mu.
-func (s *Sink) flush(c *core, send func(batch)) {
+func (s *Sink) flush(c *core) {
 	for t, buf := range c.bufs {
 		delete(c.bufs, t)
-		send(batch{t, buf})
+		c.send(batch{t, buf})
 	}
 	c.oldest = time.Time{}
 }
@@ -385,8 +386,9 @@ func (s *Sink) Close() error {
 	<-s.idle
 	for _, c := range s.cores {
 		c.mu.Lock()
+		c.send = func(b batch) { s.queue <- b } // wait for the writers
 		c.mapper.Close()
-		s.flush(c, func(b batch) { s.queue <- b })
+		s.flush(c)
 		c.mu.Unlock()
 	}
 	close(s.queue)
