@@ -60,7 +60,7 @@ func longestLabel(name string) int {
 	return n
 }
 
-// dnsLargeTXT skips SPF, DKIM and DMARC records, which start with "v=".
+// dnsLargeTXT skips SPF, DKIM and DMARC records.
 func dnsLargeTXT(e *Event) (string, bool) {
 	if len(e.Raw) < dnsMaxTXT {
 		return "", false
@@ -74,13 +74,20 @@ func dnsLargeTXT(e *Event) (string, bool) {
 				continue
 			}
 			text := strings.Join(strs(a["Text"]), "")
-			if len(text) > dnsMaxTXT && !strings.HasPrefix(text, "v=") {
+			if len(text) > dnsMaxTXT && !mailPolicy(text) {
 				name, _ := a["Name"].(string)
 				return fmt.Sprintf("name=%s txt_bytes=%d", name, len(text)), true
 			}
 		}
 		return "", false
 	})
+}
+
+// mailPolicy reports whether a TXT record starts with the version tag of
+// SPF, DKIM or DMARC.
+func mailPolicy(text string) bool {
+	tag := text[:max(strings.IndexAny(text, " \t;"), 0)]
+	return strings.EqualFold(tag, "v=spf1") || strings.EqualFold(tag, "v=DKIM1") || strings.EqualFold(tag, "v=DMARC1")
 }
 
 var tlsPorts = map[uint16]bool{

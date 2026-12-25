@@ -202,6 +202,12 @@ func TestDNSTunnel(t *testing.T) {
 	expect(t, "short", run(query("www.example.com")), 0, "")
 	expect(t, "large txt", run(txt(big[:120], big[:120])), 9100002, "name=t.example.com txt_bytes=240")
 	expect(t, "spf", run(txt("v=spf1 "+big)), 0, "")
+	expect(t, "spf upper case", run(txt("V=SPF1 "+big)), 0, "")
+	expect(t, "dkim", run(txt("v=DKIM1; k=rsa; p="+big[:120], big[:120])), 0, "")
+	expect(t, "dkim space before semicolon", run(txt("v=DKIM1 ; p="+big)), 0, "")
+	expect(t, "dmarc", run(txt("v=DMARC1; p=none; rua="+big)), 0, "")
+	expect(t, "unknown version", run(txt("v="+big)), 9100002, "name=t.example.com txt_bytes=242")
+	expect(t, "longer version", run(txt("v=spf10 "+big)), 9100002, "name=t.example.com txt_bytes=248")
 	expect(t, "small txt", run(txt("hello")), 0, "")
 }
 
