@@ -39,7 +39,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		Filename: `share\doc.txt`, MIME: "text/plain", DeclaredSize: 5, Size: 3, Incomplete: "3 of 5 declared bytes"}
 	s.WriteFile(newRow(exe, StorageStored))
 	s.WriteFile(newRow(smb, StorageIncomplete))
-	s.flush()
+	s.flush(ctx)
 	if st := s.Stats(); st.Inserted != 2 {
 		t.Fatalf("%+v", st)
 	}
