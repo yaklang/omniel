@@ -182,6 +182,35 @@ func TestDHCPAttribution(t *testing.T) {
 	}
 }
 
+// A flush between a client's REQUEST and the ACK keeps what the client said,
+// until the request is too old to be answered.
+func TestDHCPPendingAcrossDrain(t *testing.T) {
+	mac := []byte{0, 0, 0, 0, 0, 1}
+	request := event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "Xid": uint32(1), "CHADDR": mac,
+		"Hostname": []byte("a")}, nil, nil)
+	ack := event("dhcp", "udp", "10.0.0.254:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac,
+		"Offered IP": "10.0.0.5"}, nil, nil)
+	c := NewCollector(Config{})
+	c.WriteEvent(0, request)
+	c.Drain()
+	c.Drain()
+	c.WriteEvent(0, ack)
+	hosts, _ := drain(t, c)
+	if h := hosts["10.0.0.5"]; h == nil || !slices.Equal(h.Hostnames, []string{"a"}) {
+		t.Fatalf("after a flush: %+v", h)
+	}
+
+	c.WriteEvent(0, request)
+	for k, v := range c.dhcp {
+		v.seen = v.seen.Add(-dhcpTTL - time.Second)
+		c.dhcp[k] = v
+	}
+	c.Drain()
+	if len(c.dhcp) != 0 {
+		t.Fatalf("%d expired requests kept", len(c.dhcp))
+	}
+}
+
 func TestIdentity(t *testing.T) {
 	c := NewCollector(Config{Cores: 2})
 	mac := []byte{0x00, 0x51, 0x8a, 0x93, 0xd2, 0xf6}
