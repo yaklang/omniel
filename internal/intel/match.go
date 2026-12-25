@@ -42,7 +42,7 @@ func (g *Engine) WriteEvent(_ int, e *shark.Event) error {
 	}
 	m := match{sink: g.sink, event: e}
 	switch e.Protocol {
-	case "tls":
+	case "tls", "quic", "dtls":
 		for _, f := range g.feeds {
 			if x := f.current.Load(); x != nil {
 				m.tls(x, e.Session)
@@ -129,23 +129,42 @@ func (m *match) dns(x *index, f map[string]any) {
 	}
 }
 
+func list(v any) []map[string]any { l, _ := v.([]map[string]any); return l }
+
+// tls matches the handshake messages of a TLS, QUIC or DTLS event. TLS and
+// QUIC describe the hello in the session, DTLS in the message itself.
 func (m *match) tls(x *index, s map[string]any) {
-	// SNI persists on later records. Use the current handshake message
-	// to avoid alerting again on every encrypted record.
-	msgs, _ := s["Handshake Messages"].([]map[string]any)
-	for _, msg := range msgs {
-		switch msg["Type"] {
-		case byte(1), 1:
-			m.domain(x, "sni", str(s["SNI"]))
-			m.fingerprint(x, "ja3", str(s["JA3"]))
-			m.fingerprint(x, "ja4", str(s["JA4"]))
-		case byte(2), 2:
-			m.fingerprint(x, "ja3s", str(s["JA3S"]))
-		case byte(11), 11:
-			certs, _ := msg["Certificates"].([]map[string]any)
-			for _, cert := range certs {
-				m.fingerprint(x, "cert_sha256", str(cert["SHA256"]))
+	switch m.event.Protocol {
+	case "tls":
+		for _, msg := range list(s["Handshake Messages"]) {
+			m.handshake(x, s, msg)
+		}
+	case "quic":
+		for _, msg := range list(s["TLS Handshakes"]) {
+			m.handshake(x, s, msg)
+		}
+	case "dtls":
+		for _, record := range list(s["Records"]) {
+			for _, msg := range list(record["Handshakes"]) {
+				m.handshake(x, msg, msg)
 			}
+		}
+	}
+}
+
+// SNI persists on later records. Use the current handshake message
+// to avoid alerting again on every encrypted record.
+func (m *match) handshake(x *index, hello, msg map[string]any) {
+	switch msg["Type"] {
+	case byte(1), 1:
+		m.domain(x, "sni", str(hello["SNI"]))
+		m.fingerprint(x, "ja3", str(hello["JA3"]))
+		m.fingerprint(x, "ja4", str(hello["JA4"]))
+	case byte(2), 2:
+		m.fingerprint(x, "ja3s", str(hello["JA3S"]))
+	case byte(11), 11:
+		for _, cert := range list(msg["Certificates"]) {
+			m.fingerprint(x, "cert_sha256", str(cert["SHA256"]))
 		}
 	}
 }

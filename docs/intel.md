@@ -53,15 +53,17 @@ url,http://example.test/path?q=1
 - `ip` and `cidr` cover both families. An IP list can also contain CIDRs.
   Both endpoints are inspected at flow close and answer addresses on DNS
   responses. Overlapping prefixes and multiple sources can each match.
-- `domain` matches a DNS question on a query, TLS ClientHello SNI and
-  HTTP Host, including subdomains at label boundaries. Case and the final
-  dot are ignored. Supply the base name without a wildcard.
+- `domain` matches a DNS question on a query, the ClientHello SNI of TLS,
+  QUIC and DTLS, and HTTP Host, including subdomains at label boundaries.
+  Case and the final dot are ignored. Supply the base name without a
+  wildcard.
 - `url` matches HTTP request targets. Origin form uses http and Host.
   Absolute form carries its own http or https scheme. Default ports are
   normalized. The escaped path and query are case-sensitive. HTTPS paths
   inside encrypted TLS records are unavailable.
-- `ja3`, `ja4`, `ja3s` and `cert_sha256` match TLS hellos and visible
-  certificates in the chain. Hex digests use contiguous digits.
+- `ja3`, `ja4` and `ja3s` match TLS and QUIC hellos, `cert_sha256` visible
+  certificates in the chain of TLS and DTLS. Hex digests use contiguous
+  digits.
   `md5`, `sha1` and `sha256` match files rebuilt from traffic, see
   [files.md](files.md).
 

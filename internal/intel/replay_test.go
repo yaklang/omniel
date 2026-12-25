@@ -63,3 +63,36 @@ func TestWorkerReplay(t *testing.T) {
 	}
 	r.check(t, "query", "answer", "host", "url", "dst_ip", "dst_ip")
 }
+
+func TestDTLSReplay(t *testing.T) {
+	g, r := engine(t, "domain", "omniel.test")
+	w, err := capture.NewWorker(0, capture.Options{Events: g, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "sub.omniel.test"
+	n := byte(len(name))
+	ext := append([]byte{0, 0, 0, n + 5, 0, n + 3, 0, 0, n}, name...)
+	hello := append([]byte{0xfe, 0xfd}, make([]byte, 32)...)                            // version, random
+	hello = append(hello, 0, 0, 0, 2, 0xc0, 0x2b, 1, 0, 0, byte(len(ext)))              // session, cookie, suites, compression
+	hello = append(hello, ext...)                                                       // SNI
+	size := byte(len(hello))                                                            // one unfragmented message
+	msg := append([]byte{1, 0, 0, size, 0, 0, 0, 0, 0, 0, 0, size}, hello...)           // handshake header
+	rec := append([]byte{22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, size + 12}, msg...) // record header
+
+	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 9)}
+	udp := &layers.UDP{SrcPort: 40000, DstPort: 4433}
+	udp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, udp, gopacket.Payload(rec)); err != nil {
+		t.Fatal(err)
+	}
+	wire := buf.Bytes()
+	for i := range 2 { // the retransmission does not alert again
+		w.Feed(wire, gopacket.CaptureInfo{Timestamp: time.Unix(1800000000, int64(i)), CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r.check(t, "sni")
+}
