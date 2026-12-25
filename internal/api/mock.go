@@ -1127,8 +1127,14 @@ func normalizePage(page, pageSize int) (int, int) {
 	return page, pageSize
 }
 
+// pageOffset is the number of rows before page. It saturates instead of
+// overflowing, so a page past the end is empty however large its number is.
+func pageOffset(page, pageSize int) int {
+	return min(page-1, math.MaxInt/pageSize) * pageSize
+}
+
 func sliceBounds(total, page, pageSize int) (int, int) {
-	start := (page - 1) * pageSize
+	start := pageOffset(page, pageSize)
 	if start >= total {
 		return total, total
 	}

@@ -6,10 +6,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -394,6 +397,44 @@ func TestAPIPCAPDownloadRealPcapStore(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Fatalf("error %v mapped to %d, want %d", tc.err, rec.Code, tc.want)
 		}
+	}
+}
+
+// A page past the end is empty, however large its number is.
+func TestPageNumberDoesNotOverflow(t *testing.T) {
+	var offsets []uint64
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sql, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(sql), "OFFSET") {
+			io.WriteString(w, `{"total":"3"}`)
+			return
+		}
+		n, err := strconv.ParseUint(r.URL.Query().Get("param_offset"), 10, 64)
+		if err != nil || !strings.Contains(string(sql), "{offset:UInt64}") {
+			http.Error(w, "bad offset", http.StatusBadRequest)
+			return
+		}
+		offsets = append(offsets, n)
+	}))
+	defer ch.Close()
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: ch.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, srv := range map[string]*Server{"mock": NewServer(ServerConfig{}), "clickhouse": NewServer(ServerConfig{Store: store})} {
+		for _, path := range []string{"flows", "protocols", "alerts"} {
+			for _, page := range []int{21474838, 1<<61 + 1, math.MaxInt} {
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/"+path+"?page_size=200&page="+strconv.Itoa(page), nil))
+				var res PageResult[json.RawMessage]
+				if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusOK || len(res.Items) != 0 || res.Total == 0 || res.Page != page {
+					t.Errorf("%s %s page %d: %d %.200s", name, path, page, rec.Code, rec.Body)
+				}
+			}
+		}
+	}
+	if len(offsets) != 9 || slices.Min(offsets) != 21474837*200 {
+		t.Errorf("offsets %d", offsets)
 	}
 }
 

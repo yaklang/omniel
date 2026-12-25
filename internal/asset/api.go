@@ -3,6 +3,7 @@ package asset
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -79,7 +80,7 @@ func (s *Store) handleList(w http.ResponseWriter, r *http.Request) {
 		ICS:     ics,
 		Query:   strings.TrimSpace(q.Get("q")),
 		Limit:   size,
-		Offset:  (page - 1) * size,
+		Offset:  min(page-1, math.MaxInt/size) * size, // no overflow
 	})
 	if err != nil {
 		writeError(w, err)

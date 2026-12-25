@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -70,7 +71,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		CommunityID: strings.TrimSpace(q.Get("community_id")),
 		Stored:      stored,
 		Limit:       size,
-		Offset:      (page - 1) * size,
+		Offset:      min(page-1, math.MaxInt/size) * size, // no overflow
 	})
 	if err != nil {
 		writeError(w, err)

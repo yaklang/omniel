@@ -152,9 +152,9 @@ func (s *ClickHouseStore) QueryFlows(ctx context.Context, f FlowFilter) (PageRes
 		return PageResult[Flow]{}, err
 	}
 	params["limit"] = strconv.Itoa(pageSize)
-	params["offset"] = strconv.Itoa((page - 1) * pageSize)
+	params["offset"] = strconv.Itoa(pageOffset(page, pageSize))
 	var raw []chFlowRow
-	err = s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s LIMIT {limit:UInt32} OFFSET {offset:UInt32} FORMAT JSONEachRow",
+	err = s.queryRows(ctx, fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s LIMIT {limit:UInt32} OFFSET {offset:UInt64} FORMAT JSONEachRow",
 		s.connColumns(), conn, where, flowOrderClause(f.SortBy, f.SortOrder)), params, &raw)
 	if err != nil {
 		return PageResult[Flow]{}, err
@@ -218,14 +218,14 @@ func (s *ClickHouseStore) QueryProtocols(ctx context.Context, f ProtocolFilter) 
 		return PageResult[ProtocolLog]{}, err
 	}
 	params["limit"] = strconv.Itoa(pageSize)
-	params["offset"] = strconv.Itoa((page - 1) * pageSize)
+	params["offset"] = strconv.Itoa(pageOffset(page, pageSize))
 	var raw []chProtocolRow
 	err = s.queryRows(ctx, `SELECT hex(cityHash64(protocol, ts, community_id, fields)) AS id, protocol,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, transport,
 	toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, fields
 FROM (`+union+`)
 ORDER BY ts DESC
-LIMIT {limit:UInt32} OFFSET {offset:UInt32}
+LIMIT {limit:UInt32} OFFSET {offset:UInt64}
 FORMAT JSONEachRow`, params, &raw)
 	if err != nil {
 		return PageResult[ProtocolLog]{}, err
@@ -300,14 +300,14 @@ func (s *ClickHouseStore) QueryAlerts(ctx context.Context, f AlertFilter) (Alert
 	}
 
 	params["limit"] = strconv.Itoa(pageSize)
-	params["offset"] = strconv.Itoa((page - 1) * pageSize)
+	params["offset"] = strconv.Itoa(pageOffset(page, pageSize))
 	var raw []chAlertRow
 	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail)) AS id,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, source, type, signature_id, signature, category, severity,
 	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail
 FROM `+alerts+` `+where+`
 ORDER BY ts DESC
-LIMIT {limit:UInt32} OFFSET {offset:UInt32}
+LIMIT {limit:UInt32} OFFSET {offset:UInt64}
 FORMAT JSONEachRow`, params, &raw)
 	if err != nil {
 		return AlertPageResult{}, err
