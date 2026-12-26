@@ -54,6 +54,7 @@ func TestParseArgsRejects(t *testing.T) {
 		{"-i", "eth1", "-cores", "64", "-pcap-max", "1GiB"}, // less than one block per core
 		{"-i", "eth1", "-pcap-max", "10XB"},
 		{"-i", "eth1", "-config", debug}, // debug endpoints off loopback
+		{"-i", "eth1", "-ttl-days", "-1"},
 	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("%q: no error", args)
