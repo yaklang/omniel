@@ -159,7 +159,11 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(m.cfg.EnrollToken)) != 1 {
-		slog.Warn("enrollment with a wrong token", "name", req.Name, "remote", r.RemoteAddr)
+		name := req.Name
+		if !agent.ValidName(name) {
+			name = "(invalid)"
+		}
+		slog.Warn("enrollment with a wrong token", "name", name, "remote", r.RemoteAddr)
 		writeError(w, http.StatusUnauthorized, "wrong enrollment token")
 		return
 	}
