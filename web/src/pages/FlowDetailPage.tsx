@@ -85,7 +85,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
             <span>{copied ? '已复制 Community ID' : '复制 Community ID'}</span>
           </button>
           <a
-            href={buildPCAPUrl(flow.community_id, flow.first_seen_ns, flow.last_seen_ns, flow.vlan ?? 0)}
+            href={buildPCAPUrl(flow.community_id, flow.first_seen_ns, flow.last_seen_ns, flow.vlan ?? 0, flow.probe)}
             className="btn btn-primary"
           >
             <IconDownload size={15} />

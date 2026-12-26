@@ -8,12 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/yaklang/omniel/internal/agent"
+	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
@@ -193,6 +195,62 @@ func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
 	m.mu.Unlock()
 	if back {
 		t.Fatal("deleted probe still heartbeating")
+	}
+}
+
+// The PCAP route takes the packets from the probe it is given, and from the
+// most recent online one otherwise.
+func TestPCAPRouteSelectsProbe(t *testing.T) {
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "omniel_probe_west\nomniel_probe_east\n")
+	}))
+	defer ch.Close()
+	m, agentURL, _ := startManager(t)
+	m.fleet.cfg.HTTP = ch.URL
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	nodes := map[string]*fakeNode{}
+	for _, name := range []string{"east", "west"} {
+		ag, err := newAgent(t, agentURL, name, testToken, m.CAFingerprint())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mc, err := ag.Bootstrap(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag.Applied(mc, nil, nil)
+		node := &fakeNode{pcap: []byte("a capture of the " + name + " probe")}
+		nodes[name] = node
+		wg.Add(1)
+		go func() { defer wg.Done(); ag.Run(ctx, node) }()
+	}
+	eventually(t, "both probes online", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.online(m.live["east"]) && m.online(m.live["west"])
+	})
+	srv := api.NewServer(api.ServerConfig{PCAP: m})
+	get := func(probe string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/flows/pcap?community_id=1:x&probe="+url.QueryEscape(probe), nil))
+		return rec
+	}
+	for probe, want := range map[string]string{"": "west", "west": "west", "east": "east"} {
+		if rec := get(probe); rec.Code != http.StatusOK || rec.Body.String() != string(nodes[want].pcap) {
+			t.Errorf("probe %q: %d %q, want the packets of %s", probe, rec.Code, rec.Body, want)
+		}
+	}
+	// The chosen probe's error is reported, not another probe's packets.
+	nodes["east"].mu.Lock()
+	nodes["east"].err = pcapstore.ErrEvicted
+	nodes["east"].mu.Unlock()
+	if rec := get("east"); rec.Code != http.StatusGone {
+		t.Errorf("evicted on east: %d %q", rec.Code, rec.Body)
+	}
+	if rec := get("north"); rec.Code == http.StatusOK {
+		t.Errorf("unknown probe: %d %q", rec.Code, rec.Body)
 	}
 }
 

@@ -302,7 +302,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                           </td>
                           <td>
                             <a
-                              href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns, fl.vlan ?? 0)}
+                              href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns, fl.vlan ?? 0, fl.probe)}
                               className="btn-icon"
                               title="下载 PCAP"
                               onClick={(e) => e.stopPropagation()}

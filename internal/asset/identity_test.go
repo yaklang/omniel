@@ -1,7 +1,9 @@
 package asset
 
 import (
+	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -253,15 +255,48 @@ func TestBACnetRouter(t *testing.T) {
 	}
 }
 
-// A BBMD (192.168.0.1) forwards an I-Am of 10.20.0.5 from another subnet.
+// A BBMD (192.168.0.1) forwards I-Am messages. The devices they name are
+// recorded behind the BBMD; the addresses it names as their origin, one of
+// them an asset of its own, gain nothing.
 func TestBACnetBBMD(t *testing.T) {
-	c := NewCollector(Config{Cores: 1})
-	c.WriteEvent(0, event("bacnet", "udp", "192.168.0.1:47808", "192.168.0.255:47808", nil, map[string]any{"Service": "I-Am",
-		"Device Instance": uint32(77), "Vendor ID": uint32(24), "Original Source Address": "10.20.0.5", "Original Source Port": uint16(47808)}, nil))
+	c := NewCollector(Config{Cores: 1, Networks: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16")}})
+	forwarded := func(origin string, session map[string]any) {
+		session["Original Source Address"], session["Original Source Port"] = origin, uint16(47808)
+		c.WriteEvent(0, event("bacnet", "udp", "192.168.0.1:47808", "192.168.0.255:47808", nil, session, nil))
+	}
+	iAm := func(instance uint32) map[string]any {
+		return map[string]any{"Service": "I-Am", "Device Instance": instance, "Vendor ID": uint32(24)}
+	}
+	routed := iAm(78)
+	routed["Source Network"], routed["Source MAC"] = uint16(4), "56"
+	c.WriteEvent(0, event("bacnet", "udp", "10.20.0.5:47808", "10.20.0.255:47808", nil, iAm(5), nil))
+	forwarded("10.20.0.5", iAm(77))
+	forwarded("10.20.0.6", routed)
+	forwarded("10.20.0.7", map[string]any{"Service": "Who-Is"})
+	forwarded("10.20.0.8", map[string]any{"Network Message": "I-Am-Router-To-Network"})
+	forwarded("203.0.113.9", iAm(79)) // outside the inventoried networks
+	forwarded("192.168.0.1", iAm(1))  // the BBMD's own device
+
 	hosts, _ := drain(t, c)
 	bbmd, dev := hosts["192.168.0.1"], hosts["10.20.0.5"]
-	if bbmd == nil || dev == nil || !slices.Equal(bbmd.ICS, []string{"bacnet bbmd"}) || !slices.Equal(dev.ICS, []string{"bacnet device"}) ||
-		len(bbmd.Identity) != 0 || !slices.Contains(dev.Identity, "bacnet Device Instance: 77") {
-		t.Fatalf("bbmd %+v device %+v", bbmd, dev)
+	if len(hosts) != 2 || bbmd == nil || dev == nil {
+		t.Fatalf("hosts %v", keys(hosts))
+	}
+	if !slices.Equal(bbmd.ICS, []string{"bacnet bbmd", "bacnet device"}) || !slices.Equal(bbmd.Identity, []string{"bacnet Device Instance: 1", "bacnet Vendor ID: 24"}) {
+		t.Errorf("bbmd %+v", bbmd)
+	}
+	if !slices.Equal(dev.ICS, []string{"bacnet device"}) || !slices.Equal(dev.Identity, []string{"bacnet Device Instance: 5", "bacnet Vendor ID: 24"}) {
+		t.Errorf("device %+v", dev)
+	}
+	got := map[string][]string{}
+	for _, d := range c.DrainSubDevices() {
+		got[fmt.Sprintf("%s %d %s", d.IP, d.Network, d.MAC)] = d.Identity
+	}
+	want := map[string][]string{
+		"192.168.0.1 0 10.20.0.5:47808": {"bacnet Device Instance: 77", "bacnet Vendor ID: 24"},
+		"192.168.0.1 4 56":              {"bacnet Device Instance: 78", "bacnet Vendor ID: 24"},
+	}
+	if !maps.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("subdevices %v, want %v", got, want)
 	}
 }

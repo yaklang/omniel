@@ -18,7 +18,7 @@ shark events carry no VLAN and TCP flow records report 0.
 | OS hints | DHCP vendor class; SMB1 native OS; HTTP User-Agent platform; server banners naming an OS; mDNS `_device-info` model; initial TTL of SYN packets |
 | Identity facts | Fields a host reported about itself, kept as `<protocol> <field>: <value>` with shark's field name (table below). Conclusions are drawn from them when reading |
 | Services | Responder port of a flow it accepted (TCP SYN-ACK; mid-stream TCP with a known protocol, lower port as server) or answered (UDP on a port below 1024 or with a known protocol); a flow recorded from the responder's first packet on is turned around by its SYN-ACK or UDP server port. Kept with shark's application protocol and software: HTTP `Server`, SSH server identification, FTP 220 greeting, MySQL server version |
-| ICS | `<protocol> server` / `<protocol> client` for industrial application protocols; Modbus unit IDs; DNP3 outstation/master link addresses; IEC 104 common address; S7 rack/slot from the COTP called TSAP; BACnet I-Am senders; BACnet routers |
+| ICS | `<protocol> server` / `<protocol> client` for industrial application protocols; Modbus unit IDs; DNP3 outstation/master link addresses; IEC 104 common address; S7 rack/slot from the COTP called TSAP; BACnet I-Am senders; BACnet routers and BBMDs |
 | Counters | First/last seen (capture time), flows, packets and bytes sent and received |
 
 ### Identity facts and claims
@@ -28,7 +28,7 @@ shark events carry no VLAN and TCP flow records report 0.
 | `dhcp` | `Parameter Request List` (option 55, the DHCP fingerprint), `Client FQDN` (option 81) | the client, attributed like its host name |
 | `ntlm` | `Version` | the sender of a CHALLENGE or AUTHENTICATE, in SMB, SMB2, HTTP and LDAP |
 | `ntlm` | `NetBIOS Computer Name`, `DNS Computer Name`, `NetBIOS Domain Name`, `DNS Domain Name` | the server, from its CHALLENGE only: the client's AUTHENTICATE echoes the server's target info. A domain equal to the computer name (no domain) is skipped |
-| `bacnet` | `Device Instance`, `Vendor ID` (I-Am); `Object Name`, `Model Name`, `Firmware Revision`, `Application Software Version`, `Location`, `Vendor Name` (ReadProperty answers for the device object) | the device, or the sub-device behind a router |
+| `bacnet` | `Device Instance`, `Vendor ID` (I-Am); `Object Name`, `Model Name`, `Firmware Revision`, `Application Software Version`, `Location`, `Vendor Name` (ReadProperty answers for the device object) | the device, or the sub-device behind a router or BBMD |
 | `modbus` | `Vendor Name`, `Product Code`, `Major Minor Revision`, `Product Name`, `Model Name`, `User Application Name` (Read Device Identification) | the device |
 | `s7comm` | `Manufacturer ID`, `Order Number`, `Module Type Name`, `Firmware Version`, `PLC Name`, `Module Name`, `Serial Number`, `Plant Identification`, `Location` (Read SZL answers) | the PLC |
 | `enip` | `Vendor ID`, `Device Type`, `Product Code`, `Product Name`, `Revision`, `Serial Number` (ListIdentity) | the device |
@@ -57,6 +57,14 @@ the router, keyed by (router IP, network, MAC), and its identity facts go
 to the sub-device instead of the router. The router stays one asset with
 the ICS role `bacnet router` (also set by I-Am-Router-To-Network); its own
 device object (an I-Am without SNET) stays on the asset as before.
+
+A BBMD forwards broadcasts from other IP subnets as Forwarded-NPDU, which
+names the original sender. Only the forwarding host vouches for that
+address, so the device is recorded as a sub-device of the forwarding host
+(ICS role `bacnet bbmd`) and the asset at the named address is not changed.
+The sub-device has network 0 and `address:port` as its MAC, or the source
+network and MAC if the message was also routed. A device seen sending its
+own messages is an asset as usual.
 
 ## Storage
 

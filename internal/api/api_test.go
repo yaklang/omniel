@@ -524,6 +524,16 @@ func pcapErrExporter(err error) PCAPExporter {
 	})
 }
 
+// A sensor has no probes to choose from, as for the flow detail.
+func TestAPIPCAPProbeOnSensor(t *testing.T) {
+	srv := NewServer(ServerConfig{PCAP: pcapErrExporter(nil)})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?community_id=1:abc&probe=east", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status %d %s", rec.Code, rec.Body)
+	}
+}
+
 // An export that fails after the response started must not look complete.
 func TestAPIPCAPDownloadAbortsOnMidStreamError(t *testing.T) {
 	for _, exportErr := range []error{pcapstore.ErrEvicted, pcapstore.ErrMixedLinks} {
