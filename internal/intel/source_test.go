@@ -239,3 +239,28 @@ func TestRejectInvalidFeeds(t *testing.T) {
 		}
 	}
 }
+
+func TestByteOrderMark(t *testing.T) {
+	for _, tc := range []struct{ name, format, typ, body string }{
+		{"text", "text", "", "ip 192.0.2.1\n"},
+		{"text comment", "text", "ip", "# list\n192.0.2.1\n"},
+		{"csv", "csv", "", "ip,192.0.2.1\n"},
+		{"csv header", "csv", "", "type,value\nip,192.0.2.1\n"},
+		{"csv fixed type", "csv", "ip", "value\n192.0.2.1\n"},
+		{"stix", "stix", "", `{"type":"indicator","pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']"}`},
+	} {
+		s := Source{Name: "test", Format: tc.format, Type: tc.typ}
+		for _, bom := range []string{"", "\ufeff"} {
+			x, err := s.parse(strings.NewReader(bom + tc.body))
+			if err != nil {
+				t.Errorf("%s, mark %q: %v", tc.name, bom, err)
+			} else if x.count != 1 {
+				t.Errorf("%s, mark %q: %d indicators, want 1", tc.name, bom, x.count)
+			}
+		}
+	}
+	// A mark alone is an empty feed.
+	if x, err := (Source{Name: "test"}).parse(strings.NewReader("\ufeff")); err != nil || x.count != 0 {
+		t.Errorf("mark alone: %v", err)
+	}
+}

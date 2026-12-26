@@ -27,7 +27,8 @@ Source defaults include `confidence` (0–100, default 0), `tags` (list) and
 `expires` (RFC3339, absent means no expiry). Per-indicator values override
 defaults. The source name supplies the origin unless a CSV row specifies it.
 Validity uses sensor wall time, including on replay. Text and CSV allow
-blank lines and comments starting with `#`.
+blank lines and comments starting with `#`. Every format accepts a leading
+UTF-8 byte order mark.
 
 - `format: text` (default) takes a type and a value separated by a space.
   With a fixed `type` in YAML, supply only the value on each line.

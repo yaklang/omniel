@@ -14,7 +14,11 @@ import (
 	"time"
 )
 
-func (s Source) parse(r io.Reader) (*index, error) {
+func (s Source) parse(src io.Reader) (*index, error) {
+	r := bufio.NewReader(src)
+	if b, _ := r.Peek(3); string(b) == "\ufeff" { // optional UTF-8 byte order mark
+		r.Discard(len(b))
+	}
 	x := new(index)
 	base := Indicator{Type: s.Type, Source: s.Name, Confidence: s.Confidence, Tags: s.Tags, Expires: s.Expires}
 	switch s.Format {
