@@ -200,3 +200,52 @@ func TestStoreSubDevices(t *testing.T) {
 		}
 	}
 }
+
+// Both routes serve the first maxSubDevices devices behind each router and
+// the number of all of them.
+func TestStoreSubDevicesLimit(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_asset_subdevices_limit"
+	s, err := New(ctx, SinkConfig{Addr: []string{addr}, Database: db, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+		s.Close()
+	})
+	want := map[string]int{"10.0.0.1": maxSubDevices + 1, "10.0.0.2": maxSubDevices, "10.0.0.3": 1, "10.0.0.4": 0}
+	for ip, n := range want {
+		stmts := []string{fmt.Sprintf("INSERT INTO %s.assets (ip) VALUES ('%s')", db, ip)}
+		if n > 0 {
+			insert := fmt.Sprintf("INSERT INTO %s.asset_subdevices (ip, network, mac) SELECT toIPv6('%s'), 3, leftPad(toString(number), 5, '0') FROM numbers(%d)", db, ip, n)
+			stmts = append(stmts, insert, insert) // a second delta is no second device
+		}
+		for _, stmt := range stmts {
+			if err := s.conn.Exec(ctx, stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	items := handlerJSON[pageJSON](t, s.Store, "/api/v1/assets").Items
+	if len(items) != len(want) {
+		t.Fatalf("%d assets", len(items))
+	}
+	for ip := range want {
+		items = append(items, handlerJSON[AssetJSON](t, s.Store, "/api/v1/assets/detail?ip="+ip))
+	}
+	for _, a := range items {
+		n := min(want[a.IP], maxSubDevices)
+		if a.SubDevicesTotal != uint64(want[a.IP]) || len(a.SubDevices) != n {
+			t.Errorf("%s: %d of %d sub-devices, want %d of %d", a.IP, len(a.SubDevices), a.SubDevicesTotal, n, want[a.IP])
+			continue
+		}
+		if n > 0 && (a.SubDevices[0].MAC != "00000" || a.SubDevices[n-1].MAC != fmt.Sprintf("%05d", n-1)) {
+			t.Errorf("%s: MACs %s to %s", a.IP, a.SubDevices[0].MAC, a.SubDevices[n-1].MAC)
+		}
+	}
+}

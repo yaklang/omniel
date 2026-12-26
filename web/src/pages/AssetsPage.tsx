@@ -35,7 +35,8 @@ export interface Asset {
   domains: string[];
   device: Record<string, string>;
   claims: AssetClaim[];
-  subdevices: AssetSubDevice[];
+  subdevices: AssetSubDevice[]; // the first of subdevices_total
+  subdevices_total: number;
 }
 
 // A device behind a router (BACnet MS/TP behind a BACnet/IP router), told
@@ -306,7 +307,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
                       )}
                       {a.subdevices.length > 0 && (
                         <div className="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
-                          路由后 {a.subdevices.length} 台设备
+                          路由后 {a.subdevices_total} 台设备
                         </div>
                       )}
                     </td>
@@ -474,6 +475,11 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
             ))}
           </tbody>
         </table>
+        {a.subdevices_total > a.subdevices.length && (
+          <div className="text-muted" style={{ fontSize: 12, marginTop: 4 }}>
+            共 {a.subdevices_total} 台设备，仅显示前 {a.subdevices.length} 台
+          </div>
+        )}
       </div>
     )}
 

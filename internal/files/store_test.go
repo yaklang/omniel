@@ -3,13 +3,17 @@ package files
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/yaklang/shark/pcaputil"
 )
 
@@ -171,5 +175,103 @@ func TestStoredFilterFollowsVault(t *testing.T) {
 	}
 	if got := list(nil); len(got) != 0 {
 		t.Errorf("storage off: %v", got)
+	}
+}
+
+// lostReplyConn stores the first batches but reports their inserts as failed.
+type lostReplyConn struct {
+	driver.Conn
+	lost, sends int
+}
+
+func (c *lostReplyConn) PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (driver.Batch, error) {
+	b, err := c.Conn.PrepareBatch(ctx, query, opts...)
+	return &lostReplyBatch{b, c}, err
+}
+
+type lostReplyBatch struct {
+	driver.Batch
+	conn *lostReplyConn
+}
+
+func (b *lostReplyBatch) Send() error {
+	err := b.Batch.Send()
+	if b.conn.sends++; err == nil && b.conn.sends <= b.conn.lost {
+		return errors.New("connection reset")
+	}
+	return err
+}
+
+// A retried insert stores its rows once, also when more rows arrive before
+// the retry and in tables created without a deduplication window. Separate
+// batches with equal rows are all kept.
+func TestRetriedInsertStoresRowsOnce(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	const setting = ", non_replicated_deduplication_window = "
+	for name, c := range map[string]struct{ old, new string }{
+		"fresh":    {setting + "10000", setting + "10000"},
+		"upgraded": {"", setting + "10000"},
+		"custom":   {setting + "77", setting + "77"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := "omniel_test_files_retry_" + name
+			conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+				conn.Close()
+			})
+			stmts := []string{"DROP DATABASE IF EXISTS " + db}
+			if name != "fresh" {
+				ddl := DDL(db, 0)
+				stmts = append(stmts, ddl[0], strings.Replace(ddl[1], setting+"10000", "", 1)+c.old)
+			}
+			for _, stmt := range stmts {
+				if err := conn.Exec(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := OpenStore(ctx, StoreConfig{Addr: []string{addr}, Database: db, FlushInterval: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			var engine string
+			if err := conn.QueryRow(ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = 'files'", db).Scan(&engine); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(engine, c.new) {
+				t.Errorf("engine %q, want %q", engine, c.new)
+			}
+
+			s.conn = &lostReplyConn{Conn: s.conn, lost: 2}
+			// Two days make two partitions, each deduplicated on its own.
+			write := func() {
+				for _, ts := range []time.Time{time.Unix(1800000000, 0), time.Unix(1800000000-86400, 0)} {
+					s.WriteFile(&Row{TS: ts, SrcIP: netip.IPv6Unspecified(), DstIP: netip.IPv6Unspecified()})
+				}
+			}
+			for i, want := range []struct {
+				failed bool
+				rows   int
+			}{{true, 2}, {true, 2}, {false, 6}, {false, 8}} {
+				write()
+				if err := s.flush(ctx); (err != nil) != want.failed {
+					t.Fatalf("flush %d: %v", i, err)
+				}
+				if _, total, err := s.List(ctx, Filter{Limit: 1}); err != nil || total != want.rows {
+					t.Fatalf("flush %d: %d rows stored, want %d (%v)", i, total, want.rows, err)
+				}
+			}
+			if st := s.Stats(); st != (StoreStats{Inserted: 8}) {
+				t.Errorf("stats %+v", st)
+			}
+		})
 	}
 }
