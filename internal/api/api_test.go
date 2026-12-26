@@ -584,6 +584,40 @@ func TestOverviewKeepsLiveStatsWhenStoreFails(t *testing.T) {
 	}
 }
 
+func TestAPITimeParamRange(t *testing.T) {
+	srv := NewServer(ServerConfig{Store: NewMockStore(time.Now()), PCAP: pcapErrExporter(nil)})
+	status := func(path string) int {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	for _, path := range []string{"/api/v1/flows", "/api/v1/protocols", "/api/v1/alerts", "/api/v1/flows/pcap"} {
+		for _, param := range []string{"from", "to", "start_ns", "end_ns"} {
+			for _, bad := range []string{
+				"1600-01-01T00:00:00Z",
+				"1969-12-31T23:59:59Z",
+				"2262-04-11T23:47:16.854775808Z",
+				"2300-01-01T00:00:00Z",
+				"9999-01-01T00:00:00Z",
+			} {
+				if code := status(path + "?community_id=1:abc&" + param + "=" + bad); code != http.StatusBadRequest {
+					t.Errorf("%s %s=%s status = %d, want 400", path, param, bad, code)
+				}
+			}
+		}
+	}
+
+	for raw, want := range map[string]int64{
+		"1970-01-01T00:00:00Z":           0,
+		"1970-01-01T08:00:00.5+08:00":    500_000_000,
+		"2262-04-11T23:47:16.854775807Z": math.MaxInt64,
+	} {
+		if got, err := parseOptionalTimeNs("", raw); err != nil || got != want {
+			t.Errorf("parseOptionalTimeNs(%q) = %d, %v; want %d", raw, got, err, want)
+		}
+	}
+}
+
 func TestSPAHandlerAndAPINotFound(t *testing.T) {
 	assets := fstest.MapFS{
 		"index.html":        &fstest.MapFile{Data: []byte("<!doctype html><div id=root></div>")},
