@@ -81,7 +81,8 @@ type writer struct {
 }
 
 // Open restores sealed indexes and rebuilds missing ones from the PCAPs. It
-// removes PCAPs whose file header is incomplete.
+// removes PCAPs whose file header is incomplete and the oldest blocks beyond
+// the capacity. A full disk evicts the oldest blocks as in WritePacket.
 func Open(cfg Config) (*Store, error) {
 	if cfg.Dir == "" || cfg.Cores <= 0 || cfg.BlockDuration <= 0 ||
 		cfg.BlockBytes < fileHeader+indexHeader+recordHeader+entrySize ||
@@ -112,15 +113,24 @@ func Open(cfg Config) (*Store, error) {
 			}
 			continue
 		}
-		b, err := restore(path, cfg.BlockBytes)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", f.Name(), err)
-		}
 		s.seq = seq
-		s.blocks = append(s.blocks, b)
+		s.blocks = append(s.blocks, &block{path: path})
 	}
 	if err := s.trim(0); err != nil {
 		return nil, err
+	}
+	for i := 0; i < len(s.blocks); {
+		path := s.blocks[i].path
+		b, err := restore(path, cfg.BlockBytes)
+		if err == nil {
+			s.blocks[i] = b
+			i++
+			continue
+		}
+		if !s.reclaim(err, nil) {
+			return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+		}
+		i = max(i-1, 0) // the oldest block, possibly this one, is gone
 	}
 	return s, nil
 }
@@ -275,7 +285,7 @@ func (b *block) remove() error {
 			return err
 		}
 	}
-	for _, path := range []string{b.path + ".idx", b.path} {
+	for _, path := range []string{b.path + ".idx.tmp", b.path + ".idx", b.path} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}

@@ -368,6 +368,67 @@ func TestDiskFull(t *testing.T) {
 	}
 }
 
+// A full disk while a missing index is rebuilt evicts the oldest block, and
+// blocks beyond the capacity are evicted without being restored.
+func TestOpenDiskFull(t *testing.T) {
+	const full = "/dev/full"
+	if _, err := os.Stat(full); err != nil {
+		t.Skip(err)
+	}
+	for _, c := range []struct {
+		name    string
+		rebuild int // block without an index, its first rebuild finds the disk full
+		keep    int64
+		want    []int64
+	}{
+		{"newest", 3, 4, []int64{2, 3, 4}},
+		{"middle", 1, 4, []int64{2, 3, 4}},
+		{"oldest", 0, 4, []int64{2, 3, 4}},
+		{"beyond capacity", 0, 3, []int64{2, 3, 4}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := Config{t.TempDir(), 1, time.Second, 128, 128 * 4} // one 64-byte frame per block
+			s := openStore(t, cfg)
+			d := frame(64, false)
+			for ts := range int64(4) {
+				must(t, s.WritePacket(0, info(ts+1, len(d)), eth, d))
+			}
+			must(t, s.Close())
+			path := s.blocks[c.rebuild].path
+			must(t, os.Remove(path+".idx"))
+			must(t, os.Symlink(full, path+".idx.tmp"))
+			cfg.MaxBytes = 128 * c.keep
+			s = openStore(t, cfg)
+			exported(t, s, Query{Tuple: &flow}, c.want...)
+			files, err := os.ReadDir(cfg.Dir)
+			must(t, err)
+			if len(files) != 2*len(c.want) {
+				t.Fatalf("%d files for %d blocks", len(files), len(c.want))
+			}
+			must(t, s.WritePacket(0, info(5, len(d)), eth, d))
+			exported(t, s, Query{Tuple: &flow, StartNs: 4}, 4, 5)
+		})
+	}
+}
+
+// A rebuild that fails for another reason evicts nothing.
+func TestOpenRebuildFailureKeepsBlocks(t *testing.T) {
+	cfg := Config{t.TempDir(), 1, time.Second, 128, 256}
+	s := openStore(t, cfg)
+	d := frame(64, false)
+	must(t, s.WritePacket(0, info(1, len(d)), eth, d))
+	must(t, s.WritePacket(0, info(2, len(d)), eth, d))
+	must(t, s.Close())
+	path := s.blocks[1].path
+	must(t, os.Remove(path+".idx"))
+	must(t, os.Mkdir(path+".idx.tmp", 0700))
+	if _, err := Open(cfg); err == nil {
+		t.Fatal("opened")
+	}
+	must(t, os.Remove(path+".idx.tmp"))
+	exported(t, openStore(t, cfg), Query{Tuple: &flow}, 1, 2)
+}
+
 // A block that cannot be written costs one packet, not the rest of its
 // window, and no older block.
 func TestWriteFailureRotates(t *testing.T) {

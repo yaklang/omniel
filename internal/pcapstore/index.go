@@ -39,10 +39,13 @@ func (b *block) save(entries []uint64) error {
 	if err == nil {
 		err = binary.Write(f, le, entries)
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Rename(tmp, b.path+".idx")
 	}
-	return os.Rename(tmp, b.path+".idx")
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 func restore(path string, limit int64) (*block, error) {
