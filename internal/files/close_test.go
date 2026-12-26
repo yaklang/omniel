@@ -59,3 +59,33 @@ func TestStoreCloseFlush(t *testing.T) {
 		})
 	}
 }
+
+// Rows of a failed insert count towards MaxBuffered until they are stored.
+func TestStoreBufferLimit(t *testing.T) {
+	s := &Store{conn: &flakyConn{failures: 2}, limit: 3}
+	write := func(n int) (accepted int) {
+		for range n {
+			if s.WriteFile(&Row{}) == nil {
+				accepted++
+			}
+		}
+		return accepted
+	}
+	for i, want := range []struct {
+		accepted int
+		stats    StoreStats
+	}{
+		{2, StoreStats{}},
+		{1, StoreStats{Dropped: 1}},
+		{0, StoreStats{Dropped: 3, Inserted: 3}},
+		{2, StoreStats{Dropped: 3, Inserted: 5}},
+	} {
+		if got := write(2); got != want.accepted {
+			t.Errorf("round %d: %d rows accepted, want %d", i, got, want.accepted)
+		}
+		s.flush(context.Background())
+		if st := s.Stats(); st != want.stats {
+			t.Errorf("round %d: %+v, want %+v", i, st, want.stats)
+		}
+	}
+}
