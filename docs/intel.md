@@ -13,8 +13,11 @@ HTTP client sends If-None-Match and If-Modified-Since when available, with a
 one-minute timeout and a 256 MiB response limit. It follows redirects within
 the configured host and to public addresses on other hosts, never from HTTPS
 to HTTP; configure the final URL of a feed that moved elsewhere. A failed
-refresh leaves the previous index and validators intact. An empty valid feed
-clears its index. State is in memory only.
+refresh leaves the previous index and validators intact. So does a remote
+response with status 200 and a blank body (no bytes, or only whitespace or a
+byte order mark) while the source has indicators. A feed with only comments,
+a CSV header or a STIX bundle without objects is valid and clears the index,
+as does emptying a local text or CSV file. State is in memory only.
 
 The commented examples use the [Feodo recommended IP list](https://feodotracker.abuse.ch/blocklist/)
 and [SSLBL JA3 CSV](https://sslbl.abuse.ch/blacklist/). Check the provider's

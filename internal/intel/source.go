@@ -239,7 +239,8 @@ func (f *feed) fetch(ctx context.Context, c *http.Client) error {
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", res.StatusCode)
 	}
-	r := &io.LimitedReader{R: res.Body, N: (256 << 20) + 1}
+	body := &feedBody{Reader: res.Body}
+	r := &io.LimitedReader{R: body, N: (256 << 20) + 1}
 	x, err := f.parse(r)
 	if err != nil {
 		return err
@@ -247,9 +248,25 @@ func (f *feed) fetch(ctx context.Context, c *http.Client) error {
 	if r.N == 0 {
 		return errors.New("feed exceeds 256 MiB")
 	}
+	if old := f.current.Load(); old != nil && old.count > 0 && x.count == 0 && !body.content {
+		return errors.New("blank response body")
+	}
 	f.etag, f.modified = res.Header.Get("ETag"), res.Header.Get("Last-Modified")
 	f.publish(x)
 	return nil
+}
+
+// feedBody notes whether a body has any printable ASCII. Without it, a body
+// that parses to no indicators is blank: comments, headers and STIX need some.
+type feedBody struct {
+	io.Reader
+	content bool
+}
+
+func (b *feedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.content = b.content || bytes.ContainsFunc(p[:n], func(r rune) bool { return r > ' ' && r < 0x7f })
+	return n, err
 }
 
 func (f *feed) publish(x *index) {

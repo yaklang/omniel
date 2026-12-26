@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/yaklang/omniel/internal/pipeline"
@@ -59,6 +60,55 @@ func TestConditionalRefresh(t *testing.T) {
 		}
 		if (f.current.Load().count == 1) != (n < 4) {
 			t.Fatalf("step %d: count %d", n, f.current.Load().count)
+		}
+	}
+}
+
+// A 200 without any content is a failed refresh once indicators are loaded.
+func TestBlankRemoteBody(t *testing.T) {
+	for _, tc := range []struct{ name, format, typ, load, clear string }{
+		{"text", "text", "", "ip 192.0.2.1\n", "# no entries\n"},
+		{"csv", "csv", "", "ip,192.0.2.1\n", "type,value\n"},
+		{"csv fixed type", "csv", "ip", "192.0.2.1\n", "\ufeffvalue\n"},
+		{"stix", "stix", "", `{"type":"indicator","pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']"}`, `{"type":"bundle","objects":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &feed{Source: Source{Name: "test", URL: "https://feed.invalid/", Format: tc.format, Type: tc.typ}}
+			fetch := func(body, version string) error {
+				return f.fetch(context.Background(), &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+					h := http.Header{"Etag": {version}, "Last-Modified": {version}}
+					// One byte per read, so that no check depends on how the body is split.
+					return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(body)))}, nil
+				})})
+			}
+			if err := fetch(tc.load, "v1"); err != nil {
+				t.Fatal(err)
+			}
+			loaded := f.current.Load()
+			for _, body := range []string{"", "\n", " \t\r\n\r\n", "\ufeff", "\ufeff\n"} {
+				if err := fetch(body, "v2"); err == nil {
+					t.Errorf("body %q: no error", body)
+				}
+				if f.current.Load() != loaded || f.etag != "v1" || f.modified != "v1" {
+					t.Fatalf("body %q: %d indicators, validators %q %q", body, f.current.Load().count, f.etag, f.modified)
+				}
+			}
+			if err := fetch(tc.clear, "v3"); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.current.Load().count; n != 0 || f.etag != "v3" {
+				t.Fatalf("explicitly empty feed: %d indicators, validator %q", n, f.etag)
+			}
+		})
+	}
+	// Nothing to keep: a blank first load or a blank reload of an empty feed succeeds.
+	f := &feed{Source: Source{Name: "test", URL: "https://feed.invalid/"}}
+	for range 2 {
+		err := f.fetch(context.Background(), &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		})})
+		if err != nil || f.current.Load() == nil {
+			t.Fatalf("blank body without indicators: %v", err)
 		}
 	}
 }
