@@ -15,17 +15,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// DefaultFanoutID is the PACKET_FANOUT group ID used when Config.FanoutID
-// is zero ("om" in ASCII). Groups are shared per network namespace: a
+// DefaultFanoutID is the PACKET_FANOUT group ID omniel uses unless
+// configured otherwise ("om" in ASCII). Groups are shared per network namespace: a
 // Suricata on the same interface needs another cluster-id (its template
 // default is 99), and two captures on different interfaces need different IDs.
 const DefaultFanoutID = 0x6f6d
 
-// Config describes a live capture. Zero values select the defaults.
+// Config describes a live capture. Zero values select the defaults, except
+// for FanoutID.
 type Config struct {
 	Interface    string
 	Cores        int           // fanout members, default runtime.NumCPU()
-	FanoutID     uint16        // default DefaultFanoutID
+	FanoutID     uint16        // used as is: 0 is a valid group
 	BlockSize    int           // ring block bytes, default 1 MiB
 	Blocks       int           // ring blocks per core, default 64
 	BlockTimeout time.Duration // retire partially filled blocks, default 10ms
@@ -41,8 +42,10 @@ type Engine struct {
 	filter  []unix.SockFilter // in effect on every ring
 }
 
-// Open creates every ring and analyzer. Frames start queueing in the rings
-// immediately; call Run promptly.
+// Open creates every ring and analyzer. The rings accept no frame until all
+// of them are in the fanout group: the kernel maps a flow to a core by the
+// number of members, so a flow seen earlier could change cores. Afterwards
+// frames queue in the rings immediately; call Run promptly.
 func Open(cfg Config) (*Engine, error) {
 	cfg = withDefaults(cfg)
 	iface, err := net.InterfaceByName(cfg.Interface)
@@ -58,7 +61,7 @@ func Open(cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{filter: filter}
-	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc, filter: filter}
+	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc}
 	for core := 0; core < cfg.Cores; core++ {
 		w, err := NewWorker(core, cfg.Options)
 		if err != nil {
@@ -73,15 +76,18 @@ func Open(cfg Config) (*Engine, error) {
 		}
 		e.rings = append(e.rings, r)
 	}
+	for core, r := range e.rings {
+		if err := r.setFilter(filter); err != nil {
+			e.close()
+			return nil, fmt.Errorf("core %d: BPF filter: %w", core, err)
+		}
+	}
 	return e, nil
 }
 
 func withDefaults(c Config) Config {
 	if c.Cores <= 0 {
 		c.Cores = runtime.NumCPU()
-	}
-	if c.FanoutID == 0 {
-		c.FanoutID = DefaultFanoutID
 	}
 	if c.BlockSize <= 0 {
 		c.BlockSize = 1 << 20

@@ -35,8 +35,8 @@ exists, `pcap.dir` and the eve checkpoint directory are writable,
 ClickHouse native and HTTP endpoints answer (the schema is migrated, see
 [schema.md](schema.md#schema-changes)),
 `api.listen` is free, and the AF_PACKET rings open (`EPERM` means missing
-`CAP_NET_RAW`/`CAP_NET_ADMIN`, `EINVAL` a fanout ID conflict). Capture opens
-last because its rings fill immediately.
+`CAP_NET_RAW`/`CAP_NET_ADMIN`, `EINVAL` from `PACKET_FANOUT` a fanout ID
+conflict). Capture opens last because its rings fill immediately.
 
 SIGINT/SIGTERM stops capture first; each core's analyzer flushes, so open
 flows are written as conn rows with `close_reason` `ctx-canceled`. Then the
