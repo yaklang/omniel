@@ -133,11 +133,12 @@ export function fetchAlerts(q: AlertQuery, signal?: AbortSignal): Promise<AlertP
   );
 }
 
-export function buildPCAPUrl(communityId: string, startNs?: number, endNs?: number, vlan?: number): string {
+export function buildPCAPUrl(communityId: string, startNs?: number, endNs?: number, vlan?: number, probe?: string): string {
   return `/api/v1/flows/pcap${qs({
     community_id: communityId,
     start_ns: startNs,
     end_ns: endNs,
     vlan: vlan?.toString(), // qs drops the number 0, which means untagged
+    probe,
   })}`;
 }

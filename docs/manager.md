@@ -110,7 +110,9 @@ details only use services observed by the corresponding probe.
 
 ## PCAP retrieval
 
-`/api/v1/flows/pcap` on the manager looks up which probes logged the flow
+`/api/v1/flows/pcap` on the manager takes the packets from the probe named
+by `probe`, as the flow detail does, and fails if that probe is offline.
+Without `probe` it looks up which probes logged the flow
 in `omniel_fleet.conn` (in the VLAN given by `vlan`, if any) and picks the most recent one that is online. The
 request goes to that probe as a task on its long poll; the probe streams
 `pcapstore` export as the upload, which the manager passes through. Errors

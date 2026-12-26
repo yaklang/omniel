@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/netip"
@@ -356,11 +357,25 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	export := s.pcap.Export
+	if probe := q.Get("probe"); probe != "" {
+		exporter, ok := s.pcap.(interface {
+			ExportFrom(context.Context, string, io.Writer, pcapstore.Query) error
+		})
+		if !ok {
+			writeStoreError(w, ErrInvalidQuery)
+			return
+		}
+		export = func(ctx context.Context, dst io.Writer, q pcapstore.Query) error {
+			return exporter.ExportFrom(ctx, probe, dst, q)
+		}
+	}
+
 	pw := &pcapResponseWriter{
 		w:        w,
 		filename: safePCAPFilename(pq),
 	}
-	if err := s.pcap.Export(r.Context(), pw, pq); err != nil {
+	if err := export(r.Context(), pw, pq); err != nil {
 		if pw.started {
 			// The 200 is already sent. Abort the connection so the client
 			// cannot take the truncated capture for a complete one.
