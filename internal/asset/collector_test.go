@@ -225,7 +225,7 @@ func TestIdentity(t *testing.T) {
 			{"Name": "JEREMIAHS-MBP", "Suffix": uint8(0), "Addresses": []any{map[string]any{"Address": "172.16.1.38", "Flags": uint16(0x6000)}}},
 			{"Name": "WORKGROUP", "Suffix": uint8(0), "Addresses": []any{map[string]any{"Address": "172.16.1.38", "Flags": uint16(0xe000)}}},
 		}}, nil, nil),
-		// mDNS: A records of the sender's name name its other addresses too; PTR for its reverse name.
+		// mDNS: an A/AAAA record for the sender's address, PTR for its reverse name.
 		event("mdns", "udp", "[fe80::dc7b:3b48:16ba:e914]:5353", "[ff02::fb]:5353", map[string]any{"Response": true, "Answers": []any{
 			map[string]any{"Type": uint16(28), "Name": "DESKTOP-HSJD5R8.local", "Address": "fe80::dc7b:3b48:16ba:e914"},
 			map[string]any{"Type": uint16(1), "Name": "DESKTOP-HSJD5R8.local", "Address": "172.16.1.141"},
@@ -295,6 +295,21 @@ func TestIdentity(t *testing.T) {
 	}
 	if len(svcs) != 2 {
 		t.Errorf("services %v", keys(svcs))
+	}
+}
+
+// An mDNS or LLMNR response names its sender only, whatever other addresses it lists.
+func TestMulticastDNSNamesSender(t *testing.T) {
+	for _, proto := range []string{"mdns", "llmnr"} {
+		c := NewCollector(Config{})
+		c.WriteEvent(0, event(proto, "udp", "10.0.0.1:5353", "224.0.0.251:5353", map[string]any{"Response": true, "Answers": []any{
+			map[string]any{"Type": uint16(1), "Name": "a.local", "Address": "10.0.0.1"},
+			map[string]any{"Type": uint16(1), "Name": "a.local", "Address": "10.0.0.2"},
+		}}, nil, nil))
+		hosts, _ := drain(t, c)
+		if h := hosts["10.0.0.1"]; len(hosts) != 1 || h == nil || !slices.Equal(h.Hostnames, []string{"a"}) {
+			t.Errorf("%s: hosts %v, sender %+v", proto, keys(hosts), h)
+		}
 	}
 }
 

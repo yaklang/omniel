@@ -181,9 +181,9 @@ func nbtDatagram(m *msg) {
 }
 
 // mDNS and LLMNR responders announce their own names: an A/AAAA record
-// for the sender's address names every address listed under that name,
-// and a PTR record for the sender's reverse name names the sender. Apple
-// devices also announce a model in _device-info TXT records.
+// for the sender's address and a PTR record for its reverse name name the
+// sender. Records for other addresses name nobody. Apple devices also
+// announce a model in _device-info TXT records.
 func multicastDNS(m *msg) {
 	m.fields(func(f map[string]any) {
 		if r, _ := f["Response"].(bool); !r {
@@ -193,13 +193,13 @@ func multicastDNS(m *msg) {
 		for _, sec := range []string{"Answers", "Additional"} {
 			rrs = append(rrs, list(f[sec])...)
 		}
-		self, reverse := "", reverseName(m.src)
+		reverse := reverseName(m.src)
 		for _, rr := range rrs {
 			typ, _ := num(get(rr, "Type"))
 			name := str(get(rr, "Name"))
 			switch {
 			case (typ == 1 || typ == 28) && str(get(rr, "Address")) == m.src.String():
-				self = name
+				m.name(m.src, name)
 			case typ == 12 && strings.EqualFold(name, reverse):
 				m.name(m.src, str(get(rr, "Target")))
 			case typ == 16 && strings.Contains(name, "._device-info._tcp."):
@@ -209,17 +209,6 @@ func multicastDNS(m *msg) {
 							h.OSHints = add(h.OSHints, "mdns model: "+model)
 						}
 					}
-				}
-			}
-		}
-		if self == "" {
-			return
-		}
-		for _, rr := range rrs {
-			typ, _ := num(get(rr, "Type"))
-			if (typ == 1 || typ == 28) && str(get(rr, "Name")) == self {
-				if a, err := netip.ParseAddr(str(get(rr, "Address"))); err == nil {
-					m.name(a.Unmap(), self)
 				}
 			}
 		}
