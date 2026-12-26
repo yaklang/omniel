@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +16,91 @@ import (
 	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
+
+// A fleet table whose replacement cannot be created keeps answering queries
+// with its old columns.
+func TestFleetReplaceFailure(t *testing.T) {
+	exists := true
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch sql := strings.TrimSpace(string(body)); {
+		case strings.HasPrefix(sql, "CREATE DATABASE"):
+		case strings.HasPrefix(sql, "SELECT table, database"):
+			fmt.Fprintln(w, `{"table":"conn","database":"omniel_fleet","cols":[["ts","DateTime"]]}`)
+			fmt.Fprintln(w, `{"table":"conn","database":"omniel_probe_east","cols":[["ts","DateTime"],["vlan","UInt16"]]}`)
+		case strings.HasPrefix(sql, "DROP TABLE"):
+			exists = false
+		case strings.HasPrefix(sql, "SELECT _database") && exists:
+			fmt.Fprintln(w, "omniel_probe_east")
+		default:
+			http.Error(w, "failed", http.StatusInternalServerError)
+		}
+	}))
+	defer ch.Close()
+	cfg := ClickHouseConfig{HTTP: ch.URL}
+	cfg.defaults()
+	f := newFleet(cfg)
+	if err := f.sync(context.Background()); err == nil {
+		t.Fatal("sync succeeded")
+	}
+	if probes, err := f.locate(context.Background(), "id", pcapstore.Query{}); err != nil || fmt.Sprint(probes) != "[east]" {
+		t.Fatalf("probes %v, %v", probes, err)
+	}
+}
+
+// Queries keep working while fleet tables are replaced.
+func TestFleetReplaceDuringQueries(t *testing.T) {
+	endpoint := os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	db := fmt.Sprintf("omniel_test_replace_%d", time.Now().UnixNano())
+	cfg := ClickHouseConfig{HTTP: endpoint, Database: db, ProbePrefix: db + "_sensor_"}
+	cfg.defaults()
+	f := newFleet(cfg)
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := f.query(ctx, sql, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := f.database("east")
+	defer exec("DROP DATABASE IF EXISTS " + db)
+	defer exec("DROP DATABASE IF EXISTS " + probe)
+	exec("CREATE DATABASE " + probe)
+	exec("CREATE TABLE " + probe + ".conn (ts DateTime64(9), community_id String) ENGINE = MergeTree ORDER BY ts")
+	exec("INSERT INTO " + probe + ".conn VALUES (now64(9), 'same')")
+	if err := f.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if _, err := f.locate(ctx, "same", pcapstore.Query{}); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	for i := range 30 {
+		exec(fmt.Sprintf("ALTER TABLE %s.conn ADD COLUMN c%d UInt8", probe, i))
+		if err := f.sync(ctx); err != nil {
+			t.Error(err)
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	exec("SELECT c29 FROM " + db + ".conn")
+}
 
 // Two probes observe the same flow. Opening the older row must not show
 // the newer probe's flow, protocol logs or alerts.
