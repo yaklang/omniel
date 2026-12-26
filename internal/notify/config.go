@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	"gopkg.in/yaml.v3"
 
 	"github.com/yaklang/omniel/internal/detect"
@@ -209,21 +210,37 @@ func (ch ChannelConfig) validate(prefix string) error {
 	if err := ch.Filter.validate(prefix + ".filter"); err != nil {
 		errs = append(errs, err)
 	}
-	switch strings.ToLower(strings.TrimSpace(ch.Type)) {
+	switch typ := strings.ToLower(strings.TrimSpace(ch.Type)); typ {
 	case ChannelFeishu, ChannelWebhook:
 		if err := validateHTTPURL(ch.URL); err != nil {
 			errs = append(errs, fmt.Errorf("%s.url: %w", prefix, err))
 		}
-	case ChannelSyslog:
-		if ch.Address == "" {
-			errs = append(errs, fmt.Errorf("%s.address is required", prefix))
-		} else if _, _, err := net.SplitHostPort(ch.Address); err != nil {
-			errs = append(errs, fmt.Errorf("%s.address %q: %w", prefix, ch.Address, err))
+		if typ != ChannelWebhook {
+			break // feishu sends no custom headers
 		}
-		switch strings.ToLower(strings.TrimSpace(ch.Network)) {
-		case "", "udp", "tcp":
+		for k, v := range ch.Headers {
+			if !httpguts.ValidHeaderFieldName(k) {
+				errs = append(errs, fmt.Errorf("%s.headers: invalid name %q", prefix, k))
+			} else if !httpguts.ValidHeaderFieldValue(v) { // may be a credential, not shown
+				errs = append(errs, fmt.Errorf("%s.headers: invalid value for %q", prefix, k))
+			}
+		}
+	case ChannelSyslog:
+		network := strings.ToLower(strings.TrimSpace(ch.Network))
+		switch network {
+		case "udp", "tcp":
+		case "":
+			network = "udp"
 		default:
 			errs = append(errs, fmt.Errorf("%s.network %q: want udp or tcp", prefix, ch.Network))
+			network = "udp"
+		}
+		if ch.Address == "" {
+			errs = append(errs, fmt.Errorf("%s.address is required", prefix))
+		} else if _, port, err := net.SplitHostPort(ch.Address); err != nil {
+			errs = append(errs, fmt.Errorf("%s.address %q: %w", prefix, ch.Address, err))
+		} else if err := validatePort(network, port); err != nil {
+			errs = append(errs, fmt.Errorf("%s.address %q: %w", prefix, ch.Address, err))
 		}
 		if ch.Facility != nil && (*ch.Facility < 0 || *ch.Facility > 23) {
 			errs = append(errs, fmt.Errorf("%s.facility %d: want 0..23", prefix, *ch.Facility))
@@ -252,6 +269,21 @@ func validateHTTPURL(raw string) error {
 	}
 	if u.Host == "" {
 		return errors.New("missing host")
+	}
+	if u.Port() != "" { // else the scheme's port
+		return validatePort("tcp", u.Port())
+	}
+	return nil
+}
+
+// validatePort resolves a port number or service name as dialing does.
+func validatePort(network, port string) error {
+	n, err := net.LookupPort(network, port)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("port must be 1..65535")
 	}
 	return nil
 }

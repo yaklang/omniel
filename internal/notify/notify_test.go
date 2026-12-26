@@ -138,10 +138,35 @@ channels:
 		{"bad syslog net", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:514", Network: "sctp"}}}},
 		{"bad syslog facility", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:514", Facility: &badFac}}}},
 		{"bad syslog framing", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:514", Network: "tcp", Framing: "magic"}}}},
+		{"webhook port out of range", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1:99999/hook"}}}},
+		{"feishu port zero", Config{Channels: []ChannelConfig{{Type: ChannelFeishu, URL: "http://127.0.0.1:0/hook"}}}},
+		{"syslog port out of range", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:99999"}}}},
+		{"syslog port zero", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:0"}}}},
+		{"syslog port missing", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:"}}}},
+		{"syslog service unknown", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:no-such-service", Network: "tcp"}}}},
+		{"webhook header name", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1/hook", Headers: map[string]string{"Bad Header": "x"}}}}},
+		{"webhook header value", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1/hook", Headers: map[string]string{"X-Token": "a\nb"}}}}},
 	}
 	for _, tc := range invalidCases {
 		if err := tc.cfg.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", tc.name)
+		}
+	}
+}
+
+// Every target the channels can send to passes.
+func TestConfigValidTargets(t *testing.T) {
+	for _, ch := range []ChannelConfig{
+		{Type: ChannelWebhook, URL: "http://127.0.0.1"},
+		{Type: ChannelWebhook, URL: "http://127.0.0.1:/hook"}, // the scheme's port
+		{Type: ChannelWebhook, URL: "https://[::1]:65535/hook", Headers: map[string]string{"X-Token": "a b\tc", "x-empty": ""}},
+		{Type: ChannelFeishu, URL: "http://127.0.0.1:1/hook", Headers: map[string]string{"not sent": ""}},
+		{Type: ChannelSyslog, Address: "127.0.0.1:65535"},
+		{Type: ChannelSyslog, Address: "[::1]:514", Network: " UDP "},
+		{Type: ChannelSyslog, Address: "127.0.0.1:domain", Network: "tcp"},
+	} {
+		if err := (Config{Channels: []ChannelConfig{ch}}).Validate(); err != nil {
+			t.Errorf("%+v: %v", ch, err)
 		}
 	}
 }
