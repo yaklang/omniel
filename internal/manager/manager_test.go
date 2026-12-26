@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -269,6 +270,34 @@ func TestEnrollRejected(t *testing.T) {
 	}
 	if _, err := newAgent(t, url, "Bad-Name", testToken, m.CAFingerprint()); err == nil {
 		t.Error("invalid name accepted")
+	}
+}
+
+// A rejected enrollment logs the probe name only when it is a valid one.
+func TestEnrollRejectedLogsValidNameOnly(t *testing.T) {
+	m, err := New(Config{StateDir: t.TempDir(), EnrollToken: testToken, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	for name, want := range map[string]string{
+		"p1":                    "name=p1 ",
+		"Bad-Name":              "name=(invalid) ",
+		strings.Repeat("a", 33): "name=(invalid) ",
+	} {
+		logs.Reset()
+		rec := httptest.NewRecorder()
+		body := `{"token":"wrong","name":"` + name + `"}`
+		m.AgentHandler().ServeHTTP(rec, httptest.NewRequest("POST", agent.PathEnroll, strings.NewReader(body)))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d", name, rec.Code)
+		}
+		if got := logs.String(); !strings.Contains(got, want) {
+			t.Errorf("%s: logged %q, want %q", name, got, want)
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { IconRefresh } from '../components/Icons';
 import { formatBps, formatBytes, formatNumber, formatPps } from '../format';
 import {
@@ -126,45 +126,84 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const load = useCallback(() => {
+  const [busy, setBusy] = useState(true);
+  const locked = busy || !view;
+
+  // The running task. Only one runs at a time, and the editor stays locked until
+  // it settles, so a response never replaces newer input.
+  const active = useRef<object | null>(null);
+
+  // A task awaits its requests through live, which stops it once it is no longer
+  // the running one.
+  const run = useCallback((task: (live: <T>(request: Promise<T>) => Promise<T>) => Promise<void>) => {
+    if (active.current) return;
+    const self = {};
+    active.current = self;
+    setBusy(true);
     setErr(null);
-    getScope(scope)
-      .then((v) => {
-        setView(v);
-        setYaml(v.current.yaml ?? '');
+    setMsg(null);
+    task(async (request) => {
+      const result = await request;
+      if (active.current !== self) throw new Error('superseded');
+      return result;
+    })
+      .catch((e: Error) => {
+        if (active.current === self) setErr(e.message);
       })
-      .catch((e: Error) => setErr(e.message));
-    if (scope === 'global') setEffective(null);
-    else
-      getProbe(scope)
-        .then((p) => setEffective(p.config ? `# version ${p.config.version}\n${p.config.yaml}` : ''))
-        .catch(() => setEffective(null));
-  }, [scope]);
+      .finally(() => {
+        if (active.current !== self) return;
+        active.current = null;
+        setBusy(false);
+      });
+  }, []);
+
+  const fetchScope = useCallback(
+    () =>
+      Promise.all([
+        getScope(scope),
+        scope === 'global'
+          ? null
+          : getProbe(scope)
+              .then((p) => (p.config ? `# version ${p.config.version}\n${p.config.yaml}` : ''))
+              .catch(() => null),
+      ]),
+    [scope],
+  );
+
+  const load = useCallback(
+    () =>
+      run(async (live) => {
+        const [v, eff] = await live(fetchScope());
+        setView(v);
+        setEffective(eff);
+        setYaml(v.current.yaml ?? '');
+      }),
+    [run, fetchScope],
+  );
 
   useEffect(() => {
-    setMsg(null);
     load();
+    return () => {
+      active.current = null;
+    };
   }, [load]);
 
-  const save = () => {
-    setErr(null);
-    putScope(scope, yaml, note)
-      .then((r) => {
-        setMsg(`已保存为版本 ${r.revision}，探针在下一次心跳时拉取`);
-        setNote('');
-        load();
-      })
-      .catch((e: Error) => setErr(e.message));
-  };
+  const save = () =>
+    run(async (live) => {
+      const r = await live(putScope(scope, yaml, note));
+      setMsg(`已保存为版本 ${r.revision}，探针在下一次心跳时拉取`);
+      setNote('');
+      const [v, eff] = await live(fetchScope());
+      setView(v);
+      setEffective(eff);
+    });
 
-  const openRevision = (rev: number) => {
-    getRevision(scope, rev)
-      .then((r) => {
-        setYaml(r.yaml ?? '');
-        setMsg(`已载入版本 ${rev}，保存即回滚为新版本`);
-      })
-      .catch((e: Error) => setErr(e.message));
-  };
+  const openRevision = (rev: number) =>
+    run(async (live) => {
+      const r = await live(getRevision(scope, rev));
+      setYaml(r.yaml ?? '');
+      setMsg(`已载入版本 ${rev}，保存即回滚为新版本`);
+    });
 
   return (
     <section className="panel">
@@ -185,6 +224,11 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
           clickhouse.database 由管理端分配，manager 段只能在探针本地配置。
         </p>
         {err && <div className="error-banner">{err}</div>}
+        {!busy && !view && (
+          <button type="button" className="btn" style={{ marginBottom: 8 }} onClick={load}>
+            重试
+          </button>
+        )}
         {msg && <div className="text-teal" style={{ marginBottom: 8 }}>{msg}</div>}
         <div style={{ display: 'grid', gridTemplateColumns: effective === null ? '1fr 260px' : '1fr 1fr 260px', gap: 12 }}>
           <div>
@@ -192,6 +236,7 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
               className="input mono"
               style={{ width: '100%', minHeight: 280, resize: 'vertical', fontSize: 12 }}
               spellCheck={false}
+              readOnly={locked}
               value={yaml}
               onChange={(e) => setYaml(e.target.value)}
               placeholder={'capture:\n  bpf: not port 22\ndetect:\n  rules: true'}
@@ -200,10 +245,11 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
               <input
                 className="input input-lg"
                 placeholder="变更说明"
+                readOnly={locked}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
               />
-              <button type="button" className="btn btn-primary" onClick={save}>
+              <button type="button" className="btn btn-primary" disabled={locked} onClick={save}>
                 保存新版本
               </button>
             </div>
@@ -219,7 +265,7 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
             <table className="data-table">
               <tbody>
                 {(view?.history ?? []).map((h) => (
-                  <tr key={h.revision} className="clickable" onClick={() => openRevision(h.revision)}>
+                  <tr key={h.revision} className="clickable" onClick={() => locked || openRevision(h.revision)}>
                     <td className="mono">v{h.revision}</td>
                     <td>
                       <div style={{ fontSize: 11 }} className="text-muted">
@@ -415,7 +461,7 @@ export const FleetPage: React.FC = () => {
         </div>
       </section>
 
-      <ConfigEditor probes={probes} scope={scope} onScope={setScope} />
+      <ConfigEditor key={scope} probes={probes} scope={scope} onScope={setScope} />
 
       {info && (
         <section className="panel">
