@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"testing"
@@ -187,5 +188,49 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// overviewStore returns a store over a new database holding flows.
+func overviewStore(t *testing.T, db string, flows []*pipeline.FlowRecord) *ClickHouseStore {
+	t.Helper()
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{native}})
+	must(t, err)
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() {
+		conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+		conn.Close()
+	})
+	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: db})
+	must(t, err)
+	for _, f := range flows {
+		must(t, sink.WriteFlow(0, f))
+	}
+	must(t, sink.Close())
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: endpoint, Schema: ClickHouseSchema{Database: db}})
+	must(t, err)
+	return store
+}
+
+func testFlow(transport, proto string) *pipeline.FlowRecord {
+	ts := time.Now().Add(-time.Minute).UnixNano()
+	return &pipeline.FlowRecord{Transport: transport, ApplicationProtocol: proto, SrcIP: "192.0.2.1", DstIP: "192.0.2.2", FirstSeenNs: ts, LastSeenNs: ts}
+}
+
+// The overview lists the top protocols but counts the flows of all of them.
+func TestOverviewCountsFlowsOfEveryProtocol(t *testing.T) {
+	var flows []*pipeline.FlowRecord
+	for i := range 15 {
+		flows = append(flows, testFlow("tcp", fmt.Sprintf("proto%d", i)))
+	}
+	ov, err := overviewStore(t, "omniel_test_api_total", flows).QueryOverview(context.Background(), time.Hour)
+	must(t, err)
+	if len(ov.Protocols) != 12 || ov.Metrics.TotalFlows != 15 {
+		t.Fatalf("%d protocols, %d flows in total, want 12 and 15", len(ov.Protocols), ov.Metrics.TotalFlows)
 	}
 }

@@ -339,14 +339,16 @@ func (s *ClickHouseStore) QueryOverview(ctx context.Context, window time.Duratio
 		TsNs    flexInt64  `json:"ts_ns"`
 		Bytes   flexUint64 `json:"bytes"`
 		Packets flexUint64 `json:"packets"`
+		Flows   flexUint64 `json:"flows"`
 	}
 	err := s.queryRows(ctx, fmt.Sprintf(`SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL %d SECOND)) * 1000000000 AS ts_ns,
-	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets
+	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets, count() AS flows
 FROM %s WHERE ts >= fromUnixTimestamp64Nano({start_ns:Int64})
 GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
 	if err != nil {
 		return Overview{}, err
 	}
+	metrics := LiveMetrics{AlertsBySeverity: emptySeverityCounts()}
 	timeline := make([]TimelinePoint, len(points))
 	for i, p := range points {
 		timeline[i] = TimelinePoint{
@@ -354,6 +356,7 @@ GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
 			BPS:         float64(p.Bytes) * 8 / float64(step),
 			PPS:         float64(p.Packets) / float64(step),
 		}
+		metrics.TotalFlows += uint64(p.Flows)
 	}
 
 	var protoRows []struct {
@@ -369,11 +372,9 @@ GROUP BY protocol ORDER BY bytes DESC LIMIT 12 FORMAT JSONEachRow`, params, &pro
 	if err != nil {
 		return Overview{}, err
 	}
-	metrics := LiveMetrics{AlertsBySeverity: emptySeverityCounts()}
 	protocols := make([]ProtocolStat, len(protoRows))
 	for i, r := range protoRows {
 		protocols[i] = ProtocolStat{Protocol: r.Protocol, Flows: uint64(r.Flows), Bytes: uint64(r.Bytes), Packets: uint64(r.Packets)}
-		metrics.TotalFlows += uint64(r.Flows)
 	}
 
 	alerts, err := s.QueryAlerts(ctx, AlertFilter{StartNs: startNs, Page: 1, PageSize: 8})
