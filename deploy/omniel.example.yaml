@@ -194,7 +194,7 @@ files:
   store: false
   dir: /var/lib/omniel/files
   max_size: 10GiB
-  max_file_size: 16MiB         # larger files are hashed, not stored
+  max_file_size: 16MiB         # larger files are not stored; protocol limits: docs/files.md
   # Store only these sniffed types; an entry ending in "/" takes a whole
   # type, e.g. [application/x-dosexec, application/x-elf, image/]. [] stores all.
   mime: []
