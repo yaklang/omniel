@@ -40,6 +40,26 @@ type index struct {
 	urls       map[urlKey]*entry
 	hashes     map[string]map[string]*entry
 	count      int
+	size       int // estimated bytes, see grow
+	limit      int // of size, 0 for none
+}
+
+// Estimated memory of an indicator with its map or trie nodes, and of a tag.
+// Their text is bounded by the size of the feed.
+const (
+	indicatorSize = 256
+	tagSize       = 16
+)
+
+var errIndexSize = errors.New("indicators exceed the memory limit of a remote feed")
+
+// grow accounts for n more bytes, before they are allocated where possible.
+func (x *index) grow(n int) error {
+	x.size += n
+	if x.limit > 0 && x.size > x.limit {
+		return errIndexSize
+	}
+	return nil
 }
 
 func insert[K comparable](m *map[K]*entry, key K, e *entry) {
@@ -65,6 +85,9 @@ func (x *index) add(i Indicator) error {
 	}
 	if i.Source == "" || i.Confidence < 0 || i.Confidence > 100 || i.Value == "" {
 		return errors.New("invalid IOC metadata or empty value")
+	}
+	if err := x.grow(indicatorSize); err != nil {
+		return err
 	}
 	e := &entry{Indicator: i}
 	v := i.Value

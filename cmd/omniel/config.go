@@ -194,6 +194,7 @@ func (c *Config) validate() error {
 	check(c.PCAP.BlockDuration > 0, "pcap.block_duration must be positive")
 	check(len(c.ClickHouse.Addr) > 0, "clickhouse.addr is required")
 	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
+	check(c.ClickHouse.TTLDays >= 0, "clickhouse.ttl_days must not be negative")
 	if err := capture.CheckBPF(c.Capture.Interface, c.Capture.BPF); err != nil {
 		errs = append(errs, fmt.Errorf("capture.bpf: %w", err))
 	}

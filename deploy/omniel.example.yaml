@@ -48,7 +48,7 @@ clickhouse:
   username: default
   password: ""                 # or set OMNIEL_CLICKHOUSE_PASSWORD
   # Retention of every log table, applied at each start (MODIFY TTL on
-  # existing tables). 0 keeps logs forever.
+  # existing tables). 0 keeps logs forever, negative values are rejected.
   ttl_days: 30
   batch_rows: 50000
   flush_interval: 1s

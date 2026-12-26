@@ -91,6 +91,9 @@ var (
 
 // New connects, migrates the schema (see migrate.go) and starts the writers.
 func New(ctx context.Context, cfg Config) (*Sink, error) {
+	if cfg.TTLDays < 0 {
+		return nil, fmt.Errorf("clickhouse: negative TTLDays %d", cfg.TTLDays)
+	}
 	cfg = withDefaults(cfg)
 	conn, err := ch.Open(&ch.Options{
 		Addr:         cfg.Addr,
