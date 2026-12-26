@@ -2,6 +2,7 @@ package intel
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -14,12 +15,19 @@ import (
 	"time"
 )
 
+// maxRemoteIndex limits the estimated memory of one remote feed's index: a
+// response of short lines needs many times its own size.
+var maxRemoteIndex = 1 << 30
+
 func (s Source) parse(src io.Reader) (*index, error) {
 	r := bufio.NewReader(src)
 	if b, _ := r.Peek(3); string(b) == "\ufeff" { // optional UTF-8 byte order mark
 		r.Discard(len(b))
 	}
 	x := new(index)
+	if s.URL != "" {
+		x.limit = maxRemoteIndex
+	}
 	base := Indicator{Type: s.Type, Source: s.Name, Confidence: s.Confidence, Tags: s.Tags, Expires: s.Expires}
 	switch s.Format {
 	case "csv":
@@ -87,6 +95,9 @@ func (x *index) readCSV(r io.Reader, base Indicator) error {
 				}
 			}
 			if len(row) > 4 && row[4] != "" {
+				if err := x.grow(tagSize * (strings.Count(row[4], "|") + 1)); err != nil {
+					return fmt.Errorf("row %d: %w", n, err)
+				}
 				i.Tags = strings.Split(row[4], "|")
 			}
 			if len(row) > 5 && row[5] != "" {
@@ -103,15 +114,14 @@ func (x *index) readCSV(r io.Reader, base Indicator) error {
 }
 
 type stixObject struct {
-	Type        string       `json:"type"`
-	Objects     []stixObject `json:"objects"`
-	PatternType string       `json:"pattern_type"`
-	Pattern     string       `json:"pattern"`
-	Revoked     bool         `json:"revoked"`
-	Confidence  *int         `json:"confidence"`
-	Labels      []string     `json:"labels"`
-	ValidFrom   time.Time    `json:"valid_from"`
-	ValidUntil  time.Time    `json:"valid_until"`
+	Type        string    `json:"type"`
+	PatternType string    `json:"pattern_type"`
+	Pattern     string    `json:"pattern"`
+	Revoked     bool      `json:"revoked"`
+	Confidence  *int      `json:"confidence"`
+	Labels      []string  `json:"labels"`
+	ValidFrom   time.Time `json:"valid_from"`
+	ValidUntil  time.Time `json:"valid_until"`
 }
 
 // Anchor the entire comparison. Extracting one clause of AND/OR would
@@ -125,50 +135,68 @@ var stixTypes = map[string]string{
 
 func (x *index) readSTIX(r io.Reader, base Indicator) error {
 	dec := json.NewDecoder(r)
-	var doc stixObject
+	var doc struct {
+		stixObject
+		Objects json.RawMessage `json:"objects"`
+	}
 	if err := dec.Decode(&doc); err != nil {
 		return err
 	}
-	if dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(new(json.RawMessage)) != io.EOF {
 		return errors.New("trailing STIX data")
 	}
-	objects := doc.Objects
 	switch doc.Type {
 	case "indicator":
-		objects = []stixObject{doc}
+		return x.addSTIX(0, doc.stixObject, base)
 	case "bundle":
-		if objects == nil {
-			return errors.New("missing STIX objects")
-		}
 	default:
 		return errors.New("expected STIX bundle or indicator")
 	}
-	for n, o := range objects {
-		if o.Type != "indicator" || o.Revoked {
-			continue
-		}
-		m := comparison.FindStringSubmatch(o.Pattern)
-		if m == nil || o.PatternType != "stix" {
-			return fmt.Errorf("object %d: unsupported STIX pattern", n)
-		}
-		i := base
-		i.Type, i.Value = stixTypes[strings.ReplaceAll(m[1], "'", "")], m[2]
-		if i.Type == "" {
-			return fmt.Errorf("object %d: unsupported STIX property", n)
-		}
-		if o.Confidence != nil {
-			i.Confidence = *o.Confidence
-		}
-		if o.Labels != nil {
-			i.Tags = o.Labels
-		}
-		i.ValidFrom = o.ValidFrom
-		if !o.ValidUntil.IsZero() {
-			i.Expires = o.ValidUntil
-		}
-		if err := x.add(i); err != nil {
+	// One object at a time: decoded objects are far larger than their JSON.
+	dec = json.NewDecoder(bytes.NewReader(doc.Objects))
+	if t, _ := dec.Token(); t != json.Delim('[') {
+		return errors.New("missing STIX objects")
+	}
+	for n := 0; dec.More(); n++ {
+		var o stixObject
+		if err := dec.Decode(&o); err != nil {
 			return fmt.Errorf("object %d: %w", n, err)
 		}
+		if err := x.addSTIX(n, o, base); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (x *index) addSTIX(n int, o stixObject, i Indicator) error {
+	if o.Type != "indicator" || o.Revoked {
+		return nil
+	}
+	m := comparison.FindStringSubmatch(o.Pattern)
+	if m == nil || o.PatternType != "stix" {
+		return fmt.Errorf("object %d: unsupported STIX pattern", n)
+	}
+	i.Type, i.Value = stixTypes[strings.ReplaceAll(m[1], "'", "")], m[2]
+	if i.Type == "" {
+		return fmt.Errorf("object %d: unsupported STIX property", n)
+	}
+	if o.Confidence != nil {
+		i.Confidence = *o.Confidence
+	}
+	if o.Labels != nil {
+		i.Tags = o.Labels
+	}
+	i.ValidFrom = o.ValidFrom
+	if !o.ValidUntil.IsZero() {
+		i.Expires = o.ValidUntil
+	}
+	err := x.grow(tagSize * len(o.Labels))
+	if err == nil {
+		err = x.add(i)
+	}
+	if err != nil {
+		return fmt.Errorf("object %d: %w", n, err)
 	}
 	return nil
 }

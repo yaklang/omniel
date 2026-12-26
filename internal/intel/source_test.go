@@ -314,3 +314,42 @@ func TestByteOrderMark(t *testing.T) {
 		t.Errorf("mark alone: %v", err)
 	}
 }
+
+// A remote feed whose index would exceed the memory limit is a failed
+// refresh. Local files have no such limit.
+func TestRemoteIndexLimit(t *testing.T) {
+	defer func(n int) { maxRemoteIndex = n }(maxRemoteIndex)
+	maxRemoteIndex = 2*indicatorSize + 4*tagSize
+	const indicator = `{"type":"indicator","pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']","labels":["a","b"]}`
+	for _, tc := range []struct{ name, format, fits, exceeds string }{
+		{"text", "text", "ip 192.0.2.1\nip 192.0.2.2\n", "ip 192.0.2.1\nip 192.0.2.2\nip 192.0.2.3\n"},
+		{"csv", "csv", "ip,192.0.2.1\nip,192.0.2.2,,,a|b\n", "ip,192.0.2.1\nip,192.0.2.2\nip,192.0.2.3\n"},
+		{"csv tags", "csv", "ip,192.0.2.1,,,a|b|c|d\nip,192.0.2.2\n", "ip,192.0.2.1,,,a|b|c|d|e\nip,192.0.2.2\n"},
+		{"stix", "stix", `{"type":"bundle","objects":[{"type":"identity"},` + indicator + "," + indicator + `]}`,
+			`{"type":"bundle","objects":[` + indicator + "," + indicator + "," + indicator + `]}`},
+		{"stix labels", "stix", indicator, strings.Replace(indicator, `"a"`, `"a"`+strings.Repeat(`,"a"`, 40), 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &feed{Source: Source{Name: "test", URL: "https://feed.invalid/", Format: tc.format}}
+			fetch := func(body, etag string) error {
+				return f.fetch(context.Background(), &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, Header: http.Header{"Etag": {etag}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})})
+			}
+			if err := fetch(tc.fits, "v1"); err != nil {
+				t.Fatal(err)
+			}
+			loaded := f.current.Load()
+			if err := fetch(tc.exceeds, "v2"); !errors.Is(err, errIndexSize) {
+				t.Fatalf("err %v", err)
+			}
+			if f.current.Load() != loaded || f.etag != "v1" {
+				t.Fatalf("index or validator %q replaced", f.etag)
+			}
+			local := Source{Name: "test", Path: "feed", Format: tc.format}
+			if _, err := local.parse(strings.NewReader(tc.exceeds)); err != nil {
+				t.Fatalf("local file: %v", err)
+			}
+		})
+	}
+}
