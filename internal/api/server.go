@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -550,6 +551,9 @@ func parseOptionalTimeNs(primary, fallback string) (int64, error) {
 	t, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
 		return 0, fmt.Errorf("expected Unix nanoseconds or RFC3339, got %q", raw)
+	}
+	if t.Before(time.Unix(0, 0)) || t.After(time.Unix(0, math.MaxInt64)) {
+		return 0, fmt.Errorf("timestamp out of range: %q", raw)
 	}
 	return t.UTC().UnixNano(), nil
 }
