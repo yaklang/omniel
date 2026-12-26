@@ -394,6 +394,31 @@ func TestLockoutAuditedOncePerAddress(t *testing.T) {
 	}
 }
 
+// With trust_proxy the client address is the last X-Forwarded-For entry if
+// that is an IP address, else the peer address.
+func TestClientIPBehindProxy(t *testing.T) {
+	s := &Service{cfg: Config{TrustProxy: true}}
+	for xff, want := range map[string]string{
+		"":                             "192.0.2.10",
+		"198.51.100.7":                 "198.51.100.7",
+		"203.0.113.1, 198.51.100.7":    "198.51.100.7",
+		"198.51.100.7:51000":           "198.51.100.7",
+		"2001:DB8:0::1":                "2001:db8::1",
+		"[2001:db8::1]:51000":          "2001:db8::1",
+		"fe80::1%zone":                 "fe80::1",
+		"unknown":                      "192.0.2.10",
+		"198.51.100.7,":                "192.0.2.10",
+		"198.51.100.7, not-an-address": "192.0.2.10",
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = "192.0.2.10:40000"
+		r.Header.Set("X-Forwarded-For", xff)
+		if got := s.clientIP(r); got != want {
+			t.Errorf("X-Forwarded-For %q: client %q, want %q", xff, got, want)
+		}
+	}
+}
+
 func TestCSRFHeaderRequiredForCookies(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
