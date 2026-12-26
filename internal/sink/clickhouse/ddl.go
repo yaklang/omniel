@@ -73,6 +73,11 @@ func indexDef(col string) string {
 	return fmt.Sprintf("idx_%s %s TYPE bloom_filter(0.01) GRANULARITY 4", col, col)
 }
 
+// dedupWindow is how many recent inserted blocks a table remembers by
+// deduplication token. It outlasts the retries of an insert at tens of
+// inserts per second.
+const dedupWindow = 10000
+
 // createTable returns the CREATE TABLE IF NOT EXISTS statement of t.
 // ttlDays 0 keeps data forever.
 func createTable(db string, t schema.Table, ttlDays int) string {
@@ -89,5 +94,5 @@ func createTable(db string, t schema.Table, ttlDays int) string {
 	if ttlDays > 0 {
 		s += fmt.Sprintf("TTL toDateTime(ts) + INTERVAL %d DAY\n", ttlDays)
 	}
-	return s + "SETTINGS ttl_only_drop_parts = 1"
+	return s + fmt.Sprintf("SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = %d", dedupWindow)
 }

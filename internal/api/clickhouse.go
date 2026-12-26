@@ -322,6 +322,10 @@ FORMAT JSONEachRow`, params, &raw)
 	}, nil
 }
 
+// protocolExpr labels a flow with its application protocol, or its transport
+// while that is unknown.
+const protocolExpr = "if(app_proto = '', transport, app_proto)"
+
 // QueryOverview aggregates closed flows and alerts of the window. Live
 // rates (bps, pps, drops, active flows) come from the StatsProvider; the
 // timeline spreads each flow's bytes over its first-seen bucket.
@@ -339,14 +343,16 @@ func (s *ClickHouseStore) QueryOverview(ctx context.Context, window time.Duratio
 		TsNs    flexInt64  `json:"ts_ns"`
 		Bytes   flexUint64 `json:"bytes"`
 		Packets flexUint64 `json:"packets"`
+		Flows   flexUint64 `json:"flows"`
 	}
 	err := s.queryRows(ctx, fmt.Sprintf(`SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL %d SECOND)) * 1000000000 AS ts_ns,
-	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets
+	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets, count() AS flows
 FROM %s WHERE ts >= fromUnixTimestamp64Nano({start_ns:Int64})
 GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
 	if err != nil {
 		return Overview{}, err
 	}
+	metrics := LiveMetrics{AlertsBySeverity: emptySeverityCounts()}
 	timeline := make([]TimelinePoint, len(points))
 	for i, p := range points {
 		timeline[i] = TimelinePoint{
@@ -354,6 +360,7 @@ GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
 			BPS:         float64(p.Bytes) * 8 / float64(step),
 			PPS:         float64(p.Packets) / float64(step),
 		}
+		metrics.TotalFlows += uint64(p.Flows)
 	}
 
 	var protoRows []struct {
@@ -362,18 +369,16 @@ GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
 		Bytes    flexUint64 `json:"bytes"`
 		Packets  flexUint64 `json:"packets"`
 	}
-	err = s.queryRows(ctx, `SELECT if(app_proto = '', transport, app_proto) AS protocol, count() AS flows,
+	err = s.queryRows(ctx, `SELECT `+protocolExpr+` AS protocol, count() AS flows,
 	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets
 FROM `+conn+` WHERE ts >= fromUnixTimestamp64Nano({start_ns:Int64})
 GROUP BY protocol ORDER BY bytes DESC LIMIT 12 FORMAT JSONEachRow`, params, &protoRows)
 	if err != nil {
 		return Overview{}, err
 	}
-	metrics := LiveMetrics{AlertsBySeverity: emptySeverityCounts()}
 	protocols := make([]ProtocolStat, len(protoRows))
 	for i, r := range protoRows {
 		protocols[i] = ProtocolStat{Protocol: r.Protocol, Flows: uint64(r.Flows), Bytes: uint64(r.Bytes), Packets: uint64(r.Packets)}
-		metrics.TotalFlows += uint64(r.Flows)
 	}
 
 	alerts, err := s.QueryAlerts(ctx, AlertFilter{StartNs: startNs, Page: 1, PageSize: 8})
@@ -506,7 +511,7 @@ func buildFlowWhere(f FlowFilter) (string, map[string]string, error) {
 		w.add("dst_port = {dst_port:UInt16}", "dst_port", strconv.Itoa(int(f.DstPort)))
 	}
 	if f.Protocol != "" {
-		w.add("lower(app_proto) = lower({protocol:String})", "protocol", f.Protocol)
+		w.add("lower("+protocolExpr+") = lower({protocol:String})", "protocol", f.Protocol)
 	}
 	if f.Transport != "" {
 		w.add("lower(transport) = lower({transport:String})", "transport", f.Transport)
