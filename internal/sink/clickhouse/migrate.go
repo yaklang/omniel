@@ -18,7 +18,8 @@ import (
 
 // Schema upgrades. Tables follow schema.Tables, so most changes need no
 // migration: every start creates missing tables, adds missing columns (in
-// struct order) and skip indexes, and sets every table's TTL to TTLDays.
+// struct order), skip indexes and the insert deduplication window, and sets
+// every table's TTL to TTLDays.
 //
 // What cannot be derived from the row structs, a column changing type,
 // renamed or removed, is a versioned migration. Pending migrations run once
@@ -260,7 +261,7 @@ func (m *migrator) dropColumn(table, column, typ string) error {
 }
 
 // reconcile creates t or adds its missing columns and indexes, checks the
-// remaining columns and sets the TTL.
+// remaining columns and sets the deduplication window and the TTL.
 func (m *migrator) reconcile(t schema.Table, ttlDays int) error {
 	if err := m.exec(createTable(m.db, t, ttlDays)); err != nil {
 		return err
@@ -294,15 +295,32 @@ func (m *migrator) reconcile(t schema.Table, ttlDays int) error {
 			errs = append(errs, m.alter(t.Name, "ADD INDEX IF NOT EXISTS "+indexDef(col)))
 		}
 	}
-	return errors.Join(append(errs, m.setTTL(t.Name, ttlDays))...)
+	return errors.Join(append(errs, m.setDedupWindow(t.Name), m.setTTL(t.Name, ttlDays))...)
+}
+
+func (m *migrator) engine(table string) (string, error) {
+	var engine string
+	if err := m.conn.QueryRow(m.ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = ?", m.db, table).Scan(&engine); err != nil {
+		return "", fmt.Errorf("clickhouse: %s.%s: %w", m.db, table, err)
+	}
+	return engine, nil
+}
+
+// setDedupWindow leaves a window that is already set alone.
+func (m *migrator) setDedupWindow(table string) error {
+	engine, err := m.engine(table)
+	if err != nil || strings.Contains(engine, "non_replicated_deduplication_window = ") {
+		return err
+	}
+	return m.alter(table, fmt.Sprintf("MODIFY SETTING non_replicated_deduplication_window = %d", dedupWindow))
 }
 
 var ttlDaysRe = regexp.MustCompile(`TTL toDateTime\(ts\) \+ toIntervalDay\((\d+)\)`)
 
 func (m *migrator) setTTL(table string, ttlDays int) error {
-	var engine string
-	if err := m.conn.QueryRow(m.ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = ?", m.db, table).Scan(&engine); err != nil {
-		return fmt.Errorf("clickhouse: %s.%s: %w", m.db, table, err)
+	engine, err := m.engine(table)
+	if err != nil {
+		return err
 	}
 	cur := ttlDaysRe.FindStringSubmatch(engine)
 	switch {

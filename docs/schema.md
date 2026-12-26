@@ -76,6 +76,12 @@ sets each table's TTL to `TTLDays` (`clickhouse.ttl_days`): `MODIFY TTL`, or
 `REMOVE TTL` for 0. Existing parts only get their TTL recalculated
 (`materialize_ttl_recalculate_only`), and expired days drop as whole parts.
 
+The sink retries a failed insert up to twice. The server may have stored the
+batch although the reply was lost, so every attempt carries the batch's
+`insert_deduplication_token` and the tables remember the last 10,000 inserted
+blocks (`non_replicated_deduplication_window`): the batch is stored once. Every
+start sets the window on tables without one and keeps a value set by hand.
+
 | table | sort key | extra skip indexes |
 | --- | --- | --- |
 | conn | src_ip, dst_ip | dst_port |
@@ -105,7 +111,8 @@ The sink upgrades the database on every start
 2. Every table in `schema.Tables` is created if missing; missing columns are
    added with `ADD COLUMN IF NOT EXISTS ... AFTER <previous>` so upgraded and
    fresh tables have the same column order; missing skip indexes are added
-   (they cover new parts only); the TTL is set as above.
+   (they cover new parts only); the deduplication window and the TTL are set as
+   above.
 3. Startup fails, naming the column, if a column has another type than its
    row struct or a column exists that no struct has: inserts name every table
    column and would fail anyway.

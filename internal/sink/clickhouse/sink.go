@@ -7,6 +7,8 @@ package clickhouse
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -309,8 +311,12 @@ func (s *Sink) merge(first batch) []batch {
 	}
 }
 
+// insert retries b under one deduplication token: a failed attempt may have
+// been stored, and ClickHouse then skips the rows it already has.
 func (s *Sink) insert(b batch) {
-	var err error
+	id := make([]byte, 16)
+	rand.Read(id)
+	token := hex.EncodeToString(id)
 	for attempt := range 3 {
 		if attempt > 0 {
 			select {
@@ -318,7 +324,7 @@ func (s *Sink) insert(b batch) {
 			case <-s.ctx.Done():
 			}
 		}
-		if err = s.send(b); err == nil {
+		if err := s.send(b, token); err == nil {
 			s.rows.Add(uint64(len(b.rows)))
 			s.batches.Add(1)
 			return
@@ -327,9 +333,10 @@ func (s *Sink) insert(b batch) {
 	s.failed.Add(uint64(len(b.rows)))
 }
 
-func (s *Sink) send(b batch) error {
+func (s *Sink) send(b batch, token string) error {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
+	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"insert_deduplicate": 1, "insert_deduplication_token": token}))
 	ib, err := s.prepare(ctx, "INSERT INTO "+s.cfg.Database+"."+b.table)
 	if err != nil {
 		return err

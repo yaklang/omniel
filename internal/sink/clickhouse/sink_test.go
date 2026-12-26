@@ -2,6 +2,7 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/yaklang/omniel/internal/detect"
 	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/omniel/internal/schema"
@@ -167,7 +169,7 @@ func TestEveryTableAcceptsRows(t *testing.T) {
 			}
 		}
 		fill(v.Elem())
-		if err := s.send(batch{tbl.Name, []schema.Row{v.Interface().(schema.Row)}}); err != nil {
+		if err := s.send(batch{tbl.Name, []schema.Row{v.Interface().(schema.Row)}}, tbl.Name); err != nil {
 			t.Errorf("%s: %v", tbl.Name, err)
 		}
 	}
@@ -175,4 +177,69 @@ func TestEveryTableAcceptsRows(t *testing.T) {
 	if err := s.conn.QueryRow(ctx, "SELECT attrs FROM "+db+".protocol_events").Scan(&attrs); err != nil || attrs["k"] != "v" {
 		t.Fatalf("protocol_events attrs %v %v", attrs, err)
 	}
+}
+
+// lostReplyConn stores the first batch but reports its insert as failed.
+type lostReplyConn struct {
+	driver.Conn
+	sends int
+}
+
+func (c *lostReplyConn) PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (driver.Batch, error) {
+	b, err := c.Conn.PrepareBatch(ctx, query, opts...)
+	return &lostReplyBatch{b, c}, err
+}
+
+type lostReplyBatch struct {
+	driver.Batch
+	conn *lostReplyConn
+}
+
+func (b *lostReplyBatch) Send() error {
+	err := b.Batch.Send()
+	if b.conn.sends++; err == nil && b.conn.sends == 1 {
+		return errors.New("connection reset")
+	}
+	return err
+}
+
+// A retried insert stores its rows once, also in tables created without a
+// deduplication window. Separate batches with equal rows are all kept.
+func TestRetriedInsertStoresRowsOnce(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	for name, upgrade := range map[string]bool{"fresh": false, "upgraded": true} {
+		t.Run(name, func(t *testing.T) {
+			db := "omniel_test_retry_" + name
+			conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+			must(t, err)
+			must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+			t.Cleanup(func() {
+				conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+				conn.Close()
+			})
+			if upgrade {
+				createFirstSchema(t, conn, db)
+			}
+			must(t, migrate(ctx, conn, db, 0))
+
+			lost := &lostReplyConn{Conn: conn}
+			s := &Sink{cfg: Config{Database: db}, conn: lost, ctx: ctx}
+			// Two days make two partitions, each deduplicated on its own.
+			now := time.Now().UTC()
+			b := batch{"alerts", []schema.Row{alertAt(now), alertAt(now.Add(-24 * time.Hour))}}
+			for i, want := range []uint64{2, 4} {
+				s.insert(b)
+				var rows uint64
+				must(t, conn.QueryRow(ctx, "SELECT count() FROM "+db+".alerts").Scan(&rows))
+				if rows != want || lost.sends != i+2 || s.rows.Load() != want || s.failed.Load() != 0 {
+					t.Fatalf("batch %d: %d rows stored, want %d; %d sends, %d counted, %d failed", i, rows, want, lost.sends, s.rows.Load(), s.failed.Load())
+				}
+			}
+		})
+	}
+}
+
+func alertAt(ts time.Time) *schema.Alert {
+	return &schema.Alert{Meta: schema.Meta{TS: ts, SrcIP: netip.IPv6Unspecified(), DstIP: netip.IPv6Unspecified()}}
 }
