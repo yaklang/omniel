@@ -234,3 +234,33 @@ func TestOverviewCountsFlowsOfEveryProtocol(t *testing.T) {
 		t.Fatalf("%d protocols, %d flows in total, want 12 and 15", len(ov.Protocols), ov.Metrics.TotalFlows)
 	}
 }
+
+// Filtering flows by a protocol of the overview finds the flows it counts,
+// including those labeled with their transport.
+func TestFlowProtocolFilterMatchesOverview(t *testing.T) {
+	flows := []*pipeline.FlowRecord{testFlow("tcp", "tls"), testFlow("tcp", ""), testFlow("udp", "")}
+	check := func(t *testing.T, store Store) {
+		ctx := context.Background()
+		ov, err := store.QueryOverview(ctx, time.Hour)
+		must(t, err)
+		if len(ov.Protocols) != len(flows) {
+			t.Fatalf("protocols %+v", ov.Protocols)
+		}
+		for _, p := range ov.Protocols {
+			got, err := store.QueryFlows(ctx, FlowFilter{Protocol: p.Protocol, Page: 1, PageSize: 10})
+			must(t, err)
+			if p.Flows != 1 || got.Total != 1 {
+				t.Errorf("%s: %d flows in the overview, %d in the list, want 1", p.Protocol, p.Flows, got.Total)
+			}
+		}
+	}
+	t.Run("mock", func(t *testing.T) {
+		store := NewMockStore(time.Now())
+		store.flows = nil
+		for _, f := range flows {
+			store.flows = append(store.flows, FromPipelineFlow(f))
+		}
+		check(t, store)
+	})
+	t.Run("clickhouse", func(t *testing.T) { check(t, overviewStore(t, "omniel_test_api_protocol", flows)) })
+}

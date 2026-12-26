@@ -322,6 +322,10 @@ FORMAT JSONEachRow`, params, &raw)
 	}, nil
 }
 
+// protocolExpr labels a flow with its application protocol, or its transport
+// while that is unknown.
+const protocolExpr = "if(app_proto = '', transport, app_proto)"
+
 // QueryOverview aggregates closed flows and alerts of the window. Live
 // rates (bps, pps, drops, active flows) come from the StatsProvider; the
 // timeline spreads each flow's bytes over its first-seen bucket.
@@ -365,7 +369,7 @@ GROUP BY ts_ns ORDER BY ts_ns FORMAT JSONEachRow`, step, conn), params, &points)
 		Bytes    flexUint64 `json:"bytes"`
 		Packets  flexUint64 `json:"packets"`
 	}
-	err = s.queryRows(ctx, `SELECT if(app_proto = '', transport, app_proto) AS protocol, count() AS flows,
+	err = s.queryRows(ctx, `SELECT `+protocolExpr+` AS protocol, count() AS flows,
 	sum(orig_bytes + resp_bytes) AS bytes, sum(orig_pkts + resp_pkts) AS packets
 FROM `+conn+` WHERE ts >= fromUnixTimestamp64Nano({start_ns:Int64})
 GROUP BY protocol ORDER BY bytes DESC LIMIT 12 FORMAT JSONEachRow`, params, &protoRows)
@@ -507,7 +511,7 @@ func buildFlowWhere(f FlowFilter) (string, map[string]string, error) {
 		w.add("dst_port = {dst_port:UInt16}", "dst_port", strconv.Itoa(int(f.DstPort)))
 	}
 	if f.Protocol != "" {
-		w.add("lower(app_proto) = lower({protocol:String})", "protocol", f.Protocol)
+		w.add("lower("+protocolExpr+") = lower({protocol:String})", "protocol", f.Protocol)
 	}
 	if f.Transport != "" {
 		w.add("lower(transport) = lower({transport:String})", "transport", f.Transport)

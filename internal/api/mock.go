@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -227,10 +228,7 @@ func (s *MockStore) QueryOverview(_ context.Context, window time.Duration) (Over
 			continue
 		}
 		windowFlows = append(windowFlows, fl)
-		p := fl.ApplicationProtocol
-		if p == "" {
-			p = fl.Transport
-		}
+		p := protocolLabel(fl)
 		st, ok := protoMap[p]
 		if !ok {
 			st = &ProtocolStat{Protocol: p}
@@ -1001,7 +999,7 @@ func matchFlow(fl Flow, f FlowFilter) bool {
 	if f.DstPort > 0 && fl.DstPort != f.DstPort {
 		return false
 	}
-	if f.Protocol != "" && !strings.EqualFold(fl.ApplicationProtocol, f.Protocol) {
+	if f.Protocol != "" && !strings.EqualFold(protocolLabel(fl), f.Protocol) {
 		return false
 	}
 	if f.Transport != "" && !strings.EqualFold(fl.Transport, f.Transport) {
@@ -1021,6 +1019,11 @@ func matchFlow(fl Flow, f FlowFilter) bool {
 		}
 	}
 	return true
+}
+
+// protocolLabel mirrors protocolExpr.
+func protocolLabel(fl Flow) string {
+	return cmp.Or(fl.ApplicationProtocol, fl.Transport)
 }
 
 func matchProtocol(p ProtocolLog, f ProtocolFilter) bool {
