@@ -126,45 +126,51 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const load = useCallback(() => {
+  const [busy, setBusy] = useState(true);
+  const locked = busy || !view;
+
+  // The editor stays locked until the task settles, so a response never
+  // replaces newer input.
+  const run = useCallback((task: () => Promise<void>) => {
+    setBusy(true);
     setErr(null);
-    getScope(scope)
-      .then((v) => {
-        setView(v);
-        setYaml(v.current.yaml ?? '');
-      })
-      .catch((e: Error) => setErr(e.message));
-    if (scope === 'global') setEffective(null);
-    else
-      getProbe(scope)
-        .then((p) => setEffective(p.config ? `# version ${p.config.version}\n${p.config.yaml}` : ''))
-        .catch(() => setEffective(null));
+    task()
+      .catch((e: Error) => setErr(e.message))
+      .finally(() => setBusy(false));
+  }, []);
+
+  const load = useCallback(async () => {
+    const [v, eff] = await Promise.all([
+      getScope(scope),
+      scope === 'global'
+        ? null
+        : getProbe(scope)
+            .then((p) => (p.config ? `# version ${p.config.version}\n${p.config.yaml}` : ''))
+            .catch(() => null),
+    ]);
+    setView(v);
+    setEffective(eff);
+    return v;
   }, [scope]);
 
   useEffect(() => {
-    setMsg(null);
-    load();
-  }, [load]);
+    run(async () => setYaml((await load()).current.yaml ?? ''));
+  }, [run, load]);
 
-  const save = () => {
-    setErr(null);
-    putScope(scope, yaml, note)
-      .then((r) => {
-        setMsg(`已保存为版本 ${r.revision}，探针在下一次心跳时拉取`);
-        setNote('');
-        load();
-      })
-      .catch((e: Error) => setErr(e.message));
-  };
+  const save = () =>
+    run(async () => {
+      const r = await putScope(scope, yaml, note);
+      setMsg(`已保存为版本 ${r.revision}，探针在下一次心跳时拉取`);
+      setNote('');
+      await load();
+    });
 
-  const openRevision = (rev: number) => {
-    getRevision(scope, rev)
-      .then((r) => {
-        setYaml(r.yaml ?? '');
-        setMsg(`已载入版本 ${rev}，保存即回滚为新版本`);
-      })
-      .catch((e: Error) => setErr(e.message));
-  };
+  const openRevision = (rev: number) =>
+    run(async () => {
+      const r = await getRevision(scope, rev);
+      setYaml(r.yaml ?? '');
+      setMsg(`已载入版本 ${rev}，保存即回滚为新版本`);
+    });
 
   return (
     <section className="panel">
@@ -192,6 +198,7 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
               className="input mono"
               style={{ width: '100%', minHeight: 280, resize: 'vertical', fontSize: 12 }}
               spellCheck={false}
+              readOnly={locked}
               value={yaml}
               onChange={(e) => setYaml(e.target.value)}
               placeholder={'capture:\n  bpf: not port 22\ndetect:\n  rules: true'}
@@ -200,10 +207,11 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
               <input
                 className="input input-lg"
                 placeholder="变更说明"
+                readOnly={locked}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
               />
-              <button type="button" className="btn btn-primary" onClick={save}>
+              <button type="button" className="btn btn-primary" disabled={locked} onClick={save}>
                 保存新版本
               </button>
             </div>
@@ -219,7 +227,7 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
             <table className="data-table">
               <tbody>
                 {(view?.history ?? []).map((h) => (
-                  <tr key={h.revision} className="clickable" onClick={() => openRevision(h.revision)}>
+                  <tr key={h.revision} className="clickable" onClick={() => locked || openRevision(h.revision)}>
                     <td className="mono">v{h.revision}</td>
                     <td>
                       <div style={{ fontSize: 11 }} className="text-muted">
@@ -415,7 +423,7 @@ export const FleetPage: React.FC = () => {
         </div>
       </section>
 
-      <ConfigEditor probes={probes} scope={scope} onScope={setScope} />
+      <ConfigEditor key={scope} probes={probes} scope={scope} onScope={setScope} />
 
       {info && (
         <section className="panel">
