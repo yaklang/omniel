@@ -63,7 +63,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	page := positive(q.Get("page"), 1)
 	size := min(positive(q.Get("page_size"), 25), 200)
 	stored, _ := strconv.ParseBool(q.Get("stored"))
-	rows, total, err := h.store.List(r.Context(), Filter{
+	f := Filter{
 		Query:       strings.TrimSpace(q.Get("q")),
 		Protocol:    strings.ToLower(strings.TrimSpace(q.Get("protocol"))),
 		MIME:        strings.TrimSpace(q.Get("mime")),
@@ -72,7 +72,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		Stored:      stored,
 		Limit:       size,
 		Offset:      min(page-1, math.MaxInt/size) * size, // no overflow
-	})
+	}
+	if stored {
+		f.Vault = h.vault.Hashes()
+	}
+	rows, total, err := h.store.List(r.Context(), f)
 	if err != nil {
 		writeError(w, err)
 		return

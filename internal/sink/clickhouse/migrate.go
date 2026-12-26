@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/yaklang/omniel/internal/schema"
 )
@@ -66,27 +68,133 @@ func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int) erro
 			return err
 		}
 	}
-	applied, err := m.applied()
-	if err != nil {
+	if err := m.runPending(); err != nil {
 		return err
-	}
-	for _, mg := range migrations {
-		if applied[mg.version] {
-			continue
-		}
-		if err := mg.up(m); err != nil {
-			return fmt.Errorf("clickhouse: migration %d (%s): %w", mg.version, mg.name, err)
-		}
-		if err := conn.Exec(ctx, "INSERT INTO "+db+".schema_migrations (version, name) VALUES (?, ?)", mg.version, mg.name); err != nil {
-			return fmt.Errorf("clickhouse: record migration %d: %w", mg.version, err)
-		}
-		slog.Info("clickhouse migration applied", "database", db, "version", mg.version, "name", mg.name)
 	}
 	var errs []error
 	for _, t := range schema.Tables {
 		errs = append(errs, m.reconcile(t, ttlDays))
 	}
 	return errors.Join(errs...)
+}
+
+// runPending applies the pending migrations, one instance at a time.
+func (m *migrator) runPending() error {
+	todo, err := m.pending()
+	if err != nil || len(todo) == 0 {
+		return err
+	}
+	if err := m.lock(); err != nil {
+		return err
+	}
+	defer m.unlock()
+	// Another instance may have applied them before this one got the lock.
+	if todo, err = m.pending(); err != nil {
+		return err
+	}
+	for _, mg := range todo {
+		if err := mg.up(m); err != nil {
+			return fmt.Errorf("clickhouse: migration %d (%s): %w", mg.version, mg.name, err)
+		}
+		if err := m.conn.Exec(m.ctx, "INSERT INTO "+m.db+".schema_migrations (version, name) VALUES (?, ?)", mg.version, mg.name); err != nil {
+			return fmt.Errorf("clickhouse: record migration %d: %w", mg.version, err)
+		}
+		slog.Info("clickhouse migration applied", "database", m.db, "version", mg.version, "name", mg.name)
+	}
+	return m.dropExpiredLocks()
+}
+
+// lockTable exists while an instance runs migrations: ClickHouse has no
+// locks, but only one CREATE TABLE of a name succeeds.
+const lockTable = "schema_migrations_lock"
+
+// lockExpiry is the age at which a lock counts as left by a crash.
+var lockExpiry = 2 * time.Minute
+
+const (
+	codeTableExists  = 57
+	codeUnknownTable = 60
+)
+
+func (m *migrator) lock() error {
+	for {
+		err := m.exec("CREATE TABLE " + m.db + "." + lockTable + " (held UInt8) ENGINE = Memory")
+		if !isCode(err, codeTableExists) {
+			return err
+		}
+		expired, err := m.pairs("SELECT name, toString(toUnixTimestamp(metadata_modification_time)) FROM system.tables WHERE database = ? AND name = ? AND metadata_modification_time < now() - ?",
+			m.db, lockTable, int(lockExpiry.Seconds()))
+		if err != nil {
+			return err
+		}
+		if created, ok := expired[lockTable]; ok {
+			if err := m.expireLock(created); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-m.ctx.Done():
+			return m.ctx.Err()
+		}
+	}
+}
+
+// expireLock moves away the expired lock created at the given Unix time. Other
+// instances may have seen the same lock expire, and by now one of them may hold
+// a new one. All of them rename to the same name, which works only once.
+func (m *migrator) expireLock(created string) error {
+	err := m.exec("RENAME TABLE " + m.db + "." + lockTable + " TO " + m.db + "." + lockTable + "_" + created)
+	if isCode(err, codeTableExists) || isCode(err, codeUnknownTable) {
+		return nil
+	}
+	if err == nil {
+		slog.Warn("clickhouse migration lock expired, removed it", "table", m.db+"."+lockTable)
+	}
+	return err
+}
+
+// dropExpiredLocks runs once every migration is recorded: from then on an
+// instance that still moves a newer lock away finds nothing to migrate.
+func (m *migrator) dropExpiredLocks() error {
+	old, err := m.pairs("SELECT name, engine FROM system.tables WHERE database = ? AND startsWith(name, ?)", m.db, lockTable+"_")
+	if err != nil {
+		return err
+	}
+	for name := range old {
+		if err := m.exec("DROP TABLE IF EXISTS " + m.db + "." + name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isCode(err error, code int32) bool {
+	var ex *ch.Exception
+	return errors.As(err, &ex) && ex.Code == code
+}
+
+// unlock also runs when startup was cancelled.
+func (m *migrator) unlock() {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(m.ctx), 10*time.Second)
+	defer cancel()
+	if err := m.conn.Exec(ctx, "DROP TABLE IF EXISTS "+m.db+"."+lockTable); err != nil {
+		slog.Warn("clickhouse migration lock not removed", "table", m.db+"."+lockTable, "err", err)
+	}
+}
+
+func (m *migrator) pending() ([]migration, error) {
+	applied, err := m.applied()
+	if err != nil {
+		return nil, err
+	}
+	var out []migration
+	for _, mg := range migrations {
+		if !applied[mg.version] {
+			out = append(out, mg)
+		}
+	}
+	return out, nil
 }
 
 func (m *migrator) exec(stmt string) error {

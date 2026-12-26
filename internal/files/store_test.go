@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"net/netip"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,7 +41,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		Filename: `share\doc.txt`, MIME: "text/plain", DeclaredSize: 5, Size: 3, Incomplete: "3 of 5 declared bytes"}
 	s.WriteFile(newRow(exe, StorageStored))
 	s.WriteFile(newRow(smb, StorageIncomplete))
-	s.flush()
+	s.flush(ctx)
 	if st := s.Stats(); st.Inserted != 2 {
 		t.Fatalf("%+v", st)
 	}
@@ -57,7 +59,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		{Filter{IP: "2001:db8::2"}, []string{"1:def"}},
 		{Filter{Protocol: "smb2"}, []string{"1:def"}},
 		{Filter{MIME: "application/x-dosexec"}, []string{"1:abc"}},
-		{Filter{Stored: true}, []string{"1:abc"}},
+		{Filter{Stored: true, Vault: []string{sha}}, []string{"1:abc"}},
 		{Filter{CommunityID: "1:def"}, []string{"1:def"}},
 	}
 	for _, c := range cases {
@@ -101,5 +103,73 @@ func TestStoreRoundTrip(t *testing.T) {
 	var past pageJSON
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &past) != nil || len(past.Items) != 0 || past.Total != 2 {
 		t.Errorf("page past the end: %d %s", w.Code, w.Body)
+	}
+}
+
+// stored=1 lists exactly the rows whose content the vault still holds.
+func TestStoredFilterFollowsVault(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_files_vault"
+	s, err := OpenStore(ctx, StoreConfig{Addr: []string{addr}, Database: db, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+		s.Close()
+	})
+	v, err := OpenVault(t.TempDir(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(v *Vault) (cids []string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		Handler(s, v).ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/files?stored=1", nil))
+		var p pageJSON
+		if err := json.Unmarshal(w.Body.Bytes(), &p); w.Code != 200 || err != nil {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		if p.Total != len(p.Items) {
+			t.Errorf("total %d, %d items", p.Total, len(p.Items))
+		}
+		for _, r := range p.Items {
+			cids = append(cids, r.CommunityID)
+		}
+		return cids
+	}
+	put := func(cid, content string) {
+		t.Helper()
+		_, sha := hashes([]byte(content))
+		if _, err := v.Put(sha, []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		s.WriteFile(&Row{TS: time.Unix(1800000000, 0), CommunityID: cid, SrcIP: netip.IPv6Unspecified(),
+			DstIP: netip.IPv6Unspecified(), SHA256: sha, Storage: StorageStored})
+		if err := s.flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("1:old", "0123456789")
+	if got := list(v); !slices.Equal(got, []string{"1:old"}) {
+		t.Errorf("before eviction: %v", got)
+	}
+	put("1:new", "9876543210") // evicts the first
+	if got := list(v); !slices.Equal(got, []string{"1:new"}) {
+		t.Errorf("after eviction: %v", got)
+	}
+	empty, err := OpenVault(t.TempDir(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := list(empty); len(got) != 0 {
+		t.Errorf("empty vault: %v", got)
+	}
+	if got := list(nil); len(got) != 0 {
+		t.Errorf("storage off: %v", got)
 	}
 }

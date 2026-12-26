@@ -40,7 +40,8 @@ ending in `/` takes a whole type) and `max_file_size` are written to
 `max_file_size` per file in memory while it is transferred; a single
 goroutine writes completed files so capture cores never wait for the disk.
 When its queue is full the file is recorded as `busy`. Beyond `max_size`
-the oldest files are deleted. At startup the directory is indexed by
+the oldest files are deleted; the `storage` of their rows still tells what
+happened at capture time. At startup the directory is indexed by
 modification time and leftovers of interrupted writes are removed.
 
 ## Detection
@@ -66,9 +67,11 @@ Both alerts carry the file's Community ID; `src` is the sender.
 | `GET /api/v1/files/download?sha256=` | analyst | `file_download` |
 
 `q` is a substring of the file name, URI or host, or an exact MD5, SHA1 or
-SHA-256. Downloads are always `application/octet-stream` attachments named
-`<sha256>.bin`; open them only in an isolated analysis environment. The web
-UI lists them under 文件还原.
+SHA-256. `stored=1` returns the rows whose content can be downloaded now,
+whatever their `storage`; none while `files.store` is off. Downloads are
+always `application/octet-stream` attachments named `<sha256>.bin`; open them
+only in an isolated analysis environment. The web UI lists them under
+文件还原.
 
 ## Verification
 

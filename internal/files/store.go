@@ -12,6 +12,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/ext"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/yaklang/shark/pcaputil"
 )
@@ -119,6 +120,9 @@ type StoreConfig struct {
 	MaxBuffered   int           // rows held while inserts fail [100000]
 }
 
+// closeTimeout bounds the retries of the last flush.
+const closeTimeout = 30 * time.Second
+
 // Store writes file rows in batches and serves the queries of the API.
 type Store struct {
 	conn     driver.Conn
@@ -129,6 +133,7 @@ type Store struct {
 	mu       sync.Mutex
 	buf      []*Row
 	stop     chan struct{}
+	last     error // of the final flush, set before wg is done
 	wg       sync.WaitGroup
 	closed   sync.Once
 	failed   atomic.Uint64
@@ -166,10 +171,14 @@ func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 			return nil, fmt.Errorf("files table: %w", err)
 		}
 	}
+	return startStore(cfg, conn), nil
+}
+
+func startStore(cfg StoreConfig, conn driver.Conn) *Store {
 	s := &Store{conn: conn, db: cfg.Database, interval: cfg.FlushInterval, limit: cfg.MaxBuffered, stop: make(chan struct{})}
 	s.wg.Add(1)
 	go s.run()
-	return s, nil
+	return s
 }
 
 // WriteFile buffers r until the next flush. It is safe for concurrent use.
@@ -191,24 +200,48 @@ func (s *Store) run() {
 	for {
 		select {
 		case <-s.stop:
-			s.flush()
+			s.last = s.finalFlush()
 			return
 		case <-t.C:
-			s.flush()
+			s.flush(context.Background())
 		}
 	}
 }
 
+// finalFlush tries the last flush three times like the log sink, then counts
+// the remaining rows as failed.
+func (s *Store) finalFlush() error {
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	err := s.flush(ctx)
+	for attempt := 1; attempt < 3 && err != nil && ctx.Err() == nil; attempt++ {
+		select {
+		case <-time.After(time.Duration(attempt) * time.Second):
+			err = s.flush(ctx)
+		case <-ctx.Done():
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	lost := len(s.buf)
+	s.buf = nil
+	s.mu.Unlock()
+	s.failed.Add(uint64(lost))
+	return fmt.Errorf("files: %d rows not written: %w", lost, err)
+}
+
 // flush inserts the buffer; rows of a failed insert stay for the next one.
-func (s *Store) flush() {
+func (s *Store) flush(ctx context.Context) error {
 	s.mu.Lock()
 	rows := s.buf
 	s.buf = nil
 	s.mu.Unlock()
 	if len(rows) == 0 {
-		return
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if err := s.insert(ctx, rows); err != nil {
 		slog.Warn("files insert failed", "rows", len(rows), "err", err)
@@ -217,9 +250,10 @@ func (s *Store) flush() {
 		s.buf = append(rows[:keep:keep], s.buf...)
 		s.mu.Unlock()
 		s.failed.Add(uint64(len(rows) - keep))
-		return
+		return err
 	}
 	s.inserted.Add(uint64(len(rows)))
+	return nil
 }
 
 func (s *Store) insert(ctx context.Context, rows []*Row) error {
@@ -245,13 +279,14 @@ func (s *Store) Stats() StoreStats {
 	return StoreStats{s.inserted.Load(), s.dropped.Load(), s.failed.Load()}
 }
 
-// Close flushes the buffer once more and disconnects.
+// Close flushes the buffer, retrying a failed insert, and disconnects. It
+// reports rows it could not write.
 func (s *Store) Close() error {
 	var err error
 	s.closed.Do(func() {
 		close(s.stop)
 		s.wg.Wait()
-		err = s.conn.Close()
+		err = errors.Join(s.last, s.conn.Close())
 	})
 	return err
 }
@@ -266,7 +301,8 @@ type Filter struct {
 	MIME        string
 	IP          string // either endpoint
 	CommunityID string
-	Stored      bool // only rows whose content is in the vault
+	Stored      bool     // only rows whose content is in the vault
+	Vault       []string // SHA-256 of the vault's contents, for Stored
 	Limit       int
 	Offset      int
 }
@@ -303,7 +339,7 @@ func (f Filter) where() (string, []any, error) {
 		add("community_id = ?", f.CommunityID)
 	}
 	if f.Stored {
-		add("storage IN ('stored', 'duplicate')")
+		add("sha256 IN vault")
 	}
 	if len(conds) == 0 {
 		return "", nil, nil
@@ -315,11 +351,31 @@ func isHex(s string) bool {
 	return strings.Trim(s, "0123456789abcdef") == ""
 }
 
+// withVault sends hashes along with the queries as the temporary table
+// vault: they may be too many for the query text.
+func withVault(ctx context.Context, hashes []string) (context.Context, error) {
+	t, err := ext.NewTable("vault", ext.Column("sha256", "String"))
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range hashes {
+		if err := t.Append(h); err != nil {
+			return nil, err
+		}
+	}
+	return ch.Context(ctx, ch.WithExternalTable(t)), nil
+}
+
 // List returns one page of files, newest first, and the number matching f.
 func (s *Store) List(ctx context.Context, f Filter) ([]Row, int, error) {
 	where, args, err := f.where()
 	if err != nil {
 		return nil, 0, err
+	}
+	if f.Stored {
+		if ctx, err = withVault(ctx, f.Vault); err != nil {
+			return nil, 0, err
+		}
 	}
 	var total []struct {
 		N uint64 `ch:"n"`

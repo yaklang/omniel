@@ -2,9 +2,11 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,14 +32,7 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 		t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
 	}
 
-	ddl, err := os.ReadFile("testdata/ddl-757ff83.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	must(t, conn.Exec(ctx, "CREATE DATABASE "+old))
-	for _, stmt := range strings.Split(strings.TrimSpace(string(ddl)), ";\n") {
-		must(t, conn.Exec(ctx, strings.ReplaceAll(stmt, "omniel.", old+".")))
-	}
+	createFirstSchema(t, conn, old)
 	must(t, conn.Exec(ctx, "INSERT INTO "+old+".tls (ts, sni, alpn) VALUES (now64(9), 'old.test', ['h2'])"))
 	must(t, conn.Exec(ctx, "INSERT INTO "+old+".dnp3 (ts, src_addr, func) VALUES (now64(9), 7, 129)"))
 
@@ -92,6 +87,152 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 	must(t, conn.Exec(ctx, "ALTER TABLE "+old+".http MODIFY COLUMN status_code UInt32"))
 	if err := migrate(ctx, conn, old, 3); err == nil || !strings.Contains(err.Error(), "http.status_code is UInt32") {
 		t.Fatalf("type mismatch: %v", err)
+	}
+}
+
+// Instances starting together on one database all succeed, record every
+// migration once and leave the current schema.
+func TestMigrateConcurrently(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	const instances = 4
+	conns := make([]driver.Conn, instances)
+	for i := range conns {
+		conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+		must(t, err)
+		defer conn.Close()
+		conns[i] = conn
+	}
+	conn := conns[0]
+	db, fresh := "omniel_test_migrate_concurrent", "omniel_test_migrate_concurrent_fresh"
+	for _, d := range []string{db, fresh} {
+		must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+d))
+		t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+d) })
+	}
+	must(t, migrate(ctx, conn, fresh, 7))
+	want := schemaOf(t, conn, fresh)
+	for _, upgrade := range []bool{true, false} {
+		must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+		if upgrade {
+			createFirstSchema(t, conn, db)
+		}
+		errs := make([]error, instances)
+		var wg sync.WaitGroup
+		for i, c := range conns {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = migrate(ctx, c, db, 7)
+			}()
+		}
+		wg.Wait()
+		must(t, errors.Join(errs...))
+		if versions := strs(t, conn, "SELECT toString(version) FROM "+db+".schema_migrations"); len(versions) != len(migrations) {
+			t.Errorf("upgrade %v: recorded migrations %v", upgrade, versions)
+		}
+		if got := schemaOf(t, conn, db); !reflect.DeepEqual(got, want) {
+			t.Errorf("upgrade %v: schema differs from fresh:\n%v\n%v", upgrade, got, want)
+		}
+	}
+}
+
+// A lock left by a crashed instance delays migrations only until it expires.
+func TestMigrateExpiredLock(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	defer func(d time.Duration) { lockExpiry = d }(lockExpiry)
+	lockExpiry = 2 * time.Second
+	db := "omniel_test_migrate_lock"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
+	must(t, (&migrator{ctx, conn, db}).lock())
+
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if err := (&migrator{short, conn, db}).lock(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock taken twice: %v", err)
+	}
+	must(t, migrate(ctx, conn, db, 7))
+	if left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND name = ?", db, lockTable); len(left) != 0 {
+		t.Fatal("lock left behind")
+	}
+}
+
+// An instance that saw a lock expire leaves the lock that replaced it alone.
+func TestMigrateExpireLockOnce(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	db := "omniel_test_migrate_lock_once"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
+	m := &migrator{ctx, conn, db}
+	must(t, m.lock())
+	must(t, m.expireLock("1"))
+	must(t, m.expireLock("1")) // no lock at the moment
+	must(t, m.lock())
+	must(t, m.expireLock("1"))
+	if held := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND name = ?", db, lockTable); len(held) != 1 {
+		t.Fatal("new lock removed")
+	}
+}
+
+// Instances that find the same expired lock take it over one at a time.
+func TestMigrateExpiredLockConcurrently(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	defer func(d time.Duration) { lockExpiry = d }(lockExpiry)
+	lockExpiry = 2 * time.Second
+	const instances = 12
+	conns := make([]driver.Conn, instances)
+	for i := range conns {
+		conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+		must(t, err)
+		defer conn.Close()
+		must(t, conn.Ping(ctx))
+		conns[i] = conn
+	}
+	conn := conns[0]
+	db := "omniel_test_migrate_lock_concurrent"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	createFirstSchema(t, conn, db)
+	must(t, (&migrator{ctx, conn, db}).lock())
+	time.Sleep(lockExpiry + 1100*time.Millisecond)
+
+	errs := make([]error, instances)
+	var wg sync.WaitGroup
+	for i, c := range conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = migrate(ctx, c, db, 7)
+		}()
+	}
+	wg.Wait()
+	must(t, errors.Join(errs...))
+	if versions := strs(t, conn, "SELECT toString(version) FROM "+db+".schema_migrations"); len(versions) != len(migrations) {
+		t.Errorf("recorded migrations %v", versions)
+	}
+	if left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?)", db, lockTable); len(left) != 0 {
+		t.Errorf("locks left behind: %v", left)
+	}
+}
+
+func createFirstSchema(t *testing.T, conn driver.Conn, db string) {
+	t.Helper()
+	ddl, err := os.ReadFile("testdata/ddl-757ff83.sql")
+	must(t, err)
+	must(t, conn.Exec(context.Background(), "CREATE DATABASE "+db))
+	for _, stmt := range strings.Split(strings.TrimSpace(string(ddl)), ";\n") {
+		must(t, conn.Exec(context.Background(), strings.ReplaceAll(stmt, "omniel.", db+".")))
 	}
 }
 

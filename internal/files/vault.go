@@ -139,6 +139,16 @@ func (v *Vault) Has(hash string) bool {
 	return ok
 }
 
+// Hashes returns the SHA-256 of every stored file, none when v is nil.
+func (v *Vault) Hashes() []string {
+	if v == nil {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return slices.Clone(v.order)
+}
+
 // Open returns the stored content of hash, fs.ErrNotExist when absent.
 func (v *Vault) Open(hash string) (*os.File, error) {
 	if !validSHA256(hash) || !v.Has(hash) {
