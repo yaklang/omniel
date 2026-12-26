@@ -67,7 +67,8 @@ tokens), `audit.log` and the self-signed certificate.
 - **HTTPS**: `auth.tls: self-signed` (default; certificate kept in `auth.dir`),
   `files` with `tls_cert`/`tls_key`, or `off` behind a TLS-terminating proxy
   (set `trust_proxy: true` there so throttling and the audit log see client
-  addresses).
+  addresses; a last `X-Forwarded-For` entry that is not an IP address is
+  ignored and the peer address used).
 - **Roles**, each including the ones before it:
 
   | Role | Can |

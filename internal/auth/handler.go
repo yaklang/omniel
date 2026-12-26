@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -533,11 +534,19 @@ func (s *Service) record(r *http.Request, p principal, action, target, detail st
 }
 
 // clientIP is the peer address, or with trust_proxy the address the
-// proxy appended last to X-Forwarded-For.
+// proxy appended last to X-Forwarded-For. An entry that is not an IP
+// address, with or without a port, is ignored.
 func (s *Service) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			return strings.TrimSpace(xff[strings.LastIndexByte(xff, ',')+1:])
+		xff := r.Header.Get("X-Forwarded-For")
+		last := strings.TrimSpace(xff[strings.LastIndexByte(xff, ',')+1:])
+		ip, err := netip.ParseAddr(last)
+		if err != nil {
+			ap, _ := netip.ParseAddrPort(last)
+			ip = ap.Addr()
+		}
+		if ip.IsValid() {
+			return ip.WithZone("").String()
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
