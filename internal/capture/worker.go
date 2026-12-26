@@ -99,6 +99,8 @@ func NewWorker(core int, opts Options) (*Worker, error) {
 	base := []shark.CaptureOption{
 		pcaputil.WithTCPReassemblyOptions(reassembly),
 		pcaputil.WithOnProtocolMessage(onEvent),
+		// No sink reads result rows, and a large result fills a core.
+		pcaputil.WithPostgreSQLDataRows(false),
 	}
 	if events := opts.Events; events != nil {
 		onFlow := func(r *pcaputil.FlowRecord) {
