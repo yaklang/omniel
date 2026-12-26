@@ -70,7 +70,7 @@ func TestFleetAssets(t *testing.T) {
 		t.Helper()
 		if a.IP != "10.1.0.1" || a.Probe != probe || a.Flows != 3 || a.PacketsIn != 5 || a.LastSeenNs != seen.UnixNano() ||
 			len(a.Services) != 1 || !slices.Equal(a.Services[0].Software, []string{probe}) ||
-			len(a.SubDevices) != 1 || a.SubDevices[0].MAC != "1d" || a.SubDevices[0].Device["model"] != probe || a.SubDevices[0].LastSeenNs != seen.UnixNano() {
+			len(a.SubDevices) != 1 || a.SubDevicesTotal != 1 || a.SubDevices[0].MAC != "1d" || a.SubDevices[0].Device["model"] != probe || a.SubDevices[0].LastSeenNs != seen.UnixNano() {
 			t.Errorf("want merged %s row with its own software, got %+v", probe, a)
 		}
 	}

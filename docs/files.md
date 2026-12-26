@@ -14,6 +14,12 @@ ts)`, `ttl_days` retention, bloom filters on `community_id`, `src_ip`,
 `dst_ip`, `md5`, `sha1` and `sha256`. A later change of `ttl_days` does not
 alter the table.
 
+A failed insert is retried with the same rows and the same
+`insert_deduplication_token` before newer rows are written, so a batch the
+server stored although the reply was lost is stored once. The table remembers
+the last 10,000 inserted blocks (`non_replicated_deduplication_window`); every
+start sets the window on a table without one and keeps a value set by hand.
+
 | column | meaning |
 | --- | --- |
 | `ts` | event time of the message that completed or abandoned the file |

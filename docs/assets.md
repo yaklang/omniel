@@ -95,6 +95,7 @@ claim per device attribute: `vendor`, `model`, `firmware`, `serial`,
 `device_name`, `device_type`, `device_id`, `location`, ...) and `claims`.
 `subdevices` lists the devices behind a router, each with `network`, `mac`,
 first/last seen, `device` and `claims`; on the manager they are matched to
-the router by probe and IP like services.
+the router by probe and IP like services. It holds at most 1000 devices per
+asset, the first by network and MAC; `subdevices_total` counts all of them.
 
 The web UI shows them under 资产清单.

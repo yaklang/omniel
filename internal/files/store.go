@@ -2,10 +2,13 @@ package files
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +67,10 @@ func addr(a netip.Addr) netip.Addr {
 	return a
 }
 
+// dedupWindow is the insert deduplication window of the table, like that of
+// the log tables.
+const dedupWindow = 10000
+
 // DDL returns the statements creating the files table in db, laid out like
 // the log tables of internal/sink/clickhouse. ttlDays 0 keeps rows forever.
 func DDL(db string, ttlDays int) []string {
@@ -104,7 +111,7 @@ func DDL(db string, ttlDays int) []string {
 ) ENGINE = MergeTree
 PARTITION BY toDate(ts)
 ORDER BY (toStartOfHour(ts), mime, ts)` + ttl + `
-SETTINGS ttl_only_drop_parts = 1`,
+SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = ` + strconv.Itoa(dedupWindow),
 	}
 }
 
@@ -123,6 +130,19 @@ type StoreConfig struct {
 // closeTimeout bounds the retries of the last flush.
 const closeTimeout = 30 * time.Second
 
+// batch is the rows of one insert. Its retries carry the same token: a failed
+// attempt may have been stored, and ClickHouse then skips the rows it has.
+type batch struct {
+	rows  []*Row
+	token string
+}
+
+func newBatch(rows []*Row) batch {
+	id := make([]byte, 16)
+	rand.Read(id)
+	return batch{rows, hex.EncodeToString(id)}
+}
+
 // Store writes file rows in batches and serves the queries of the API.
 type Store struct {
 	conn     driver.Conn
@@ -132,6 +152,7 @@ type Store struct {
 
 	mu       sync.Mutex
 	buf      []*Row
+	pending  batch // failed insert, retried before buf
 	stop     chan struct{}
 	last     error // of the final flush, set before wg is done
 	wg       sync.WaitGroup
@@ -171,7 +192,24 @@ func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 			return nil, fmt.Errorf("files table: %w", err)
 		}
 	}
+	if err := setDedupWindow(ctx, conn, cfg.Database); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("files table: %w", err)
+	}
 	return startStore(cfg, conn), nil
+}
+
+// setDedupWindow sets the deduplication window on a table created without
+// one and leaves a window that is already set alone.
+func setDedupWindow(ctx context.Context, conn driver.Conn, db string) error {
+	var engine string
+	if err := conn.QueryRow(ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = 'files'", db).Scan(&engine); err != nil {
+		return err
+	}
+	if strings.Contains(engine, "non_replicated_deduplication_window = ") {
+		return nil
+	}
+	return conn.Exec(ctx, "ALTER TABLE "+db+".files MODIFY SETTING non_replicated_deduplication_window = "+strconv.Itoa(dedupWindow))
 }
 
 func startStore(cfg StoreConfig, conn driver.Conn) *Store {
@@ -185,9 +223,9 @@ func startStore(cfg StoreConfig, conn driver.Conn) *Store {
 func (s *Store) WriteFile(r *Row) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.buf) >= s.limit {
+	if n := len(s.pending.rows) + len(s.buf); n >= s.limit {
 		s.dropped.Add(1)
-		return fmt.Errorf("files: %d rows buffered, dropping", len(s.buf))
+		return fmt.Errorf("files: %d rows buffered, dropping", n)
 	}
 	s.buf = append(s.buf, r)
 	return nil
@@ -225,49 +263,64 @@ func (s *Store) finalFlush() error {
 		return nil
 	}
 	s.mu.Lock()
-	lost := len(s.buf)
-	s.buf = nil
+	lost := len(s.pending.rows) + len(s.buf)
+	s.pending, s.buf = batch{}, nil
 	s.mu.Unlock()
 	s.failed.Add(uint64(lost))
 	return fmt.Errorf("files: %d rows not written: %w", lost, err)
 }
 
-// flush inserts the buffer; rows of a failed insert stay for the next one.
+// flush inserts the pending batch, unchanged, and then the buffer.
 func (s *Store) flush(ctx context.Context) error {
 	s.mu.Lock()
-	rows := s.buf
+	pending := s.pending
+	s.mu.Unlock()
+	if err := s.write(ctx, pending); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	b := newBatch(s.buf)
 	s.buf = nil
 	s.mu.Unlock()
-	if len(rows) == 0 {
+	return s.write(ctx, b)
+}
+
+// write inserts b and keeps it pending if that fails. Rows buffered
+// meanwhile that no longer fit are counted as failed.
+func (s *Store) write(ctx context.Context, b batch) error {
+	if len(b.rows) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	if err := s.insert(ctx, rows); err != nil {
-		slog.Warn("files insert failed", "rows", len(rows), "err", err)
-		s.mu.Lock()
-		keep := min(len(rows), s.limit-len(s.buf))
-		s.buf = append(rows[:keep:keep], s.buf...)
-		s.mu.Unlock()
-		s.failed.Add(uint64(len(rows) - keep))
+	err := s.insert(ctx, b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		slog.Warn("files insert failed", "rows", len(b.rows), "err", err)
+		keep := min(len(s.buf), s.limit-len(b.rows))
+		s.failed.Add(uint64(len(s.buf) - keep))
+		s.pending, s.buf = b, s.buf[:keep]
 		return err
 	}
-	s.inserted.Add(uint64(len(rows)))
+	s.pending = batch{}
+	s.inserted.Add(uint64(len(b.rows)))
 	return nil
 }
 
-func (s *Store) insert(ctx context.Context, rows []*Row) error {
-	b, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+s.db+".files")
+func (s *Store) insert(ctx context.Context, b batch) error {
+	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"insert_deduplicate": 1, "insert_deduplication_token": b.token}))
+	ib, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+s.db+".files")
 	if err != nil {
 		return err
 	}
-	for _, r := range rows {
-		if err := b.AppendStruct(r); err != nil {
-			b.Abort()
+	for _, r := range b.rows {
+		if err := ib.AppendStruct(r); err != nil {
+			ib.Abort()
 			return err
 		}
 	}
-	return b.Send()
+	return ib.Send()
 }
 
 // StoreStats are cumulative row counters.
