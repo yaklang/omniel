@@ -68,6 +68,9 @@ func newSyslogSender(cfg ChannelConfig) *syslogSender {
 }
 
 func (s *syslogSender) Send(ctx context.Context, n Notification) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	msg := s.formatRFC5424(n)
 	if s.network == "udp" && len(msg) > maxUDPMessage {
 		msg = msg[:maxUDPMessage]
@@ -93,17 +96,16 @@ func (s *syslogSender) Send(ctx context.Context, n Notification) error {
 		}
 		s.conn = c
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = s.conn.SetWriteDeadline(dl)
-	} else {
-		_ = s.conn.SetWriteDeadline(time.Time{})
-	}
-	if err := writeAll(s.conn, wire); err != nil {
-		_ = s.conn.Close()
+	conn := s.conn
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetWriteDeadline(time.Now()) })
+	err := writeAll(conn, wire)
+	// Once ctx is done the connection's write deadline has passed or is
+	// about to, so it cannot carry another message.
+	if !stop() || err != nil {
+		_ = conn.Close()
 		s.conn = nil
-		return err
 	}
-	return nil
+	return err
 }
 
 func (s *syslogSender) Close() error {
