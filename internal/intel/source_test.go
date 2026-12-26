@@ -6,9 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -351,5 +354,83 @@ func TestRemoteIndexLimit(t *testing.T) {
 				t.Fatalf("local file: %v", err)
 			}
 		})
+	}
+}
+
+// Labels must not be decoded before they are counted, or at all outside an
+// active indicator.
+func TestRemoteLabelsMemory(t *testing.T) {
+	defer func(n int) { maxRemoteIndex = n }(maxRemoteIndex)
+	maxRemoteIndex = 1 << 20
+	labels := `"labels":[""` + strings.Repeat(`,""`, 1<<20) + `]`
+	const pattern = `"pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']",`
+	for _, tc := range []struct {
+		name, body string
+		want       error
+	}{
+		{"indicator", `{"type":"indicator",` + pattern + labels + `}`, errIndexSize},
+		{"object", `{"type":"bundle","objects":[{"type":"indicator",` + pattern + labels + `}]}`, errIndexSize},
+		{"revoked", `{"type":"bundle","objects":[{"type":"indicator","revoked":true,` + pattern + labels + `}]}`, nil},
+		{"identity", `{"type":"bundle","objects":[{"type":"identity",` + labels + `}]}`, nil},
+		{"bundle", `{"type":"bundle","objects":[],` + labels + `}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Source{Name: "test", URL: "https://feed.invalid/", Format: "stix"}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := s.parse(strings.NewReader(tc.body))
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err %v, want %v", err, tc.want)
+			}
+			// Buffers and copies of the JSON take less than 12 times its size.
+			if n := after.TotalAlloc - before.TotalAlloc; n > 12*uint64(len(tc.body)) {
+				t.Fatalf("allocated %d bytes for a body of %d", n, len(tc.body))
+			}
+		})
+	}
+}
+
+func TestSTIXLabels(t *testing.T) {
+	for labels, want := range map[string][]string{
+		``:                      {"base"},
+		`,"labels":null`:        {"base"},
+		`,"labels":[]`:          {},
+		`,"labels":["a,b","c"]`: {"a,b", "c"},
+	} {
+		s := Source{Name: "test", URL: "https://feed.invalid/", Format: "stix", Tags: []string{"base"}}
+		x, err := s.parse(strings.NewReader(`{"type":"indicator","pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']"` + labels + `}`))
+		if err != nil {
+			t.Fatalf("%s: %v", labels, err)
+		}
+		if got := x.hosts[netip.MustParseAddr("192.0.2.1")].Tags; !slices.Equal(got, want) || s.Tags[0] != "base" {
+			t.Errorf("%s: tags %q, want %q", labels, got, want)
+		}
+	}
+}
+
+func TestRemoteRowLimit(t *testing.T) {
+	wide := strings.Repeat(",", maxRowCommas+4096) // the first buffer may count for the row before
+	for _, tc := range []struct{ name, typ, body string }{
+		{"mixed", "", "ip,192.0.2.1" + wide},
+		{"fixed", "ip", "192.0.2.1\n192.0.2.2" + wide + "\n"},
+		{"quoted lines", "ip", "192.0.2.1" + strings.Repeat(",\"\n\"", maxRowCommas+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Source{Name: "test", URL: "https://feed.invalid/", Format: "csv", Type: tc.typ}
+			if _, err := s.parse(strings.NewReader(tc.body)); !errors.Is(err, errRowSize) {
+				t.Fatalf("err %v", err)
+			}
+		})
+	}
+	// The limit is per row, and local files have none.
+	remote := Source{Name: "test", URL: "https://feed.invalid/", Format: "csv", Type: "ip"}
+	row := "192.0.2.1" + strings.Repeat(",", maxRowCommas/2) + "\n"
+	if x, err := remote.parse(strings.NewReader(strings.Repeat(row, 4))); err != nil || x.count != 4 {
+		t.Fatalf("rows within the limit: %v", err)
+	}
+	local := Source{Name: "test", Path: "feed", Format: "csv", Type: "ip"}
+	if _, err := local.parse(strings.NewReader("192.0.2.1" + wide)); err != nil {
+		t.Fatalf("local file: %v", err)
 	}
 }

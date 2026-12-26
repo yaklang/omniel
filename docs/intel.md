@@ -14,8 +14,10 @@ one-minute timeout and a 256 MiB response limit. It follows redirects within
 the configured host and to public addresses on other hosts, never from HTTPS
 to HTTP; configure the final URL of a feed that moved elsewhere. The index
 of one remote feed may take an estimated 1 GiB, counting 256 bytes per
-indicator and 16 per tag: about four million indicators. A larger feed is a
-failed refresh. Local files have no such limit. A failed refresh leaves
+indicator and 16 per tag: about four million indicators. One row of a remote
+CSV feed may have about a million commas, including those in comments before
+it. A feed above either limit is a failed refresh. Local files have no such
+limits. A failed refresh leaves
 the previous index and validators intact. So does a remote response with
 status 200 and a blank body (no bytes, or only whitespace or a byte
 order mark) while the source has indicators. A feed with only comments,

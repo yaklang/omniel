@@ -19,6 +19,29 @@ import (
 // response of short lines needs many times its own size.
 var maxRemoteIndex = 1 << 30
 
+// maxRowCommas limits one row of a remote CSV feed: csv.Reader needs about 60
+// bytes per column before it returns the row.
+const maxRowCommas = 1 << 20
+
+var errRowSize = errors.New("too many columns in a row of a remote feed")
+
+// rowReader fails once more than maxRowCommas are read since n was reset.
+// Quoted commas count too, as do those in comments before the row. Those
+// already buffered with the previous row do not.
+type rowReader struct {
+	io.Reader
+	n int
+}
+
+func (r *rowReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n += bytes.Count(p[:n], []byte(","))
+	if r.n > maxRowCommas {
+		return n, errRowSize
+	}
+	return n, err
+}
+
 func (s Source) parse(src io.Reader) (*index, error) {
 	r := bufio.NewReader(src)
 	if b, _ := r.Peek(3); string(b) == "\ufeff" { // optional UTF-8 byte order mark
@@ -61,12 +84,17 @@ func (s Source) parse(src io.Reader) (*index, error) {
 // A fixed type reads column one (e.g. SSLBL JA3). Mixed feeds have
 // type,value[,source,confidence,tags,expires] with an optional header.
 func (x *index) readCSV(r io.Reader, base Indicator) error {
+	rows := &rowReader{Reader: r}
+	if x.limit > 0 {
+		r = rows
+	}
 	c := csv.NewReader(r)
 	c.Comment = '#'
 	c.FieldsPerRecord = -1
 	c.TrimLeadingSpace = true
 	c.ReuseRecord = true
 	for n := 1; ; n++ {
+		rows.n = 0
 		row, err := c.Read()
 		if err == io.EOF {
 			return nil
@@ -114,14 +142,14 @@ func (x *index) readCSV(r io.Reader, base Indicator) error {
 }
 
 type stixObject struct {
-	Type        string    `json:"type"`
-	PatternType string    `json:"pattern_type"`
-	Pattern     string    `json:"pattern"`
-	Revoked     bool      `json:"revoked"`
-	Confidence  *int      `json:"confidence"`
-	Labels      []string  `json:"labels"`
-	ValidFrom   time.Time `json:"valid_from"`
-	ValidUntil  time.Time `json:"valid_until"`
+	Type        string          `json:"type"`
+	PatternType string          `json:"pattern_type"`
+	Pattern     string          `json:"pattern"`
+	Revoked     bool            `json:"revoked"`
+	Confidence  *int            `json:"confidence"`
+	Labels      json.RawMessage `json:"labels"` // decoded by addSTIX within the limit
+	ValidFrom   time.Time       `json:"valid_from"`
+	ValidUntil  time.Time       `json:"valid_until"`
 }
 
 // Anchor the entire comparison. Extracting one clause of AND/OR would
@@ -185,17 +213,23 @@ func (x *index) addSTIX(n int, o stixObject, i Indicator) error {
 		i.Confidence = *o.Confidence
 	}
 	if o.Labels != nil {
-		i.Tags = o.Labels
+		count := bytes.Count(o.Labels, []byte(",")) + 1 // or more, with commas in labels
+		if err := x.grow(tagSize * count); err != nil {
+			return fmt.Errorf("object %d: %w", n, err)
+		}
+		tags := make([]string, 0, count)
+		if err := json.Unmarshal(o.Labels, &tags); err != nil {
+			return fmt.Errorf("object %d: %w", n, err)
+		}
+		if tags != nil { // not null
+			i.Tags = tags
+		}
 	}
 	i.ValidFrom = o.ValidFrom
 	if !o.ValidUntil.IsZero() {
 		i.Expires = o.ValidUntil
 	}
-	err := x.grow(tagSize * len(o.Labels))
-	if err == nil {
-		err = x.add(i)
-	}
-	if err != nil {
+	if err := x.add(i); err != nil {
 		return fmt.Errorf("object %d: %w", n, err)
 	}
 	return nil
