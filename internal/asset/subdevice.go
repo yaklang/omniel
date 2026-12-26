@@ -4,9 +4,13 @@ import (
 	"context"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// maxSubDevices bounds the sub-devices served per asset.
+const maxSubDevices = 1000
 
 // SubDevice is a device reached through an asset acting as a router: a
 // BACnet device on an MS/TP (or other) network behind a BACnet/IP router.
@@ -112,9 +116,11 @@ func (s *Store) insertSubDevices(ctx context.Context, subs []*SubDevice) error {
 type SubDeviceRow struct {
 	SubDevice
 	Database string `json:"_database"`
+	Total    uint64 `ch:"total" json:"total"` // devices behind the same host
 }
 
-// SubDevices returns the devices behind exactly the hosts on this page.
+// SubDevices returns the devices behind exactly the hosts on this page, at
+// most maxSubDevices per host.
 func (s *Store) SubDevices(ctx context.Context, hosts []HostRow) ([]SubDeviceRow, error) {
 	if len(hosts) == 0 {
 		return nil, nil
@@ -122,7 +128,8 @@ func (s *Store) SubDevices(ctx context.Context, hosts []HostRow) ([]SubDeviceRow
 	in, params := s.hostsIn(hosts)
 	var out []SubDeviceRow
 	source := s.sourceColumn()
-	q := "SELECT *" + source + " FROM " + s.db + ".asset_subdevices FINAL WHERE " + in + " ORDER BY ip, network, mac"
+	q := "SELECT *" + source + ", count() OVER (PARTITION BY ip" + source + ") AS total FROM " + s.db + ".asset_subdevices FINAL WHERE " + in +
+		" ORDER BY ip, network, mac LIMIT " + strconv.Itoa(maxSubDevices) + " BY ip" + source
 	if err := s.selectRows(ctx, q, params, &out); err != nil {
 		return nil, err
 	}
