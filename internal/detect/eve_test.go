@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -211,6 +212,154 @@ func TestEveReaderResume(t *testing.T) {
 	h.start()
 	h.waitSIDs(1, 2, 3, 4)
 	h.stop()
+}
+
+// rotate shifts eve.json to .1 and .1 to .2. Every file gets a distinct
+// modification time, which the clock alone does not ensure in a fast test.
+func (h *eveHarness) rotate(at time.Time) {
+	h.t.Helper()
+	if err := os.Chtimes(h.path, at, at); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Rename(h.path+".1", h.path+".2"); err != nil && !os.IsNotExist(err) {
+		h.t.Fatal(err)
+	}
+	if err := os.Rename(h.path, h.path+".1"); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// Every file rotated while stopped is read, oldest first. Files older than
+// the checkpoint and files that hold no records are not.
+func TestEveReaderResumeAfterRotations(t *testing.T) {
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	h.write(h.path+".old", 0, eveLine(100))
+	if err := os.Chtimes(h.path+".old", base.Add(-time.Hour), base.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(h.path+".d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(2))
+	h.rotate(base)
+	h.append(eveLine(3))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(4))
+	h.start()
+	h.waitSIDs(1, 2, 3, 4)
+	h.stop()
+
+	h.append(eveLine(5))
+	h.start()
+	h.waitSIDs(1, 2, 3, 4, 5)
+	h.stop()
+}
+
+// Two rotations between polls lose nothing either.
+func TestEveReaderFollowRotations(t *testing.T) {
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	r := &EveReader{Path: h.path, Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.reopen(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(2))
+	h.rotate(base)
+	h.append(eveLine(3))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(4))
+	if switched, err := r.follow(context.Background(), tail); err != nil || !switched {
+		t.Fatalf("switched %v, err %v", switched, err)
+	}
+	if err := r.drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	h.waitSIDs(1, 2, 3, 4)
+}
+
+// A stop while catching up leaves the checkpoint on the file being read.
+func TestEveReaderStopDuringCatchUp(t *testing.T) {
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.rotate(base)
+	h.append(eveLine(2) + eveLine(3))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(4))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: sinkFunc(func(a *Alert) error {
+		cancel() // after the first line
+		return h.sink.WriteAlert(a)
+	})}
+	if err := r.Run(ctx); err != context.Canceled {
+		t.Fatal(err)
+	}
+	h.waitSIDs(1, 2)
+	h.start()
+	h.waitSIDs(1, 2, 3, 4)
+	h.stop()
+}
+
+// A checkpoint named like a rotated file is not read as one, which would move
+// the checkpoint off the unfinished file.
+func TestEveReaderCheckpointNextToLog(t *testing.T) {
+	h := newEveHarness(t)
+	checkpoint := h.path + ".pos"
+	// run reads until the alert stop, at which the sink returns err.
+	run := func(stop int64, err error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		r := &EveReader{Path: h.path, Checkpoint: checkpoint, Poll: 2 * time.Millisecond, Sink: sinkFunc(func(a *Alert) error {
+			if int64(a.SignatureID) == stop {
+				cancel()
+				if err != nil {
+					return err
+				}
+			}
+			return h.sink.WriteAlert(a)
+		})}
+		want := err
+		if want == nil {
+			want = context.Canceled
+		}
+		if got := r.Run(ctx); got != want {
+			t.Fatalf("run: %v, want %v", got, want)
+		}
+	}
+	h.append(eveLine(1))
+	run(1, nil)
+	saved, err := os.ReadFile(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both state files sort between the two rotated files.
+	h.rotate(time.Now().Add(-time.Hour))
+	h.append(eveLine(2))
+	h.rotate(time.Now().Add(time.Hour))
+	h.append(eveLine(3))
+	h.write(checkpoint+".tmp", 0, string(saved)) // left by a crash
+	run(2, errors.New("sink failed"))
+	if b, err := os.ReadFile(checkpoint); err != nil || !bytes.Equal(b, saved) {
+		t.Fatalf("checkpoint %s, want %s, err %v", b, saved, err)
+	}
+	run(3, nil)
+	h.waitSIDs(1, 2, 3)
 }
 
 // A copy-truncated file can outgrow the old offset before the next poll.

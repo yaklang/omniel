@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -50,7 +51,7 @@ func (r *EveReader) Run(ctx context.Context) error {
 	}
 	t := &eveTail{}
 	defer t.close()
-	if err := r.resume(ctx, t); err != nil {
+	if err := r.resume(t); err != nil {
 		return err
 	}
 	for {
@@ -73,8 +74,8 @@ func (r *EveReader) Run(ctx context.Context) error {
 }
 
 // resume continues from the checkpoint. If eve.json was rotated while we
-// were stopped, the rest of the old file is read first.
-func (r *EveReader) resume(ctx context.Context, t *eveTail) error {
+// were stopped, it opens the old file and follow moves on from there.
+func (r *EveReader) resume(t *eveTail) error {
 	var pos evePosition
 	if b, err := os.ReadFile(r.Checkpoint); err == nil {
 		_ = json.Unmarshal(b, &pos)
@@ -92,14 +93,7 @@ func (r *EveReader) resume(ctx context.Context, t *eveTail) error {
 				continue
 			}
 			t.open(f, pos)
-			if p == r.Path {
-				return nil
-			}
-			if err := r.drain(ctx, t); err != nil {
-				return err
-			}
-			t.close()
-			break
+			return nil
 		}
 	}
 	return r.reopen(t)
@@ -154,8 +148,8 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 	return r.save(t)
 }
 
-// follow is called at end of file and switches to a new eve.json after
-// rotation.
+// follow is called at end of file. After rotation it finishes the old file
+// and every file rotated since, then switches to the new eve.json.
 func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	fi, err := os.Stat(r.Path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -167,11 +161,94 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	if inode(fi) == t.pos.Inode {
 		return false, nil
 	}
-	// Pick up lines written to the old file just before the rename.
-	if err := r.drain(ctx, t); err != nil {
+	if t.f == nil {
+		return true, r.reopen(t)
+	}
+	files, err := r.newer(t)
+	if err != nil {
 		return false, err
 	}
-	return true, r.reopen(t)
+	for i, f := range files {
+		// Pick up lines written to the old file just before the rename.
+		err := r.drain(ctx, t)
+		if err == nil {
+			err = ctx.Err() // the checkpoint stays on an unfinished file
+		}
+		if err != nil {
+			for _, f := range files[i:] {
+				f.Close()
+			}
+			return false, err
+		}
+		t.close()
+		t.open(f.File, evePosition{Inode: inode(f.info)})
+	}
+	return len(files) > 0, r.save(t)
+}
+
+type eveFile struct {
+	*os.File
+	info fs.FileInfo
+}
+
+// newer opens the files that follow the current one: those rotated since,
+// oldest first, then eve.json. It returns none while eve.json is missing.
+func (r *EveReader) newer(t *eveTail) ([]eveFile, error) {
+	cur, err := t.f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	// Open eve.json before looking for rotated files, so that one rotated
+	// in between is not missed.
+	f, err := os.Open(r.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	last, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	skip := []fs.FileInfo{cur, last}
+	// The checkpoint is JSON too and may be named like a rotated file.
+	for _, p := range []string{r.Checkpoint, r.Checkpoint + ".tmp"} {
+		if fi, err := os.Stat(p); err == nil {
+			skip = append(skip, fi)
+		}
+	}
+	var files []eveFile
+	paths, _ := filepath.Glob(r.Path + "*")
+	for _, p := range paths {
+		if p == filepath.Clean(r.Path) {
+			continue // if it is newer than last, the next call finds it
+		}
+		fi, err := os.Stat(p)
+		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cur.ModTime()) {
+			continue
+		}
+		old, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		fi, err = old.Stat()
+		if err != nil || slices.ContainsFunc(skip, func(s fs.FileInfo) bool { return os.SameFile(fi, s) }) || !isEve(old) {
+			old.Close()
+			continue
+		}
+		files = append(files, eveFile{old, fi})
+	}
+	slices.SortStableFunc(files, func(a, b eveFile) int { return a.info.ModTime().Compare(b.info.ModTime()) })
+	return append(files, eveFile{f, last}), nil
+}
+
+// isEve reports whether f starts with a JSON record, unlike a compressed file.
+func isEve(f *os.File) bool {
+	var b [1]byte
+	_, err := f.ReadAt(b[:], 0)
+	return err == nil && b[0] == '{'
 }
 
 func (r *EveReader) save(t *eveTail) error {
