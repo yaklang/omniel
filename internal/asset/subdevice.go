@@ -12,11 +12,12 @@ import (
 // BACnet device on an MS/TP (or other) network behind a BACnet/IP router.
 // One IP answers for all of them; the network number and the MAC on that
 // network (NPDU SNET/SADR) tell them apart. The router stays an asset of
-// its own and the sub-device carries the identity facts it reported.
+// its own and the sub-device carries the identity facts it reported. A
+// device whose messages a BBMD forwards is kept the same way behind the BBMD.
 type SubDevice struct {
-	IP        netip.Addr `ch:"ip"` // the router
-	Network   uint16     `ch:"network"`
-	MAC       string     `ch:"mac"` // as shark formats it, e.g. "1d" for MS/TP
+	IP        netip.Addr `ch:"ip"`      // the router
+	Network   uint16     `ch:"network"` // 0 for a BACnet/IP device behind a BBMD
+	MAC       string     `ch:"mac"`     // as shark formats it, e.g. "1d" for MS/TP; address:port on BACnet/IP
 	FirstSeen time.Time  `ch:"first_seen" json:"first_seen"`
 	LastSeen  time.Time  `ch:"last_seen" json:"last_seen"`
 	Identity  []string   `ch:"identity"`

@@ -394,12 +394,15 @@ func s7comm(m *msg) {
 // is then a sub-device behind the router at the source address, which
 // also announces itself with I-Am-Router-To-Network. A BBMD forwarding a
 // message from another IP subnet (Forwarded-NPDU) names the original
-// sender, which is then the device.
+// sender, see bacnetForwarded.
 func bacnet(m *msg) {
 	s := m.e.Session
 	if orig, err := netip.ParseAddr(str(s["Original Source Address"])); err == nil {
 		m.ics(m.src, "bacnet bbmd")
-		m.src = orig.Unmap()
+		if orig = orig.Unmap(); orig != m.src {
+			bacnetForwarded(m, orig)
+			return
+		}
 	}
 	if network, ok := num(s["Source Network"]); ok {
 		m.ics(m.src, "bacnet router")
@@ -410,13 +413,35 @@ func bacnet(m *msg) {
 	if str(s["Network Message"]) == "I-Am-Router-To-Network" {
 		m.ics(m.src, "bacnet router")
 	}
-	if str(s["Service"]) == "I-Am" {
-		if m.sub == nil {
-			m.ics(m.src, "bacnet device")
-		}
+	if str(s["Service"]) == "I-Am" && m.sub == nil {
+		m.ics(m.src, "bacnet device")
+	}
+	if bacnetIdentity(s) {
 		device(m)
 	}
-	if typ, _ := num(s["Object Type"]); typ == 8 && str(s["APDU Type"]) == "ComplexACK" {
+}
+
+// bacnetIdentity reports whether the message describes the device sending it.
+func bacnetIdentity(s map[string]any) bool {
+	typ, _ := num(s["Object Type"])
+	return str(s["Service"]) == "I-Am" || typ == 8 && str(s["APDU Type"]) == "ComplexACK"
+}
+
+// bacnetForwarded records the device a Forwarded-NPDU describes as a
+// sub-device of the host that sent it. Only that host vouches for the
+// origin, so the asset at the origin's address is left alone. A device on
+// BACnet/IP has no network number here (0) and its address and port as MAC.
+func bacnetForwarded(m *msg, orig netip.Addr) {
+	s := m.e.Session
+	if !bacnetIdentity(s) || !m.c.tracked(orig) {
+		return
+	}
+	port, _ := num(s["Original Source Port"])
+	network, mac := uint64(0), netip.AddrPortFrom(orig, uint16(port)).String()
+	if n, ok := num(s["Source Network"]); ok {
+		network, mac = n, str(s["Source MAC"])
+	}
+	if m.sub = m.c.subDevice(m.s, m.src, uint16(network), mac, m.ts); m.sub != nil {
 		device(m)
 	}
 }
