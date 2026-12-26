@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { IconRefresh } from '../components/Icons';
 import { formatBps, formatBytes, formatNumber, formatPps } from '../format';
 import {
@@ -129,45 +129,78 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
   const [busy, setBusy] = useState(true);
   const locked = busy || !view;
 
-  // The editor stays locked until the task settles, so a response never
-  // replaces newer input.
-  const run = useCallback((task: () => Promise<void>) => {
+  // The running task. Only one runs at a time, and the editor stays locked until
+  // it settles, so a response never replaces newer input.
+  const active = useRef<object | null>(null);
+
+  // A task awaits its requests through live, which stops it once it is no longer
+  // the running one.
+  const run = useCallback((task: (live: <T>(request: Promise<T>) => Promise<T>) => Promise<void>) => {
+    if (active.current) return;
+    const self = {};
+    active.current = self;
     setBusy(true);
     setErr(null);
-    task()
-      .catch((e: Error) => setErr(e.message))
-      .finally(() => setBusy(false));
+    setMsg(null);
+    task(async (request) => {
+      const result = await request;
+      if (active.current !== self) throw new Error('superseded');
+      return result;
+    })
+      .catch((e: Error) => {
+        if (active.current === self) setErr(e.message);
+      })
+      .finally(() => {
+        if (active.current !== self) return;
+        active.current = null;
+        setBusy(false);
+      });
   }, []);
 
-  const load = useCallback(async () => {
-    const [v, eff] = await Promise.all([
-      getScope(scope),
-      scope === 'global'
-        ? null
-        : getProbe(scope)
-            .then((p) => (p.config ? `# version ${p.config.version}\n${p.config.yaml}` : ''))
-            .catch(() => null),
-    ]);
-    setView(v);
-    setEffective(eff);
-    return v;
-  }, [scope]);
+  const fetchScope = useCallback(
+    () =>
+      Promise.all([
+        getScope(scope),
+        scope === 'global'
+          ? null
+          : getProbe(scope)
+              .then((p) => (p.config ? `# version ${p.config.version}\n${p.config.yaml}` : ''))
+              .catch(() => null),
+      ]),
+    [scope],
+  );
+
+  const load = useCallback(
+    () =>
+      run(async (live) => {
+        const [v, eff] = await live(fetchScope());
+        setView(v);
+        setEffective(eff);
+        setYaml(v.current.yaml ?? '');
+      }),
+    [run, fetchScope],
+  );
 
   useEffect(() => {
-    run(async () => setYaml((await load()).current.yaml ?? ''));
-  }, [run, load]);
+    load();
+    return () => {
+      active.current = null;
+    };
+  }, [load]);
 
   const save = () =>
-    run(async () => {
-      const r = await putScope(scope, yaml, note);
+    run(async (live) => {
+      const r = await live(putScope(scope, yaml, note));
       setMsg(`已保存为版本 ${r.revision}，探针在下一次心跳时拉取`);
       setNote('');
-      await load();
+      const [v, eff] = await live(fetchScope());
+      setView(v);
+      setEffective(eff);
     });
 
   const openRevision = (rev: number) =>
-    run(async () => {
-      const r = await getRevision(scope, rev);
+    run(async (live) => {
+      const r = await live(getRevision(scope, rev));
       setYaml(r.yaml ?? '');
       setMsg(`已载入版本 ${rev}，保存即回滚为新版本`);
     });
@@ -191,6 +224,11 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
           clickhouse.database 由管理端分配，manager 段只能在探针本地配置。
         </p>
         {err && <div className="error-banner">{err}</div>}
+        {!busy && !view && (
+          <button type="button" className="btn" style={{ marginBottom: 8 }} onClick={load}>
+            重试
+          </button>
+        )}
         {msg && <div className="text-teal" style={{ marginBottom: 8 }}>{msg}</div>}
         <div style={{ display: 'grid', gridTemplateColumns: effective === null ? '1fr 260px' : '1fr 1fr 260px', gap: 12 }}>
           <div>
