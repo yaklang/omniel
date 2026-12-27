@@ -133,11 +133,16 @@ export function fetchAlerts(q: AlertQuery, signal?: AbortSignal): Promise<AlertP
   );
 }
 
+// JSON.parse rounds integers above MAX_SAFE_INTEGER, such as current Unix
+// nanoseconds. For those, returns at least the distance to the next number, so
+// widening a range by it keeps the first and last packet inside.
+const roundingError = (ns: number) => (ns > Number.MAX_SAFE_INTEGER ? ns * Number.EPSILON : 0);
+
 export function buildPCAPUrl(communityId: string, startNs?: number, endNs?: number, vlan?: number, probe?: string): string {
   return `/api/v1/flows/pcap${qs({
     community_id: communityId,
-    start_ns: startNs,
-    end_ns: endNs,
+    start_ns: startNs && startNs - roundingError(startNs),
+    end_ns: endNs && endNs + roundingError(endNs),
     vlan: vlan?.toString(), // qs drops the number 0, which means untagged
     probe,
   })}`;
