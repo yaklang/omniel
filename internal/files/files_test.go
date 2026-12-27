@@ -578,6 +578,40 @@ func TestVaultSymlinkedDir(t *testing.T) {
 	}
 }
 
+// A leftover temporary file that cannot be deleted does not keep the vault
+// from opening.
+func TestVaultUndeletableTemporaryFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	v, err := OpenVault(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("0123456789")
+	_, sha := hashes(content)
+	if _, err := v.Put(sha, content); err != nil {
+		t.Fatal(err)
+	}
+	sub := v.subdir(sha)
+	if err := os.WriteFile(filepath.Join(sub, ".tmp-x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(sub, 0o700) })
+
+	v, err = OpenVault(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(sha) {
+		t.Fatalf("reopened: %d files, %d bytes", n, used)
+	}
+}
+
 func TestDownload(t *testing.T) {
 	v, err := OpenVault(t.TempDir(), 1<<20)
 	if err != nil {

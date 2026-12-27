@@ -36,9 +36,9 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 	must(t, conn.Exec(ctx, "INSERT INTO "+old+".tls (ts, sni, alpn) VALUES (now64(9), 'old.test', ['h2'])"))
 	must(t, conn.Exec(ctx, "INSERT INTO "+old+".dnp3 (ts, src_addr, func) VALUES (now64(9), 7, 129)"))
 
-	must(t, migrate(ctx, conn, old, 7))
-	must(t, migrate(ctx, conn, old, 7)) // idempotent
-	must(t, migrate(ctx, conn, fresh, 7))
+	must(t, migrate(ctx, conn, old, 7, false))
+	must(t, migrate(ctx, conn, old, 7, false)) // idempotent
+	must(t, migrate(ctx, conn, fresh, 7, false))
 
 	if a, b := schemaOf(t, conn, old), schemaOf(t, conn, fresh); !reflect.DeepEqual(a, b) {
 		t.Fatalf("upgraded schema differs from fresh:\n%v\n%v", a, b)
@@ -55,7 +55,7 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 	}
 
 	// TTL follows the configuration both ways.
-	must(t, migrate(ctx, conn, old, 0))
+	must(t, migrate(ctx, conn, old, 0, false))
 	if ttl := engines(t, conn, old)["conn"]; strings.Contains(ttl, " TTL ") {
 		t.Fatalf("TTL not removed: %s", ttl)
 	}
@@ -85,8 +85,66 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 
 	// A type change without a migration stops startup.
 	must(t, conn.Exec(ctx, "ALTER TABLE "+old+".http MODIFY COLUMN status_code UInt32"))
-	if err := migrate(ctx, conn, old, 3); err == nil || !strings.Contains(err.Error(), "http.status_code is UInt32") {
+	if err := migrate(ctx, conn, old, 3, false); err == nil || !strings.Contains(err.Error(), "http.status_code is UInt32") {
 		t.Fatalf("type mismatch: %v", err)
+	}
+}
+
+// KeepTTL leaves the retention of existing tables, and so their rows, alone;
+// tables it creates get TTLDays. A later start without it sets TTLDays again.
+func TestKeepTTL(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	const db = "omniel_test_keep_ttl"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	start := func(ttlDays int, keep bool) {
+		t.Helper()
+		s, err := New(ctx, Config{Addr: []string{addr}, Database: db, TTLDays: ttlDays, KeepTTL: keep})
+		must(t, err)
+		must(t, s.Close())
+	}
+	check := func(table, want string) {
+		t.Helper()
+		if engine := engines(t, conn, db)[table]; !strings.Contains(engine+" ", want) {
+			t.Fatalf("%s: %s, want %q", table, engine, want)
+		}
+	}
+	rows := func() (n uint64) {
+		t.Helper()
+		must(t, conn.Exec(ctx, "OPTIMIZE TABLE "+db+".conn FINAL")) // drops expired parts
+		must(t, conn.QueryRow(ctx, "SELECT count() FROM "+db+".conn").Scan(&n))
+		return n
+	}
+
+	start(365, false)
+	must(t, conn.Exec(ctx, "INSERT INTO "+db+".conn (ts) SELECT now64(9) - INTERVAL 60 DAY FROM numbers(50)"))
+	must(t, conn.Exec(ctx, "DROP TABLE "+db+".http"))
+	start(30, true)
+	check("conn", "toIntervalDay(365) ")
+	check("http", "toIntervalDay(30) ")
+	if n := rows(); n != 50 {
+		t.Fatalf("%d of 50 rows left", n)
+	}
+
+	start(0, false)
+	start(30, true)
+	if engine := engines(t, conn, db)["conn"]; strings.Contains(engine, " TTL ") {
+		t.Fatalf("TTL added: %s", engine)
+	}
+	if n := rows(); n != 50 {
+		t.Fatalf("%d of 50 rows left", n)
+	}
+
+	start(90, false)
+	check("conn", "toIntervalDay(90) ")
+	start(30, false)
+	check("conn", "toIntervalDay(30) ")
+	if n := rows(); n != 0 {
+		t.Fatalf("%d expired rows left", n)
 	}
 }
 
@@ -109,7 +167,7 @@ func TestMigrateConcurrently(t *testing.T) {
 		must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+d))
 		t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+d) })
 	}
-	must(t, migrate(ctx, conn, fresh, 7))
+	must(t, migrate(ctx, conn, fresh, 7, false))
 	want := schemaOf(t, conn, fresh)
 	for _, upgrade := range []bool{true, false} {
 		must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
@@ -122,7 +180,7 @@ func TestMigrateConcurrently(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = migrate(ctx, c, db, 7)
+				errs[i] = migrate(ctx, c, db, 7, false)
 			}()
 		}
 		wg.Wait()
@@ -156,7 +214,7 @@ func TestMigrateExpiredLock(t *testing.T) {
 	if err := (&migrator{short, conn, db}).lock(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock taken twice: %v", err)
 	}
-	must(t, migrate(ctx, conn, db, 7))
+	must(t, migrate(ctx, conn, db, 7, false))
 	if left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND name = ?", db, lockTable); len(left) != 0 {
 		t.Fatal("lock left behind")
 	}
@@ -213,7 +271,7 @@ func TestMigrateExpiredLockConcurrently(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = migrate(ctx, c, db, 7)
+			errs[i] = migrate(ctx, c, db, 7, false)
 		}()
 	}
 	wg.Wait()

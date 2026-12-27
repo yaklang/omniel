@@ -19,7 +19,7 @@ import (
 // Schema upgrades. Tables follow schema.Tables, so most changes need no
 // migration: every start creates missing tables, adds missing columns (in
 // struct order), skip indexes and the insert deduplication window, and sets
-// every table's TTL to TTLDays.
+// every table's TTL to TTLDays, unless KeepTTL is set.
 //
 // What cannot be derived from the row structs, a column changing type,
 // renamed or removed, is a versioned migration. Pending migrations run once
@@ -58,8 +58,9 @@ type migrator struct {
 	db   string
 }
 
-// migrate brings database db to the current schema with ttlDays retention.
-func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int) error {
+// migrate brings database db to the current schema with ttlDays retention;
+// keepTTL limits that to the tables it creates.
+func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int, keepTTL bool) error {
 	m := &migrator{ctx, conn, db}
 	for _, stmt := range []string{
 		"CREATE DATABASE IF NOT EXISTS " + db,
@@ -74,7 +75,7 @@ func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int) erro
 	}
 	var errs []error
 	for _, t := range schema.Tables {
-		errs = append(errs, m.reconcile(t, ttlDays))
+		errs = append(errs, m.reconcile(t, ttlDays, keepTTL))
 	}
 	return errors.Join(errs...)
 }
@@ -261,8 +262,9 @@ func (m *migrator) dropColumn(table, column, typ string) error {
 }
 
 // reconcile creates t or adds its missing columns and indexes, checks the
-// remaining columns and sets the deduplication window and the TTL.
-func (m *migrator) reconcile(t schema.Table, ttlDays int) error {
+// remaining columns and sets the deduplication window and, without
+// keepTTL, the TTL.
+func (m *migrator) reconcile(t schema.Table, ttlDays int, keepTTL bool) error {
 	if err := m.exec(createTable(m.db, t, ttlDays)); err != nil {
 		return err
 	}
@@ -295,7 +297,11 @@ func (m *migrator) reconcile(t schema.Table, ttlDays int) error {
 			errs = append(errs, m.alter(t.Name, "ADD INDEX IF NOT EXISTS "+indexDef(col)))
 		}
 	}
-	return errors.Join(append(errs, m.setDedupWindow(t.Name), m.setTTL(t.Name, ttlDays))...)
+	errs = append(errs, m.setDedupWindow(t.Name))
+	if !keepTTL {
+		errs = append(errs, m.setTTL(t.Name, ttlDays))
+	}
+	return errors.Join(errs...)
 }
 
 func (m *migrator) engine(table string) (string, error) {

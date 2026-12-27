@@ -111,6 +111,7 @@ func (n *node) open(ctx context.Context) error {
 		Username:      ch.Username,
 		Password:      ch.Password,
 		TTLDays:       ch.TTLDays,
+		KeepTTL:       ch.KeepTTL,
 		Cores:         cfg.Capture.Cores,
 		BatchRows:     ch.BatchRows,
 		FlushInterval: ch.FlushInterval,
