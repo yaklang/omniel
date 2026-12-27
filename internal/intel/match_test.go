@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yaklang/shark"
 
@@ -155,6 +156,29 @@ func TestFlowAndDNS(t *testing.T) {
 	if err := g.WriteEvent(1, e); !errors.Is(err, r.err) {
 		t.Fatal(err)
 	}
+}
+
+// Messages over TCP match like those over UDP.
+func TestDNSOverTCP(t *testing.T) {
+	g, r := engine(t, "domain", "a.test", "ip", "192.0.2.16")
+	s, err := shark.NewSession("tcp", 40000, 53, shark.Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const question = "\x01a\x04test\x00\x00\x01\x00\x01"
+	feed := func(dir int, msg string) {
+		t.Helper()
+		for _, e := range s.Feed(dir, time.Unix(1700000000, 0), []byte("\x00"+string(rune(len(msg)))+msg)).Events {
+			if err := g.WriteEvent(0, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	feed(0, "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"+question)
+	r.check(t, "query")
+	feed(1, "\x00\x01\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"+question+
+		"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x10")
+	r.check(t, "answer")
 }
 
 func TestHTTP(t *testing.T) {

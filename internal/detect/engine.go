@@ -35,6 +35,12 @@ func (e *Event) Visit(fn func(f map[string]any) (string, bool)) (detail string, 
 	return detail, ok
 }
 
+// visitDNS is Visit on the DNS message of a dns event.
+func (e *Event) visitDNS(fn func(f map[string]any) (string, bool)) (detail string, ok bool) {
+	pipeline.VisitDNS(e.Event, func(f map[string]any) { detail, ok = fn(f) })
+	return detail, ok
+}
+
 // Engine runs rules over shark events and closed flows. It holds no
 // per-flow state, so one Engine is shared by every capture core.
 type Engine struct {

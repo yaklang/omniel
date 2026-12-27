@@ -57,6 +57,20 @@ func Encapsulation(e *shark.Event) string {
 	return e.Domain.Encapsulation
 }
 
+// VisitDNS runs fn on the DNS message of e. Over TCP, shark keeps the message
+// in the session and its field tree holds only the length-prefixed envelope.
+// As with VisitFields, the tree is only valid inside fn.
+func VisitDNS(e *shark.Event, fn func(f map[string]any)) {
+	if m, ok := e.Session["DNS"].(map[string]any); ok {
+		fn(m)
+		return
+	}
+	e.VisitFields(func(f map[string]any) error {
+		fn(f)
+		return nil
+	})
+}
+
 // Encapsulation is what a flow record tells of its events' encapsulation:
 // the outermost VLAN.
 func (f *FlowRecord) Encapsulation() string {

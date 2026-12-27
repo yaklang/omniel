@@ -38,7 +38,7 @@ func dnsLongName(e *Event) (string, bool) {
 	if len(e.Raw) < 12+dnsMaxLabel {
 		return "", false
 	}
-	return e.Visit(func(f map[string]any) (string, bool) {
+	return e.visitDNS(func(f map[string]any) (string, bool) {
 		if f["Response"] != false {
 			return "", false
 		}
@@ -65,7 +65,7 @@ func dnsLargeTXT(e *Event) (string, bool) {
 	if len(e.Raw) < dnsMaxTXT {
 		return "", false
 	}
-	return e.Visit(func(f map[string]any) (string, bool) {
+	return e.visitDNS(func(f map[string]any) (string, bool) {
 		if f["Response"] != true {
 			return "", false
 		}
