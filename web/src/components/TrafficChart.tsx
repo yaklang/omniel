@@ -37,7 +37,8 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
   const xTickStep = Math.max(1, Math.floor(points.length / 6));
 
-  const active = hoverIdx !== null ? points[hoverIdx] : null;
+  // New points may be fewer than those hoverIdx was set for.
+  const active = hoverIdx !== null && hoverIdx < points.length ? points[hoverIdx] : null;
 
   return (
     <div className="chart-box">
@@ -101,7 +102,7 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
           );
         })}
 
-        {hoverIdx !== null && (
+        {hoverIdx !== null && active && (
           <g>
             <line
               x1={xOf(hoverIdx)}
@@ -113,7 +114,7 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
             />
             <circle
               cx={xOf(hoverIdx)}
-              cy={yOfBps(points[hoverIdx].bps)}
+              cy={yOfBps(active.bps)}
               r={4}
               fill="#38c4b3"
               stroke="#0b0f14"

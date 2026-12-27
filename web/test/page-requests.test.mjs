@@ -131,6 +131,30 @@ test('OverviewPage: a refresh superseded by another window is ignored', async ()
   assert.equal(button('刷新').disabled, false);
 });
 
+const overview = (buckets) => ({
+  window: '1h', generated_at_ns: 1, protocols: [], recent_alerts: [], top_flows: [],
+  timeline: Array.from({ length: buckets }, (_, i) => ({ ts_ns: i + 1, bps: 1, pps: 1, dropped_packets: 0 })),
+  metrics: {
+    bps: 0, pps: 0, active_flows: 0, total_flows: 0, dropped_packets: 0, drop_rate: 0, capture_cores: 1,
+    alerts_total: 0, alerts_by_severity: {},
+  },
+});
+
+test('OverviewPage: a hovered bucket missing from the next window is no longer marked', async () => {
+  await render(OverviewPage);
+  await requests[0].reply(overview(3));
+  const buckets = () => document.querySelectorAll('.chart-svg rect[fill="transparent"]');
+  const markers = () => document.querySelectorAll('.chart-svg circle').length;
+  await act(async () => buckets()[2].dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })));
+  assert.equal(markers(), 1);
+
+  await click('15m');
+  await requests[1].reply(overview(2));
+  assert.equal(buckets().length, 2);
+  assert.equal(markers(), 0);
+  assert.match(document.querySelector('.chart-readout').textContent, /悬停曲线/);
+});
+
 const auditEvent = (target) => ({ ts_ns: 1, ip: '192.0.2.1', action: 'query', target, status: 200 });
 
 test('AuditPage: a superseded response is ignored', async () => {
