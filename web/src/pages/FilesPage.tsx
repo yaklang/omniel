@@ -95,6 +95,7 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
   const [data, setData] = useState<FilePage | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  const [opened, setOpened] = useState<{ sha256: string } | null>(null);
   const [selected, setSelected] = useState<FileDetail | null>(null);
 
   const load = useCallback(
@@ -124,13 +125,26 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
     return () => ac.abort();
   }, [load]);
 
-  const openFile = (sha256: string) => {
-    getJSON<FileDetail>(`/api/v1/files/detail?sha256=${encodeURIComponent(sha256)}`)
+  // Only the row opened last may fill the detail view.
+  useEffect(() => {
+    if (!opened) return;
+    setErr(null);
+    const ac = new AbortController();
+    getJSON<FileDetail>(`/api/v1/files/detail?sha256=${encodeURIComponent(opened.sha256)}`, ac.signal)
       .then((d) => {
+        if (ac.signal.aborted) return;
         setSelected(d);
         window.scrollTo(0, 0);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: Error) => {
+        if (!ac.signal.aborted) setErr(e.message);
+      });
+    return () => ac.abort();
+  }, [opened]);
+
+  const closeDetail = () => {
+    setOpened(null);
+    setSelected(null);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -153,7 +167,7 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
         </div>
       </div>
 
-      {selected && <FileDetailView detail={selected} onClose={() => setSelected(null)} onOpenFlow={onOpenFlow} />}
+      {selected && <FileDetailView detail={selected} onClose={closeDetail} onOpenFlow={onOpenFlow} />}
 
       <form className="filter-bar" onSubmit={handleSubmit}>
         <input
@@ -230,7 +244,7 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
                   <tr
                     key={`${f.community_id}-${f.ts_ns}-${i}`}
                     className={f.sha256 ? 'clickable' : ''}
-                    onClick={() => f.sha256 && openFile(f.sha256)}
+                    onClick={() => f.sha256 && setOpened({ sha256: f.sha256 })}
                   >
                     <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(f.ts_ns, true).replace(' UTC', '')}

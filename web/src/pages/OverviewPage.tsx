@@ -14,8 +14,9 @@ import type { Overview } from '../types';
 
 interface OverviewPageProps {
   manager: boolean;
-  onOpenFlow: (cid: string, probe?: string) => void;
-  onFilterProtocol: (proto: string) => void;
+  // Absent when the user may not query flows.
+  onOpenFlow?: (cid: string, probe?: string) => void;
+  onFilterProtocol?: (proto: string) => void;
   onGoAlerts: () => void;
 }
 
@@ -157,7 +158,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <section className="panel">
               <div className="panel-head">
                 <h2 className="panel-title">应用协议流量分布</h2>
-                <span className="text-muted">点击协议下钻检索</span>
+                {onFilterProtocol && <span className="text-muted">点击协议下钻检索</span>}
               </div>
               <div className="panel-body">
                 {data.protocols.length === 0 ? (
@@ -173,7 +174,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                           key={p.protocol}
                           type="button"
                           className="proto-row"
-                          onClick={() => onFilterProtocol(p.protocol)}
+                          disabled={!onFilterProtocol}
+                          onClick={() => onFilterProtocol?.(p.protocol)}
                         >
                           <div className="proto-row-top">
                             <span>
@@ -226,8 +228,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       data.recent_alerts.map((al) => (
                         <tr
                           key={al.id}
-                          className="clickable"
-                          onClick={() => onOpenFlow(al.community_id)}
+                          className={onOpenFlow ? 'clickable' : ''}
+                          onClick={() => onOpenFlow?.(al.community_id)}
                         >
                           <td>
                             <span className={`badge badge-${al.severity}`}>
@@ -273,13 +275,13 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       {manager && <th>探针</th>}
                       <th>会话端点</th>
                       <th>流量</th>
-                      <th>PCAP</th>
+                      {onOpenFlow && <th>PCAP</th>}
                     </tr>
                   </thead>
                   <tbody>
                     {data.top_flows.length === 0 ? (
                       <tr>
-                        <td colSpan={manager ? 5 : 4} className="empty-inline">
+                        <td colSpan={3 + (manager ? 1 : 0) + (onOpenFlow ? 1 : 0)} className="empty-inline">
                           暂无会话
                         </td>
                       </tr>
@@ -287,8 +289,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       data.top_flows.map((fl) => (
                         <tr
                           key={`${fl.probe}/${fl.community_id}/${fl.first_seen_ns}`}
-                          className="clickable"
-                          onClick={() => onOpenFlow(fl.community_id, fl.probe)}
+                          className={onOpenFlow ? 'clickable' : ''}
+                          onClick={() => onOpenFlow?.(fl.community_id, fl.probe)}
                         >
                           <td>
                             <span className="badge badge-proto">
@@ -305,16 +307,18 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                               {formatNumber(fl.total_packets)} pkts
                             </div>
                           </td>
-                          <td>
-                            <a
-                              href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns, fl.vlan ?? 0, fl.probe)}
-                              className="btn-icon"
-                              title="下载 PCAP"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <IconDownload size={14} />
-                            </a>
-                          </td>
+                          {onOpenFlow && (
+                            <td>
+                              <a
+                                href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns, fl.vlan ?? 0, fl.probe)}
+                                className="btn-icon"
+                                title="下载 PCAP"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <IconDownload size={14} />
+                              </a>
+                            </td>
+                          )}
                         </tr>
                       ))
                     )}

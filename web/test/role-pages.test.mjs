@@ -1,0 +1,195 @@
+// Renders pages behind the real AuthGate in jsdom with a stubbed API.
+import assert from 'node:assert/strict';
+import { after, afterEach, beforeEach, test } from 'node:test';
+import { JSDOM } from 'jsdom';
+import { createServer } from 'vite';
+
+const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
+globalThis.window = dom.window;
+globalThis.document = dom.window.document;
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+window.scrollTo = () => {};
+
+const vite = await createServer({
+  root: new URL('..', import.meta.url).pathname,
+  logLevel: 'error',
+  appType: 'custom',
+  optimizeDeps: { noDiscovery: true },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+});
+after(() => vite.close());
+
+const { act, createElement } = await import('react');
+const { createRoot } = await import('react-dom/client');
+const { AuthGate } = await vite.ssrLoadModule('/src/auth.tsx');
+const { App } = await vite.ssrLoadModule('/src/App.tsx');
+const { AccountPage } = await vite.ssrLoadModule('/src/pages/AccountPage.tsx');
+
+let root;
+let api; // "METHOD path" -> response body, or a function returning a Response
+let sent;
+
+beforeEach(() => {
+  sent = [];
+  globalThis.fetch = async (url, { method = 'GET' } = {}) => {
+    const key = `${method} ${new URL(url, 'http://localhost').pathname}`;
+    sent.push(key);
+    const body = api[key];
+    if (typeof body === 'function') return body();
+    return body === undefined ? Response.json({ error: 'forbidden' }, { status: 403 }) : Response.json(body);
+  };
+  root = createRoot(document.getElementById('root'));
+});
+
+afterEach(() => act(async () => root.unmount()));
+
+const settle = () => new Promise((r) => setTimeout(r, 0));
+const render = (component) => act(async () => {
+  root.render(createElement(AuthGate, null, createElement(component)));
+  await settle();
+});
+const button = (text) => [...document.querySelectorAll('button')].find((b) => b.textContent === text);
+const click = (el) => act(async () => {
+  el.click();
+  await settle();
+});
+const count = (key) => sent.filter((k) => k === key).length;
+
+test('AccountPage: one token is created while a request is pending', async () => {
+  const create = 'POST /api/v1/auth/tokens';
+  const pending = [];
+  api = {
+    'GET /api/v1/auth/me': { user: 'user_a', role: 'analyst', via: 'session' },
+    'GET /api/v1/auth/tokens': [],
+    [create]: () => new Promise((resolve) => pending.push(resolve)),
+  };
+  const reply = (body, status = 200) => act(async () => {
+    pending.shift()(Response.json(body, { status }));
+    await settle();
+  });
+  await render(AccountPage);
+  const name = document.querySelector('input[placeholder^="用途"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(name, 'export');
+    name.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+
+  // Two clicks before the page renders again.
+  await act(async () => {
+    button('创建').click();
+    button('创建').click();
+    await settle();
+  });
+  assert.equal(count(create), 1);
+  assert.equal(button('创建').disabled, true);
+
+  // A submit event does not depend on the disabled button.
+  const submit = () => act(async () => {
+    name.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+  });
+  await submit();
+  assert.equal(count(create), 1);
+
+  // A failed request can be retried.
+  await reply({ error: 'failed' }, 500);
+  assert.equal(button('创建').disabled, false);
+  await click(button('创建'));
+  assert.equal(count(create), 2);
+  await reply({ id: 'id_a', name: 'export', created_ns: 1, token: 'token_a' });
+  assert.equal(document.querySelector('.token-secret code').textContent, 'token_a');
+
+  // The name is empty again.
+  await submit();
+  assert.equal(count(create), 2);
+});
+
+const endpoints = {
+  community_id: 'cid_a', transport: 'tcp', src_ip: '192.0.2.1', src_port: 1024, dst_ip: '192.0.2.2', dst_port: 80,
+};
+const alert = {
+  ...endpoints, id: 'alert_a', ts_ns: 1, source: 'rule', type: 'alert', signature_id: 1, signature: 'signature_a',
+  category: 'category_a', severity: 'low', severity_num: 3,
+};
+const flow = {
+  ...endpoints, probe: '', first_seen_ns: 1, last_seen_ns: 2, total_packets: 1, total_bytes: 1, application_protocol: 'http',
+};
+const pages = (role) => ({
+  'GET /api/v1/auth/me': { user: 'user_a', role, via: 'session' },
+  'GET /api/v1/health': { status: 'ok', backend: 'local' },
+  'GET /api/v1/overview': {
+    window: '1h', generated_at_ns: 1, timeline: [], recent_alerts: [alert], top_flows: [flow],
+    protocols: [{ protocol: 'http', flows: 1, bytes: 1, packets: 1 }],
+    metrics: {
+      bps: 0, pps: 0, active_flows: 0, total_flows: 0, dropped_packets: 0, drop_rate: 0, capture_cores: 1,
+      alerts_total: 1, alerts_by_severity: {},
+    },
+  },
+  'GET /api/v1/alerts': { items: [alert], total: 1, page: 1, page_size: 20, severity_counts: {} },
+});
+const open = async (role, path, overview = {}) => {
+  window.history.replaceState(null, '', path);
+  api = pages(role);
+  Object.assign(api['GET /api/v1/overview'], overview);
+  await render(App);
+};
+const row = (text) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(text));
+
+// [page, element, the page it leads an analyst to]
+const LINKS = [
+  ['/', 'recent alert', () => row('signature_a'), '/flows/detail'],
+  ['/', 'top flow', () => row('192.0.2.1:1024'), '/flows/detail'],
+  ['/', 'protocol', () => document.querySelector('.proto-row'), '/flows'],
+  ['/alerts', 'alert', () => row('signature_a'), '/flows/detail'],
+  ['/alerts', 'flow button', () => button('关联会话'), '/flows/detail'],
+];
+
+for (const [path, name, find, target] of LINKS) {
+  test(`${path}: ${name} opens ${target} for an analyst`, async () => {
+    await open('analyst', path);
+    await click(find());
+    assert.equal(window.location.pathname, target);
+  });
+
+  test(`${path}: ${name} does not leave the page for a viewer`, async () => {
+    await open('viewer', path);
+    assert.ok(row('signature_a'));
+    const el = find();
+    if (el) await click(el);
+    assert.equal(window.location.pathname, path);
+    assert.equal(sent.some((k) => k.startsWith('GET /api/v1/flows')), false);
+    assert.equal(document.querySelectorAll('tr.clickable').length, 0);
+  });
+}
+
+test('/: a viewer can still open the alerts page', async () => {
+  await open('viewer', '/');
+  await click(button('全部告警 (1)'));
+  assert.equal(window.location.pathname, '/alerts');
+});
+
+const pcapHeads = () => [...document.querySelectorAll('th')].filter((th) => th.textContent === 'PCAP').length;
+const pcapLinks = () => document.querySelectorAll('a[href^="/api/v1/flows/pcap"]').length;
+
+test('/: an analyst can download the PCAP of a top flow', async () => {
+  await open('analyst', '/');
+  assert.equal(pcapHeads(), 1);
+  assert.equal(pcapLinks(), 1);
+});
+
+for (const path of ['/', '/alerts']) {
+  test(`${path}: a viewer gets no PCAP column or link`, async () => {
+    await open('viewer', path);
+    assert.ok(row('signature_a'));
+    assert.equal(pcapHeads(), 0);
+    assert.equal(pcapLinks(), 0);
+  });
+}
+
+for (const role of ['analyst', 'viewer']) {
+  test(`/: the empty top flow row spans the table for the ${role} role`, async () => {
+    await open(role, '/', { top_flows: [] });
+    const cell = row('暂无会话').querySelector('td');
+    assert.equal(cell.colSpan, cell.closest('table').querySelectorAll('th').length);
+  });
+}
