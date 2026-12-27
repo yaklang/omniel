@@ -31,7 +31,7 @@ totals split evenly across cores. Alerts currently go to the log
 ## Lifecycle
 
 Startup checks, each failing with the offending key: capture interface
-exists, `pcap.dir` and the eve checkpoint directory are writable,
+exists and is up, `pcap.dir` and the eve checkpoint directory are writable,
 ClickHouse native and HTTP endpoints answer (the schema is migrated, see
 [schema.md](schema.md#schema-changes)),
 `api.listen` is free, and the AF_PACKET rings open (`EPERM` means missing

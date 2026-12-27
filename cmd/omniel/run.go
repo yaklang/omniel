@@ -388,7 +388,7 @@ func checkInterface(name string) error {
 		return fmt.Errorf("capture.interface %q: %w", name, err)
 	}
 	if iface.Flags&net.FlagUp == 0 {
-		slog.Warn("capture interface is down", "interface", name)
+		return fmt.Errorf("capture.interface %q is down", name)
 	}
 	return nil
 }
