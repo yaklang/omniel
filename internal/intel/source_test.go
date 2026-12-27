@@ -354,6 +354,42 @@ func TestOpenXDRExport(t *testing.T) {
 	}
 }
 
+// Rows choose their source. The feed is always the configured name.
+func TestFeedName(t *testing.T) {
+	dir := t.TempDir()
+	r := new(recorder)
+	var sources []Source
+	for name, feed := range map[string][2]string{
+		"text": {"text", "ip 192.0.2.1\n"},
+		"csv":  {"csv", "type,value,source,confidence,tags,expires\nip,192.0.2.1,openxdr:manual,,severity:5,\n"},
+		"stix": {"stix", `{"type":"indicator","pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']","feed":"openxdr","labels":["feed"]}`},
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(feed[1]), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sources = append(sources, Source{Name: name, Path: path, Format: feed[0]})
+	}
+	g, err := New(sources, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.WriteFlow(0, &pipeline.FlowRecord{SrcIP: "192.0.2.1", DstIP: "192.0.2.2"}); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string)
+	for _, a := range r.alerts {
+		var d map[string]any
+		if err := json.Unmarshal([]byte(a.Detail), &d); err != nil {
+			t.Fatal(err)
+		}
+		got[d["feed"].(string)] = d["source"].(string)
+	}
+	if want := map[string]string{"text": "text", "csv": "openxdr:manual", "stix": "stix"}; !maps.Equal(got, want) {
+		t.Fatalf("source by feed %v, want %v", got, want)
+	}
+}
+
 func TestLocalReload(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "indicators.txt")
 	replace := func(data string) {

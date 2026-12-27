@@ -13,6 +13,7 @@ import (
 )
 
 type Indicator struct {
+	Feed       string    `json:"feed"` // name in the configuration, no feed content changes it
 	Type       string    `json:"type"`
 	Value      string    `json:"value"`
 	Source     string    `json:"source"`

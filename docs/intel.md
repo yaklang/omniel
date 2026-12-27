@@ -60,6 +60,15 @@ The source of its indicators is `openxdr:manual`, `openxdr:confirmed` or
 ends. A scanner that is blocked keeps coming back, so expect many of these
 matches. They confirm that the source is known, and are no new incidents.
 
+Keep the name `openxdr`. Any CSV feed can write `openxdr:manual` in its source
+column, so the OpenXDR connector goes by the name configured here, which
+alerts carry as `feed`. With another name, start it with `--openxdr-feed`.
+
+Put sources of your own imports that may be deleted as a whole in a feed of
+their own, not in the URL of the default ones. OpenXDR answers 400 for a
+source it no longer has, and a failed refresh keeps all previous indicators
+of that URL.
+
 ## Public feeds
 
 The commented examples use the [Feodo recommended IP list](https://feodotracker.abuse.ch/blocklist/)
@@ -118,7 +127,7 @@ url,http://example.test/path?q=1
 
 Alerts use `source = 'intel'`, medium severity and the event or flow
 Community ID. JSON in `detail` includes the indicator, source metadata,
-matched field and observed value. Verify a running sensor with
+the configured name of the feed as `feed`, matched field and observed value. Verify a running sensor with
 
 ```sql
 SELECT ts, community_id, signature, detail FROM omniel.alerts
