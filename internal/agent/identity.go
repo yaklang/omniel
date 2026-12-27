@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,7 +47,9 @@ func Fingerprint(der []byte) string {
 }
 
 // identity is the probe's key, its signed certificate and the manager CA,
-// kept as PEM files in the state directory.
+// kept as PEM files in the state directory. key.pem holds the key and its
+// certificate, so one rename replaces both; cert.pem is a copy for releases
+// that read the certificate only there.
 type identity struct {
 	dir  string
 	key  *ecdsa.PrivateKey
@@ -62,10 +66,15 @@ func (id *identity) load() error {
 			return fmt.Errorf("ca.pem: %w", err)
 		}
 	}
-	certPEM, err1 := os.ReadFile(id.path("cert.pem"))
-	keyPEM, err2 := os.ReadFile(id.path("key.pem"))
-	if err1 != nil || err2 != nil {
+	keyPEM, err := os.ReadFile(id.path("key.pem"))
+	if err != nil {
 		return nil
+	}
+	certPEM := keyPEM
+	if !bytes.Contains(keyPEM, []byte("-----BEGIN CERTIFICATE-----")) { // written by an older release
+		if certPEM, err = os.ReadFile(id.path("cert.pem")); err != nil {
+			return nil
+		}
 	}
 	c, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -89,7 +98,7 @@ func newCSR(name string) (*ecdsa.PrivateKey, []byte, error) {
 	return key, csr, err
 }
 
-// store writes key and certificate (and the CA once) atomically.
+// store writes key and certificate atomically.
 func (id *identity) store(key *ecdsa.PrivateKey, certDER []byte) error {
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
@@ -104,11 +113,11 @@ func (id *identity) store(key *ecdsa.PrivateKey, certDER []byte) error {
 	if c.Leaf, err = x509.ParseCertificate(certDER); err != nil {
 		return err
 	}
-	if err := writeFile(id.path("key.pem"), keyPEM); err != nil {
+	if err := writeFile(id.path("key.pem"), append(keyPEM, certPEM...)); err != nil {
 		return err
 	}
 	if err := writeFile(id.path("cert.pem"), certPEM); err != nil {
-		return err
+		slog.Warn("copying the probe certificate", "err", err)
 	}
 	id.cert, id.key = &c, key
 	return nil

@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
@@ -32,15 +34,33 @@ type authority struct {
 	key  *ecdsa.PrivateKey
 }
 
-// loadCA reads ca.pem and ca-key.pem from dir, creating them on first start.
+// loadCA reads the CA from dir, creating it on first start. ca-key.pem holds
+// the key and its certificate, so one rename creates both; ca.pem is a copy
+// for releases that read the certificate only there.
 func loadCA(dir string) (*authority, error) {
-	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
+	certPath := filepath.Join(dir, "ca.pem")
+	ca, err := readOrCreateCA(dir, certPath, filepath.Join(dir, "ca-key.pem"))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(certPath); errors.Is(err, os.ErrNotExist) {
+		if err := writeFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw})); err != nil {
+			slog.Warn("copying the CA certificate", "err", err)
+		}
+	}
+	return ca, nil
+}
+
+func readOrCreateCA(dir, certPath, keyPath string) (*authority, error) {
 	certPEM, err1 := os.ReadFile(certPath)
 	keyPEM, err2 := os.ReadFile(keyPath)
+	if bytes.Contains(keyPEM, []byte("-----BEGIN CERTIFICATE-----")) {
+		certPEM, err1 = keyPEM, nil
+	}
 	if err1 == nil && err2 == nil {
 		c, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", certPath, err)
+			return nil, fmt.Errorf("CA files: %w", err)
 		}
 		leaf, err := x509.ParseCertificate(c.Certificate[0])
 		if err != nil {
@@ -52,7 +72,11 @@ func loadCA(dir string) (*authority, error) {
 		}
 		return &authority{leaf, key}, nil
 	}
-	if !errors.Is(err1, os.ErrNotExist) || !errors.Is(err2, os.ErrNotExist) {
+	// An older release interrupted on its first start left a key alone. It
+	// had no state yet, so no probe trusts that CA.
+	_, err3 := os.Stat(filepath.Join(dir, "state.json"))
+	unused := err2 == nil && errors.Is(err3, os.ErrNotExist)
+	if !errors.Is(err1, os.ErrNotExist) || !errors.Is(err2, os.ErrNotExist) && !unused {
 		return nil, fmt.Errorf("CA files: %w", errors.Join(err1, err2))
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -78,10 +102,9 @@ func loadCA(dir string) (*authority, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})); err != nil {
-		return nil, err
-	}
-	if err := writeFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); err != nil {
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := writeFile(keyPath, append(keyPEM, certPEM...)); err != nil {
 		return nil, err
 	}
 	cert, err := x509.ParseCertificate(der)
