@@ -30,18 +30,23 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   const [windowKey, setWindowKey] = useState<string>('1h');
   const [data, setData] = useState<Overview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloads, setReloads] = useState(0);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(
-    (signal?: AbortSignal) => {
+    (signal: AbortSignal) => {
       setLoading(true);
       setErr(null);
       fetchOverview(windowKey, signal)
-        .then((res) => setData(res))
-        .catch((e: Error) => {
-          if (e.name !== 'AbortError') setErr(e.message);
+        .then((res) => {
+          if (!signal.aborted) setData(res);
         })
-        .finally(() => setLoading(false));
+        .catch((e: Error) => {
+          if (!signal.aborted) setErr(e.message);
+        })
+        .finally(() => {
+          if (!signal.aborted) setLoading(false);
+        });
     },
     [windowKey],
   );
@@ -50,7 +55,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
     const ac = new AbortController();
     load(ac.signal);
     return () => ac.abort();
-  }, [load]);
+  }, [load, reloads]);
 
   const peakBps = data ? Math.max(...data.timeline.map((p) => p.bps), 0) : 0;
   const totalProtoBytes = data ? data.protocols.reduce((acc, p) => acc + p.bytes, 0) : 0;
@@ -78,7 +83,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               </button>
             ))}
           </div>
-          <button type="button" className="btn" onClick={() => load()} disabled={loading}>
+          <button type="button" className="btn" onClick={() => setReloads((n) => n + 1)} disabled={loading}>
             <IconRefresh size={14} />
             <span>刷新</span>
           </button>

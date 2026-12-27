@@ -22,10 +22,11 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
 
   const [data, setData] = useState<PageResult<ProtocolLog> | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloads, setReloads] = useState(0);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(
-    (signal?: AbortSignal) => {
+    (signal: AbortSignal) => {
       setLoading(true);
       setErr(null);
       fetchProtocols(
@@ -38,11 +39,15 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
         },
         signal,
       )
-        .then((res) => setData(res))
-        .catch((e: Error) => {
-          if (e.name !== 'AbortError') setErr(e.message);
+        .then((res) => {
+          if (!signal.aborted) setData(res);
         })
-        .finally(() => setLoading(false));
+        .catch((e: Error) => {
+          if (!signal.aborted) setErr(e.message);
+        })
+        .finally(() => {
+          if (!signal.aborted) setLoading(false);
+        });
     },
     [protocol, ip, q, page],
   );
@@ -51,12 +56,12 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
     const ac = new AbortController();
     load(ac.signal);
     return () => ac.abort();
-  }, [load]);
+  }, [load, reloads]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setPage(1);
-    load();
+    setReloads((n) => n + 1);
   };
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;

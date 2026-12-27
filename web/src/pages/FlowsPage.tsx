@@ -39,6 +39,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
 
   const [data, setData] = useState<PageResult<Flow> | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloads, setReloads] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [copiedCid, setCopiedCid] = useState<string | null>(null);
 
@@ -48,7 +49,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
   }, [initialProtocol]);
 
   const load = useCallback(
-    (signal?: AbortSignal) => {
+    (signal: AbortSignal) => {
       setLoading(true);
       setErr(null);
       const startNs = timeRangeMs > 0 ? (Date.now() - timeRangeMs) * 1e6 : undefined;
@@ -67,11 +68,15 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
         },
         signal,
       )
-        .then((res) => setData(res))
-        .catch((e: Error) => {
-          if (e.name !== 'AbortError') setErr(e.message);
+        .then((res) => {
+          if (!signal.aborted) setData(res);
         })
-        .finally(() => setLoading(false));
+        .catch((e: Error) => {
+          if (!signal.aborted) setErr(e.message);
+        })
+        .finally(() => {
+          if (!signal.aborted) setLoading(false);
+        });
     },
     [ip, port, protocol, transport, communityId, timeRangeMs, sort, page, pageSize],
   );
@@ -80,12 +85,12 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
     const ac = new AbortController();
     load(ac.signal);
     return () => ac.abort();
-  }, [load]);
+  }, [load, reloads]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setPage(1);
-    load();
+    setReloads((n) => n + 1);
   };
 
   const handleReset = () => {
