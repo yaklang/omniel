@@ -26,7 +26,11 @@ probe (omniel + internal/agent) ──mTLS, outbound only──► omniel-manage
    first use revokes the one it replaced. Until then the old certificate
    stays valid, so a probe that missed the response can renew again.
 
-A name can be enrolled once. Deleting a probe on the manager revokes its
+A name can be enrolled once. Until the probe first uses its certificate, it
+can repeat the request with the same key, kept in `manager.state_dir`, so a
+lost response or a failed write does not block enrollment.
+
+Deleting a probe on the manager revokes its
 certificate (it gets 403) and drops its configuration scope; its
 ClickHouse database and PCAPs stay. To enroll it again, delete
 `manager.state_dir` on the probe and restart it.

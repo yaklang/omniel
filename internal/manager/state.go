@@ -28,6 +28,7 @@ type probeRecord struct {
 	Serials     []string  `json:"serials"` // current certificate first, then the one it replaces until the probe uses it
 	EnrolledAt  time.Time `json:"enrolled_at"`
 	CertExpires time.Time `json:"cert_expires"`
+	EnrollKey   string    `json:"enroll_key,omitempty"` // SHA-256 of the enrolled public key until the probe first uses a certificate
 }
 
 // accepts reports whether the certificate with this serial may act for the

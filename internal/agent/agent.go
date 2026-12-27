@@ -221,7 +221,7 @@ func (a *Agent) ensureEnrolled(ctx context.Context) error {
 	if enrolled {
 		return nil
 	}
-	key, csr, err := newCSR(a.cfg.Name)
+	key, csr, err := a.id.enrollCSR(a.cfg.Name)
 	if err != nil {
 		return err
 	}
@@ -244,6 +244,7 @@ func (a *Agent) ensureEnrolled(ctx context.Context) error {
 	if err := a.id.store(key, resp.Cert); err != nil {
 		return err
 	}
+	os.Remove(a.id.path(enrollKeyFile))
 	slog.Info("enrolled with manager", "url", a.cfg.URL, "name", a.cfg.Name, "expires", a.id.cert.Leaf.NotAfter)
 	a.mu.Lock()
 	a.client = a.mtlsClient()

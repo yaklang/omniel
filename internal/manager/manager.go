@@ -137,9 +137,13 @@ func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) 
 		m.mu.Lock()
 		p := m.st.Probes[name]
 		ok := p.accepts(serial)
-		if ok && len(p.Serials) > 1 && p.Serials[0] == serial {
+		renewed := ok && len(p.Serials) > 1 && p.Serials[0] == serial
+		if renewed {
 			// The probe holds its renewed certificate: retire the old one.
 			p.Serials = p.Serials[:1]
+		}
+		if renewed || ok && p.EnrollKey != "" {
+			p.EnrollKey = "" // the probe holds a certificate: enrollment is over
 			if err := m.st.save(m.path); err != nil {
 				slog.Error("saving state", "err", err)
 			}
@@ -178,14 +182,23 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.st.Probes[req.Name]; ok {
+	p := &probeRecord{Name: req.Name, Serials: []string{serialString(cert)}, EnrolledAt: time.Now().UTC(),
+		CertExpires: cert.NotAfter, EnrollKey: agent.Fingerprint(cert.RawSubjectPublicKeyInfo)}
+	prev, enrolled := m.st.Probes[req.Name]
+	if enrolled && prev.EnrollKey != p.EnrollKey {
 		writeError(w, http.StatusConflict, "probe "+req.Name+" is already enrolled; delete it on the manager to enroll again")
 		return
 	}
-	m.st.Probes[req.Name] = &probeRecord{Name: req.Name, Serials: []string{serialString(cert)},
-		EnrolledAt: time.Now().UTC(), CertExpires: cert.NotAfter}
+	if enrolled { // the probe may not have received or stored the previous certificate
+		p.Serials = append(p.Serials, prev.Serials[0])
+	}
+	m.st.Probes[req.Name] = p
 	if err := m.st.save(m.path); err != nil {
-		delete(m.st.Probes, req.Name)
+		if enrolled {
+			m.st.Probes[req.Name] = prev
+		} else {
+			delete(m.st.Probes, req.Name)
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
