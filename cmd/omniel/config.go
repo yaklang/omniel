@@ -67,6 +67,7 @@ type ClickHouseConfig struct {
 	Username      string        `yaml:"username"`
 	Password      string        `yaml:"password"`
 	TTLDays       int           `yaml:"ttl_days"`
+	KeepTTL       bool          `yaml:"-"` // leave the TTL of existing tables alone, see fallbackConfig
 	BatchRows     int           `yaml:"batch_rows"`
 	FlushInterval time.Duration `yaml:"flush_interval"`
 	Writers       int           `yaml:"writers"`

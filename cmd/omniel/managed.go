@@ -112,7 +112,8 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 
 // fallbackConfig is what a probe starts with when it rejects mc: the last
 // managed config it accepted, or else, as version 0, cfg with the database
-// mc assigns.
+// mc assigns. The local ttl_days may be shorter than the one the logs there
+// were kept with, so it only applies to new tables.
 func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config, uint64) {
 	if last := ag.LastApplied(); last.Version != 0 {
 		if eff, err := overlay(cfg, last); err == nil {
@@ -128,6 +129,7 @@ func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config
 	if err := yaml.Unmarshal([]byte(mc.YAML), &doc); err == nil && doc.ClickHouse.Database != "" {
 		cfg.ClickHouse.Database = doc.ClickHouse.Database
 	}
+	cfg.ClickHouse.KeepTTL = true
 	return cfg, 0
 }
 
@@ -190,7 +192,11 @@ func (m *managed) Apply(mc agent.ManagedConfig) ([]string, error) {
 			slog.Info("managed key applied", "key", k)
 		}
 	}
-	return diff(m.run, next), nil
+	run := m.run
+	if run.ClickHouse.KeepTTL {
+		run.ClickHouse.TTLDays = -1 // the tables may have any TTL until a restart sets it
+	}
+	return diff(run, next), nil
 }
 
 func (m *managed) ExportPCAP(ctx context.Context, dst io.Writer, q pcapstore.Query) error {

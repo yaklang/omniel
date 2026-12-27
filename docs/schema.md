@@ -75,6 +75,8 @@ without IP endpoints.
 sets each table's TTL to `TTLDays` (`clickhouse.ttl_days`): `MODIFY TTL`, or
 `REMOVE TTL` for 0. Existing parts only get their TTL recalculated
 (`materialize_ttl_recalculate_only`), and expired days drop as whole parts.
+A probe that starts without a usable managed config leaves the TTL of existing
+tables alone (see [manager.md](manager.md#configuration)).
 
 The sink retries a failed insert up to twice. The server may have stored the
 batch although the reply was lost, so every attempt carries the batch's

@@ -221,7 +221,7 @@ func TestRetriedInsertStoresRowsOnce(t *testing.T) {
 			if upgrade {
 				createFirstSchema(t, conn, db)
 			}
-			must(t, migrate(ctx, conn, db, 0))
+			must(t, migrate(ctx, conn, db, 0, false))
 
 			lost := &lostReplyConn{Conn: conn}
 			s := &Sink{cfg: Config{Database: db}, conn: lost, ctx: ctx}

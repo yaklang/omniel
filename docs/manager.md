@@ -59,7 +59,12 @@ another one fetches it and lays it over its local file and flags:
 - a document that fails to decode or validate is rejected as a whole; the
   probe keeps running and reports the error. If it restarts meanwhile, it
   starts with the last configuration it accepted, or without one with its
-  local configuration and the database assigned by the manager.
+  local configuration and the database assigned by the manager. In the
+  latter case existing tables keep their retention and the local
+  `clickhouse.ttl_days` only applies to tables created by that start, so no
+  stored logs expire early. The next start with an accepted configuration
+  sets `clickhouse.ttl_days` on every log table again; until then it is
+  reported as pending a restart.
 
 The `manager` section is always local. A probe that starts while the
 manager is unreachable uses the last configuration it fetched (cached in

@@ -30,8 +30,9 @@ type Config struct {
 	Database string   // [omniel]
 	Username string   // [default]
 	Password string
-	TTLDays  int // retention of every table; 0 keeps data forever
-	Cores    int // number of worker cores calling the sink [1]
+	TTLDays  int  // retention of every table; 0 keeps data forever
+	KeepTTL  bool // TTLDays only applies to tables New creates
+	Cores    int  // number of worker cores calling the sink [1]
 
 	BatchRows     int           // rows per table buffer before it is queued [50000]
 	FlushInterval time.Duration // longest a row waits in a core buffer [1s]
@@ -104,7 +105,7 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(ctx, conn, cfg.Database, cfg.TTLDays); err != nil {
+	if err := migrate(ctx, conn, cfg.Database, cfg.TTLDays, cfg.KeepTTL); err != nil {
 		conn.Close()
 		return nil, err
 	}
