@@ -261,6 +261,102 @@ func TestEveReaderResumeAfterRotations(t *testing.T) {
 	h.stop()
 }
 
+// The checkpoint's file can be gone after several rotations, and its inode
+// number taken by a newer file. Reading goes on with the oldest file rotated
+// since, not with older ones.
+func TestEveReaderResumeFileGone(t *testing.T) {
+	for name, edit := range map[string]func(h *eveHarness, pos map[string]any){
+		"deleted": func(*eveHarness, map[string]any) {},
+		"inode reused": func(h *eveHarness, pos map[string]any) {
+			fi, err := os.Stat(h.path)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			pos["inode"] = inode(fi)
+		},
+		"checkpoint without mod_time": func(_ *eveHarness, pos map[string]any) { delete(pos, "mod_time") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newEveHarness(t)
+			base := time.Now().Add(time.Hour)
+			h.write(h.path+".old", 0, eveLine(100))
+			if err := os.Chtimes(h.path+".old", base, base.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			h.append(eveLine(1))
+			h.start()
+			h.waitSIDs(1)
+			h.stop()
+
+			h.rotate(base)
+			h.append(eveLine(2))
+			h.rotate(base.Add(time.Minute))
+			h.append(eveLine(3))
+			if err := os.Rename(h.path+".1", h.path+".3"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(h.path + ".2"); err != nil {
+				t.Fatal(err)
+			}
+			h.append(eveLine(4))
+			h.editCheckpoint(func(pos map[string]any) { edit(h, pos) })
+			h.start()
+			h.waitSIDs(1, 2, 3, 4)
+			h.stop()
+		})
+	}
+}
+
+// The same when eve.json itself appears only after the start.
+func TestEveReaderResumeFileGoneBeforeLog(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	if err := os.Remove(h.path); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(2))
+	h.rotate(time.Now().Add(time.Hour))
+
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(3))
+	for range 2 {
+		if switched, err := r.follow(context.Background(), tail); err != nil || !switched {
+			t.Fatalf("switched %v, err %v", switched, err)
+		}
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2, 3)
+}
+
+// editCheckpoint changes the saved position of a stopped reader.
+func (h *eveHarness) editCheckpoint(edit func(pos map[string]any)) {
+	h.t.Helper()
+	path := filepath.Join(h.dir, "eve.pos")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var pos map[string]any
+	if err := json.Unmarshal(b, &pos); err != nil {
+		h.t.Fatal(err)
+	}
+	edit(pos)
+	if b, err = json.Marshal(pos); err != nil {
+		h.t.Fatal(err)
+	}
+	h.write(path, os.O_TRUNC, string(b))
+}
+
 // Two rotations between polls lose nothing either.
 func TestEveReaderFollowRotations(t *testing.T) {
 	h := newEveHarness(t)

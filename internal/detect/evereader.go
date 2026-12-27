@@ -30,10 +30,13 @@ const eveHeadSize = 256
 
 // evePosition is a read position. Head holds the first bytes read from the
 // file, up to eveHeadSize, and tells when the file was rewritten in place.
+// ModTime is when the file was last written, as of the last read; files rotated
+// later follow it.
 type evePosition struct {
-	Inode  uint64 `json:"inode"`
-	Offset int64  `json:"offset"`
-	Head   []byte `json:"head,omitempty"`
+	Inode   uint64    `json:"inode"`
+	Offset  int64     `json:"offset"`
+	Head    []byte    `json:"head,omitempty"`
+	ModTime time.Time `json:"mod_time,omitzero"`
 }
 
 type eveTail struct {
@@ -76,40 +79,53 @@ func (r *EveReader) Run(ctx context.Context) error {
 // resume continues from the checkpoint. If eve.json was rotated while we
 // were stopped, it opens the old file and follow moves on from there.
 func (r *EveReader) resume(t *eveTail) error {
-	var pos evePosition
 	if b, err := os.ReadFile(r.Checkpoint); err == nil {
-		_ = json.Unmarshal(b, &pos)
+		_ = json.Unmarshal(b, &t.pos)
 		t.saved = b
 	}
-	if pos.Inode != 0 {
-		paths, _ := filepath.Glob(r.Path + "*")
-		for _, p := range paths {
-			f, ino, err := openInode(p)
-			if err != nil {
-				continue
-			}
-			if ino != pos.Inode {
-				f.Close()
-				continue
-			}
-			t.open(f, pos)
-			return nil
+	if t.pos.Inode == 0 {
+		return r.reopen(t)
+	}
+	if fi, err := os.Stat(r.Checkpoint); err == nil && t.pos.ModTime.IsZero() {
+		// Checkpoint written before ModTime existed.
+		t.pos.ModTime = fi.ModTime()
+	}
+	paths, _ := filepath.Glob(r.Path + "*")
+	for _, p := range paths {
+		f, ino, err := openInode(p)
+		if err != nil {
+			continue
 		}
+		// A new file can have the inode number of a deleted one.
+		if ino != t.pos.Inode || !t.pos.in(f) {
+			f.Close()
+			continue
+		}
+		t.open(f, t.pos)
+		return nil
 	}
 	return r.reopen(t)
 }
 
-// reopen starts eve.json from the beginning. A missing file is not an error.
+// reopen starts the file after a position whose own file is gone: the oldest
+// one rotated since, or eve.json. Without a position it starts eve.json. A
+// missing eve.json is not an error.
 func (r *EveReader) reopen(t *eveTail) error {
 	t.close()
-	f, ino, err := openInode(r.Path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	files, err := r.newer(nil, t.pos.ModTime.Add(1))
+	if err != nil || len(files) == 0 {
 		return err
 	}
-	t.open(f, evePosition{Inode: ino})
+	next := files[0]
+	if t.pos.ModTime.IsZero() {
+		next = files[len(files)-1]
+	}
+	for _, f := range files {
+		if f != next {
+			f.Close()
+		}
+	}
+	t.open(next.File, evePosition{Inode: inode(next.info)})
 	return r.save(t)
 }
 
@@ -119,9 +135,8 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 	if t.f == nil {
 		return nil
 	}
-	if err := t.checkTruncated(); err != nil {
-		return err
-	}
+	t.checkTruncated()
+	start := t.pos.Offset
 	for ctx.Err() == nil {
 		line, err := t.br.ReadBytes('\n')
 		if err == io.EOF {
@@ -145,6 +160,11 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 			t.pos.Head = append(t.pos.Head, line[:min(n, len(line))]...)
 		}
 	}
+	if t.pos.Offset != start {
+		if fi, err := t.f.Stat(); err == nil {
+			t.pos.ModTime = fi.ModTime()
+		}
+	}
 	return r.save(t)
 }
 
@@ -158,13 +178,17 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if inode(fi) == t.pos.Inode {
-		return false, nil
-	}
 	if t.f == nil {
 		return true, r.reopen(t)
 	}
-	files, err := r.newer(t)
+	if inode(fi) == t.pos.Inode {
+		return false, nil
+	}
+	cur, err := t.f.Stat()
+	if err != nil {
+		return false, err
+	}
+	files, err := r.newer(cur, cur.ModTime())
 	if err != nil {
 		return false, err
 	}
@@ -191,13 +215,10 @@ type eveFile struct {
 	info fs.FileInfo
 }
 
-// newer opens the files that follow the current one: those rotated since,
-// oldest first, then eve.json. It returns none while eve.json is missing.
-func (r *EveReader) newer(t *eveTail) ([]eveFile, error) {
-	cur, err := t.f.Stat()
-	if err != nil {
-		return nil, err
-	}
+// newer opens the files that follow cur, which may be nil: the rotated ones
+// written at since or later, oldest first, then eve.json. It returns none
+// while eve.json is missing.
+func (r *EveReader) newer(cur fs.FileInfo, since time.Time) ([]eveFile, error) {
 	// Open eve.json before looking for rotated files, so that one rotated
 	// in between is not missed.
 	f, err := os.Open(r.Path)
@@ -226,7 +247,7 @@ func (r *EveReader) newer(t *eveTail) ([]eveFile, error) {
 			continue // if it is newer than last, the next call finds it
 		}
 		fi, err := os.Stat(p)
-		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cur.ModTime()) {
+		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(since) {
 			continue
 		}
 		old, err := os.Open(p)
@@ -277,11 +298,15 @@ func (t *eveTail) open(f *os.File, pos evePosition) {
 		n, _ := f.ReadAt(pos.Head, 0)
 		pos.Head = pos.Head[:n]
 	}
-	if fi, err := f.Stat(); err == nil && fi.Size() < pos.Offset {
+	fi, err := f.Stat()
+	if err == nil && fi.Size() < pos.Offset {
 		pos = evePosition{Inode: pos.Inode}
 	}
 	if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
 		pos = evePosition{Inode: pos.Inode}
+	}
+	if err == nil && pos.ModTime.IsZero() {
+		pos.ModTime = fi.ModTime()
 	}
 	t.f, t.pos = f, pos
 	if t.br == nil {
@@ -291,27 +316,21 @@ func (t *eveTail) open(f *os.File, pos evePosition) {
 	}
 }
 
-// checkTruncated rewinds when the file is shorter than the position or no
-// longer starts with the bytes read before, as after copy-truncate rotation.
-func (t *eveTail) checkTruncated() error {
-	fi, err := t.f.Stat()
-	if err != nil {
-		return err
+// in reports whether f still holds the position: it is not shorter and starts
+// with the bytes read before.
+func (p evePosition) in(f *os.File) bool {
+	fi, err := f.Stat()
+	head := make([]byte, len(p.Head))
+	n, _ := f.ReadAt(head, 0)
+	return err == nil && fi.Size() >= p.Offset && bytes.Equal(head[:n], p.Head)
+}
+
+// checkTruncated rewinds when the file no longer holds the position, as after
+// copy-truncate rotation.
+func (t *eveTail) checkTruncated() {
+	if !t.pos.in(t.f) {
+		t.open(t.f, evePosition{Inode: t.pos.Inode})
 	}
-	head := make([]byte, len(t.pos.Head))
-	n, err := t.f.ReadAt(head, 0)
-	if err != nil && err != io.EOF {
-		return err
-	}
-	if fi.Size() >= t.pos.Offset && bytes.Equal(head[:n], t.pos.Head) {
-		return nil
-	}
-	if _, err := t.f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	t.br.Reset(t.f)
-	t.pos = evePosition{Inode: t.pos.Inode}
-	return nil
 }
 
 func (t *eveTail) close() {
