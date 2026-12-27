@@ -43,7 +43,7 @@ func httpMessage(c *msg, message any) {
 			Method: own(get(line, "Method")), URI: own(get(line, "Path")), Version: own(get(line, "Version")),
 			Host: header(h, "Host"), UserAgent: header(h, "User-Agent"), Referrer: header(h, "Referer"),
 			ReqContentType: header(h, "Content-Type"),
-			ReqBodyLen:     uint64(len(str(get(req, "Body", "Octets")))),
+			ReqBodyLen:     bodyLen(get(req, "Body")),
 		})
 		return
 	}
@@ -66,8 +66,17 @@ func httpMessage(c *msg, message any) {
 	r.RespContentType = header(h, "Content-Type")
 	r.Server = header(h, "Server")
 	r.Location = header(h, "Location")
-	r.RespBodyLen = uint64(len(str(get(resp, "Body", "Octets"))))
+	r.RespBodyLen = bodyLen(get(resp, "Body"))
 	c.emit(r)
+}
+
+// bodyLen counts the body bytes; a chunked body has them per chunk.
+func bodyLen(body any) uint64 {
+	n := len(str(get(body, "Octets")))
+	for _, chunk := range list(get(body, "DataChunks")) {
+		n += len(str(get(chunk, "Octets")))
+	}
+	return uint64(n)
 }
 
 // A DNS response repeats the question, so it alone can fill a row.
