@@ -233,16 +233,17 @@ func TestMigrateExpireLockOnce(t *testing.T) {
 	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
 	m := &migrator{ctx, conn, db}
 	must(t, m.lock())
-	must(t, m.expireLock("1"))
-	must(t, m.expireLock("1")) // no lock at the moment
+	expireLock(t, m, "1")
+	expireLock(t, m, "1") // no lock at the moment
 	must(t, m.lock())
-	must(t, m.expireLock("1"))
+	expireLock(t, m, "1")
 	if held := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND name = ?", db, lockTable); len(held) != 1 {
 		t.Fatal("new lock removed")
 	}
 }
 
-// A start without pending migrations removes expired locks, but not a held one.
+// A start without pending migrations removes expired locks. While a lock is
+// held it leaves all of them, so that nobody moves the held one away.
 func TestMigrateDropsExpiredLocksWithoutPending(t *testing.T) {
 	addr := testAddr(t)
 	ctx := context.Background()
@@ -256,15 +257,16 @@ func TestMigrateDropsExpiredLocksWithoutPending(t *testing.T) {
 	must(t, migrate(ctx, conn, db, 7, false))
 	m := &migrator{ctx: ctx, conn: conn, db: db}
 	must(t, m.lock())
-	must(t, m.expireLock("1"))
+	expireLock(t, m, "1")
 	must(t, m.lock())
 
 	locks := func() []string {
-		return strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?)", db, lockTable)
+		return strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?) ORDER BY name", db, lockTable)
 	}
 	must(t, migrate(ctx, conn, db, 7, false))
-	if left := locks(); !reflect.DeepEqual(left, []string{lockTable}) {
-		t.Fatalf("locks %v, want only the held one", left)
+	expireLock(t, m, "1") // by an instance that saw the first lock expire
+	if left := locks(); !reflect.DeepEqual(left, []string{lockTable, lockTable + "_1"}) {
+		t.Fatalf("locks %v, want the held one and the one moved away", left)
 	}
 	lockExpiry = time.Second
 	time.Sleep(lockExpiry + 1100*time.Millisecond)
@@ -272,6 +274,61 @@ func TestMigrateDropsExpiredLocksWithoutPending(t *testing.T) {
 	if left := locks(); len(left) != 0 {
 		t.Fatalf("locks left behind: %v", left)
 	}
+}
+
+// hookConn calls before ahead of every statement.
+type hookConn struct {
+	driver.Conn
+	before func(stmt string)
+}
+
+func (c hookConn) Exec(ctx context.Context, stmt string, args ...any) error {
+	c.before(stmt)
+	return c.Conn.Exec(ctx, stmt, args...)
+}
+
+// A start without pending migrations that finds an expired lock leaves the
+// lock alone that another instance replaces it with in the meantime.
+func TestMigrateKeepsLockTakenOverWithoutPending(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	defer func(d time.Duration) { lockExpiry = d }(lockExpiry)
+	db := "omniel_test_migrate_lock_replaced"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	must(t, migrate(ctx, conn, db, 7, false))
+	other := &migrator{ctx: ctx, conn: conn, db: db}
+	must(t, other.lock())
+	lockExpiry = time.Second
+	time.Sleep(lockExpiry + 1100*time.Millisecond)
+
+	created := strs(t, conn, "SELECT toString(toUnixTimestamp(metadata_modification_time)) FROM system.tables WHERE database = ? AND name = ?", db, lockTable)[0]
+	replaced := false
+	hooked := hookConn{conn, func(stmt string) {
+		if replaced || !strings.Contains(stmt, lockTable) {
+			return
+		}
+		replaced = true
+		expireLock(t, other, created)
+		must(t, other.lock())
+	}}
+	must(t, migrate(ctx, hooked, db, 7, false))
+	if !replaced {
+		t.Fatal("expired lock not touched")
+	}
+	left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?) ORDER BY name", db, lockTable)
+	if !reflect.DeepEqual(left, []string{lockTable, lockTable + "_" + created}) {
+		t.Fatalf("locks %v, want the new one and the one moved away", left)
+	}
+}
+
+func expireLock(t *testing.T, m *migrator, created string) {
+	t.Helper()
+	_, err := m.expireLock(created)
+	must(t, err)
 }
 
 // Instances that find the same expired lock take it over one at a time.

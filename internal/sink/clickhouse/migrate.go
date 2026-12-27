@@ -87,7 +87,7 @@ func (m *migrator) runPending() error {
 		return err
 	}
 	if len(todo) == 0 {
-		if err := m.dropExpiredLocks(); err != nil {
+		if err := m.dropLeftLocks(); err != nil {
 			slog.Warn("expired clickhouse migration locks not removed", "database", m.db, "err", err)
 		}
 		return nil
@@ -136,7 +136,7 @@ func (m *migrator) lock() error {
 			return err
 		}
 		if created, ok := expired[lockTable]; ok {
-			if err := m.expireLock(created); err != nil {
+			if _, err := m.expireLock(created); err != nil {
 				return err
 			}
 		}
@@ -150,24 +150,44 @@ func (m *migrator) lock() error {
 
 // expireLock moves away the expired lock created at the given Unix time. Other
 // instances may have seen the same lock expire, and by now one of them may hold
-// a new one. All of them rename to the same name, which works only once.
-func (m *migrator) expireLock(created string) error {
-	err := m.exec("RENAME TABLE " + m.db + "." + lockTable + " TO " + m.db + "." + lockTable + "_" + created)
+// a new one. All of them rename to the same name, which works only once; moved
+// tells whether this call did it.
+func (m *migrator) expireLock(created string) (moved bool, err error) {
+	err = m.exec("RENAME TABLE " + m.db + "." + lockTable + " TO " + m.db + "." + lockTable + "_" + created)
 	if isCode(err, codeTableExists) || isCode(err, codeUnknownTable) {
-		return nil
+		return false, nil
 	}
 	if err == nil {
 		slog.Warn("clickhouse migration lock expired, removed it", "table", m.db+"."+lockTable)
 	}
-	return err
+	return err == nil, err
 }
 
-// dropExpiredLocks drops the locks moved away and an expired one still in
-// place. It runs once every migration is recorded: from then on an instance
-// that still moves a newer lock away finds nothing to migrate.
+// dropLeftLocks removes the locks an interrupted start left behind, without
+// holding the lock itself. While another instance holds it, the locks moved
+// away must stay: they keep expireLock from moving the held one. That instance
+// drops them.
+func (m *migrator) dropLeftLocks() error {
+	expired, err := m.pairs("SELECT name, if(metadata_modification_time < now() - ?, toString(toUnixTimestamp(metadata_modification_time)), '') FROM system.tables WHERE database = ? AND name = ?",
+		int(lockExpiry.Seconds()), m.db, lockTable)
+	if err != nil {
+		return err
+	}
+	if created, ok := expired[lockTable]; ok {
+		if created == "" {
+			return nil
+		}
+		if moved, err := m.expireLock(created); !moved {
+			return err
+		}
+	}
+	return m.dropExpiredLocks()
+}
+
+// dropExpiredLocks runs once every migration is recorded: from then on an
+// instance that still moves a newer lock away finds nothing to migrate.
 func (m *migrator) dropExpiredLocks() error {
-	old, err := m.pairs("SELECT name, engine FROM system.tables WHERE database = ? AND (startsWith(name, ?) OR name = ? AND metadata_modification_time < now() - ?)",
-		m.db, lockTable+"_", lockTable, int(lockExpiry.Seconds()))
+	old, err := m.pairs("SELECT name, engine FROM system.tables WHERE database = ? AND startsWith(name, ?)", m.db, lockTable+"_")
 	if err != nil {
 		return err
 	}
