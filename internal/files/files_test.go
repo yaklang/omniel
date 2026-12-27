@@ -275,6 +275,115 @@ func TestVaultEvictsOldest(t *testing.T) {
 	}
 }
 
+// A file that cannot be deleted stays indexed and counted.
+func TestVaultEvictRemoveFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	v, err := OpenVault(dir, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := func(i int) (string, []byte) {
+		b := bytes.Repeat([]byte{byte('a' + i)}, 10)
+		_, sha := hashes(b)
+		return sha, b
+	}
+	put := func(i int) (string, error) {
+		sha, b := content(i)
+		_, err := v.Put(sha, b)
+		return sha, err
+	}
+	lock := func(sha string) {
+		sub := filepath.Dir(v.path(sha))
+		if err := os.Chmod(sub, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(sub, 0o700) })
+	}
+	check := func(step string, files int, held ...string) {
+		t.Helper()
+		if n, used := v.Usage(); n != files || used != int64(10*files) {
+			t.Fatalf("%s: %d files, %d bytes", step, n, used)
+		}
+		for _, sha := range held {
+			f, err := v.Open(sha)
+			if err != nil {
+				t.Fatalf("%s: %v", step, err)
+			}
+			f.Close()
+		}
+	}
+
+	a, err := put(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock(a)
+	b, err := put(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The next oldest file makes room instead.
+	c, err := put(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("a locked", 2, a, c)
+	if v.Has(b) {
+		t.Fatal("b not evicted")
+	}
+
+	// Without room the new file is refused and leaves nothing behind.
+	lock(c)
+	d, err := put(3)
+	if err == nil {
+		t.Fatal("stored beyond the size limit")
+	}
+	check("all locked", 2, a, c)
+	if left, _ := os.ReadDir(filepath.Dir(v.path(d))); len(left) != 0 {
+		t.Fatalf("left on disk: %v", left)
+	}
+
+	// Reopening counts what it could not delete.
+	if v, err = OpenVault(dir, 15); err != nil {
+		t.Fatal(err)
+	}
+	check("reopened", 2, a, c)
+
+	// Once deletable, the files are evicted as usual.
+	os.Chmod(filepath.Dir(v.path(a)), 0o700)
+	os.Chmod(filepath.Dir(v.path(c)), 0o700)
+	if _, err := put(3); err != nil {
+		t.Fatal(err)
+	}
+	check("unlocked", 1, d)
+}
+
+// A file someone else deleted does not block eviction.
+func TestVaultEvictMissingFile(t *testing.T) {
+	v, err := OpenVault(t.TempDir(), 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, recent := []byte("0123456789"), []byte("abcdefghij")
+	_, oldSHA := hashes(old)
+	_, recentSHA := hashes(recent)
+	if _, err := v.Put(oldSHA, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(v.path(oldSHA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Put(recentSHA, recent); err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(recentSHA) {
+		t.Fatalf("%d files, %d bytes", n, used)
+	}
+}
+
 func TestVaultSymlinkedDir(t *testing.T) {
 	link := filepath.Join(t.TempDir(), "files")
 	if err := os.Symlink(t.TempDir(), link); err != nil {

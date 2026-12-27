@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,7 +70,9 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 	for _, f := range all {
 		v.add(f.hash, f.size)
 	}
-	v.evict()
+	if err := v.evict(0); err != nil {
+		slog.Warn("file vault over its size limit", "dir", dir, "err", err)
+	}
 	return v, nil
 }
 
@@ -83,15 +86,27 @@ func (v *Vault) add(hash string, size int64) {
 	v.used += size
 }
 
-// evict runs under mu, or before the vault is shared.
-func (v *Vault) evict() {
-	for v.used > v.maxBytes && len(v.order) > 0 {
+// evict deletes the oldest files until size more bytes fit. Files it cannot
+// delete stay stored; it fails when they leave too little room. It runs
+// under mu, or before the vault is shared.
+func (v *Vault) evict(size int64) error {
+	var kept []string
+	var failed error
+	for v.used+size > v.maxBytes && len(v.order) > 0 {
 		hash := v.order[0]
 		v.order = v.order[1:]
+		if err := os.Remove(v.path(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			kept, failed = append(kept, hash), err
+			continue
+		}
 		v.used -= v.sizes[hash]
 		delete(v.sizes, hash)
-		os.Remove(v.path(hash))
 	}
+	v.order = append(kept, v.order...)
+	if v.used+size > v.maxBytes {
+		return fmt.Errorf("files: no room in the vault: %w", failed)
+	}
+	return nil
 }
 
 // Put stores content as hash, which must be its SHA-256. It reports false
@@ -117,6 +132,11 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err == nil {
+		err = v.evict(int64(len(content)))
+	}
 	if err == nil {
 		err = os.Rename(tmp.Name(), v.path(hash))
 	}
@@ -124,10 +144,7 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 		os.Remove(tmp.Name())
 		return false, err
 	}
-	v.mu.Lock()
 	v.add(hash, int64(len(content)))
-	v.evict()
-	v.mu.Unlock()
 	return true, nil
 }
 
