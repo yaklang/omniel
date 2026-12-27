@@ -94,7 +94,7 @@ func newCSR(name string) (*ecdsa.PrivateKey, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: name}}, key)
+	csr, err := requestFor(name, key)
 	return key, csr, err
 }
 
@@ -128,6 +128,33 @@ func (id *identity) storeCA(ca *x509.Certificate) error {
 	return writeFile(id.path("ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
 }
 
+// enrollKeyFile holds the key of an unfinished enrollment. The manager
+// answers a repeated request only for the key it already signed.
+const enrollKeyFile = "enroll-key.pem"
+
+// enrollCSR is newCSR with a key that outlives failed attempts and restarts.
+func (id *identity) enrollCSR(name string) (*ecdsa.PrivateKey, []byte, error) {
+	if b, err := os.ReadFile(id.path(enrollKeyFile)); err == nil {
+		if key, err := parsePEMKey(b); err == nil {
+			csr, err := requestFor(name, key)
+			return key, csr, err
+		}
+	}
+	key, csr, err := newCSR(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, csr, writeFile(id.path(enrollKeyFile), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}))
+}
+
+func requestFor(name string, key *ecdsa.PrivateKey) ([]byte, error) {
+	return x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: name}}, key)
+}
+
 func writeFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
@@ -142,6 +169,14 @@ func parsePEMCert(b []byte) (*x509.Certificate, error) {
 		return nil, errors.New("no PEM certificate")
 	}
 	return x509.ParseCertificate(blk.Bytes)
+}
+
+func parsePEMKey(b []byte) (*ecdsa.PrivateKey, error) {
+	blk, _ := pem.Decode(b)
+	if blk == nil {
+		return nil, errors.New("no PEM key")
+	}
+	return x509.ParseECPrivateKey(blk.Bytes)
 }
 
 // verifyPinned accepts a server whose chain contains the CA with the given

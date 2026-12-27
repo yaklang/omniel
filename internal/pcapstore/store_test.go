@@ -438,6 +438,7 @@ func TestWriteFailureRotates(t *testing.T) {
 	must(t, s.WritePacket(0, info(0, len(d)), eth, d))
 	must(t, s.WritePacket(0, info(window, len(d)), eth, d))
 	w := s.cores[0]
+	healthy := w.file
 	w.file = brokenFile{w.file, func() error { return syscall.EIO }}
 	failed := 0
 	for i := range int64(600) {
@@ -452,4 +453,66 @@ func TestWriteFailureRotates(t *testing.T) {
 		t.Fatalf("%d packets failed, %d blocks", failed, len(s.blocks))
 	}
 	exported(t, s, Query{Tuple: &flow, EndNs: window + 1}, 0, window, window+1)
+	w.file = healthy // Close seals the block again
+}
+
+// Close retries the blocks that failed to seal when they were rotated out.
+func TestCloseSealsRotatedBlocks(t *testing.T) {
+	const window = int64(time.Second)
+	for _, recovers := range []bool{true, false} {
+		cfg := Config{t.TempDir(), 1, time.Second, 1 << 20, 16 << 20}
+		s, err := Open(cfg)
+		must(t, err)
+		d := frame(64, false)
+		must(t, s.WritePacket(0, info(0, len(d)), eth, d))
+		w := s.cores[0]
+		fail := error(syscall.EIO)
+		w.file = brokenFile{w.file, func() error { return fail }}
+		if err := s.WritePacket(0, info(window, len(d)), eth, d); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("got %v, want %v", err, syscall.EIO)
+		}
+		must(t, s.WritePacket(0, info(window+1, len(d)), eth, d))
+		if !recovers {
+			if err := s.Close(); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("close = %v, want %v", err, syscall.EIO)
+			}
+			must(t, w.remove())
+			continue
+		}
+		fail = nil
+		must(t, s.Close())
+		exported(t, openStore(t, cfg), Query{Tuple: &flow}, 0, window+1)
+	}
+}
+
+// A block whose file was closed with an error has its packets and index on
+// disk, so sealing it again succeeds.
+func TestCloseAfterFileCloseFailure(t *testing.T) {
+	cfg := Config{t.TempDir(), 1, time.Second, 1 << 20, 16 << 20}
+	s, err := Open(cfg)
+	must(t, err)
+	d := frame(64, false)
+	must(t, s.WritePacket(0, info(0, len(d)), eth, d))
+	w := s.cores[0]
+	w.file = &closeFailure{blockFile: w.file}
+	if err := s.WritePacket(0, info(int64(time.Second), len(d)), eth, d); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("got %v, want %v", err, syscall.EIO)
+	}
+	must(t, s.Close())
+	exported(t, openStore(t, cfg), Query{Tuple: &flow}, 0)
+}
+
+// closeFailure closes the file but reports an error the first time.
+type closeFailure struct {
+	blockFile
+	closed bool
+}
+
+func (f *closeFailure) Close() error {
+	err := f.blockFile.Close()
+	if !f.closed {
+		f.closed = true
+		return syscall.EIO
+	}
+	return err
 }

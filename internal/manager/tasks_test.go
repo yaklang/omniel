@@ -1,0 +1,250 @@
+package manager
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yaklang/omniel/internal/agent"
+	"github.com/yaklang/omniel/internal/pcapstore"
+)
+
+// stalledNode sends a few bytes of an export once started, then nothing until
+// released.
+type stalledNode struct {
+	fakeNode
+	asked   chan struct{}
+	start   chan struct{}
+	release chan struct{}
+}
+
+func (n *stalledNode) ExportPCAP(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+	close(n.asked)
+	<-n.start
+	if _, err := io.WriteString(dst, "pcap"); err != nil {
+		return err
+	}
+	<-n.release
+	return nil
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// deadlineWriter counts the read deadlines a handler sets.
+type deadlineWriter struct {
+	http.ResponseWriter
+	set *atomic.Int32
+}
+
+func (w deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w deadlineWriter) SetReadDeadline(d time.Time) error {
+	w.set.Add(1)
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(d)
+}
+
+// upload is a finished task result request.
+type upload struct {
+	proto     string
+	deadlines int32
+	released  <-chan struct{} // closed once its HTTP/1.1 connection is idle or closed
+}
+
+type connKey struct{}
+
+// startUploads runs probe p1 with node against a new manager and reports each
+// task result request.
+func startUploads(t *testing.T, http2 bool, node agent.Node) (*Manager, chan upload) {
+	t.Helper()
+	m, err := New(Config{StateDir: t.TempDir(), EnrollToken: testToken, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := m.AgentHandler()
+	uploads := make(chan upload, 1)
+	var busy sync.Map // connection of an upload -> its released channel
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, agent.PathTasks+"/") {
+			h.ServeHTTP(w, r)
+			return
+		}
+		released := make(chan struct{})
+		busy.Store(r.Context().Value(connKey{}), released)
+		var set atomic.Int32
+		h.ServeHTTP(deadlineWriter{w, &set}, r)
+		uploads <- upload{r.Proto, set.Load(), released}
+	}))
+	srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		return context.WithValue(ctx, connKey{}, c)
+	}
+	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state != http.StateIdle && state != http.StateClosed {
+			return
+		}
+		if released, ok := busy.LoadAndDelete(c); ok {
+			close(released.(chan struct{}))
+		}
+	}
+	if srv.TLS, err = m.AgentTLS(); err != nil {
+		t.Fatal(err)
+	}
+	srv.EnableHTTP2 = http2
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ag, err := newAgent(t, srv.URL, "p1", testToken, m.CAFingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := ag.Bootstrap(ctx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { ag.Run(ctx, node); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	eventually(t, "heartbeat", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.online(m.live["p1"])
+	})
+	return m, uploads
+}
+
+// An export that ends early ends on both sides while the probe's upload
+// stalls, and leaves no connection behind that waits for the rest.
+func TestExportEndsDuringStalledUpload(t *testing.T) {
+	errWrite := errors.New("client gone")
+	for _, tc := range []struct {
+		name  string
+		early bool // cancel before the upload starts
+		write error
+		want  error
+	}{
+		{name: "canceled", want: context.Canceled},
+		{name: "canceled before the upload", early: true, want: context.Canceled},
+		{name: "write error", write: errWrite, want: errWrite},
+	} {
+		for proto, http2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2.0": true} {
+			t.Run(tc.name+" "+proto, func(t *testing.T) {
+				node := &stalledNode{asked: make(chan struct{}), start: make(chan struct{}), release: make(chan struct{})}
+				m, uploads := startUploads(t, http2, node)
+				defer close(node.release)
+
+				ctx, stop := context.WithCancel(context.Background())
+				defer stop()
+				wrote := make(chan struct{}, 1)
+				result := make(chan error, 1)
+				go func() {
+					result <- m.ExportFrom(ctx, "p1", writerFunc(func(p []byte) (int, error) {
+						wrote <- struct{}{}
+						return len(p), tc.write
+					}), pcapstore.Query{CommunityID: "1:x"})
+				}()
+				wait := time.After(10 * time.Second)
+				receive := func(what string, c <-chan struct{}) {
+					t.Helper()
+					select {
+					case <-c:
+					case <-wait:
+						t.Fatalf("no %s", what)
+					}
+				}
+				receive("task", node.asked)
+				if !tc.early {
+					close(node.start)
+					receive("upload", wrote)
+				}
+				if tc.write == nil {
+					stop()
+				}
+				select {
+				case err := <-result:
+					if !errors.Is(err, tc.want) {
+						t.Errorf("export = %v, want %v", err, tc.want)
+					}
+				case <-wait:
+					t.Fatal("export still running")
+				}
+				if tc.early {
+					close(node.start)
+				}
+				select {
+				case u := <-uploads:
+					if u.proto != proto {
+						t.Errorf("upload used %s", u.proto)
+					}
+					if !http2 { // HTTP/2 shares the connection with the task poll
+						receive("release of the upload's connection", u.released)
+					}
+				case <-wait:
+					t.Fatal("upload request still running")
+				}
+				m.mu.Lock()
+				left := len(m.tasks)
+				m.mu.Unlock()
+				if left != 0 {
+					t.Errorf("%d tasks left", left)
+				}
+			})
+		}
+	}
+}
+
+// An upload that was read to its end is not aborted.
+func TestExportCompleteKeepsConnection(t *testing.T) {
+	node := &fakeNode{pcap: []byte("pcap")}
+	m, uploads := startUploads(t, false, node)
+	for i := range 40 {
+		if i == 20 {
+			node.mu.Lock()
+			node.err = pcapstore.ErrEvicted
+			node.mu.Unlock()
+		}
+		err := m.ExportFrom(context.Background(), "p1", io.Discard, pcapstore.Query{CommunityID: "1:x"})
+		if i < 20 && err != nil || i >= 20 && !errors.Is(err, pcapstore.ErrEvicted) {
+			t.Fatalf("export %d = %v", i, err)
+		}
+		if u := <-uploads; u.deadlines != 0 {
+			t.Fatalf("export %d: complete upload aborted", i)
+		}
+	}
+}
+
+// The exporter can return before the handler starts to wait for it.
+func TestTaskResultAfterExporterReturned(t *testing.T) {
+	m := &Manager{tasks: map[string]*task{}}
+	for range 50 {
+		gone := make(chan struct{})
+		tk := &task{probe: "p1", result: make(chan taskResult), gone: gone}
+		m.tasks["1"] = tk
+		r := httptest.NewRequest(http.MethodPost, agent.PathTasks+"/1", nil)
+		r.SetPathValue("id", "1")
+		var set atomic.Int32
+		handled := make(chan struct{})
+		go func() {
+			m.handleTaskResult(deadlineWriter{httptest.NewRecorder(), &set}, r, "p1")
+			close(handled)
+		}()
+		time.Sleep(time.Millisecond) // the handler blocks on result
+		res := <-tk.result
+		res.done <- true
+		close(res.done)
+		close(gone)
+		<-handled
+		if set.Load() != 0 {
+			t.Fatal("complete upload aborted")
+		}
+	}
+}

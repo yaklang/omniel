@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -22,18 +23,18 @@ const (
 
 // task is a PCAP retrieval waiting for its probe. The probe's upload is
 // handed to the waiting exporter through result; gone closes when the
-// exporter stops waiting.
+// request is canceled or the exporter returns.
 type task struct {
 	agent.Task
 	probe  string
 	result chan taskResult
-	gone   chan struct{}
+	gone   <-chan struct{}
 }
 
 type taskResult struct {
 	class string    // agent.HeaderError, empty on success
 	body  io.Reader // PCAP stream, or the error message
-	done  chan struct{}
+	done  chan bool // whether body was read to its end; closed when the exporter returns
 }
 
 var _ api.PCAPExporter = (*Manager)(nil)
@@ -63,8 +64,9 @@ func (m *Manager) Export(ctx context.Context, dst io.Writer, q pcapstore.Query) 
 
 // ExportFrom asks probe for q's packets and copies them to dst.
 func (m *Manager) ExportFrom(ctx context.Context, probe string, dst io.Writer, q pcapstore.Query) error {
-	t := &task{Task: agent.Task{ID: newID(), PCAP: q}, probe: probe, result: make(chan taskResult), gone: make(chan struct{})}
-	defer close(t.gone)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	t := &task{Task: agent.Task{ID: newID(), PCAP: q}, probe: probe, result: make(chan taskResult), gone: ctx.Done()}
 	m.mu.Lock()
 	lp := m.live[probe]
 	if !m.online(lp) {
@@ -93,12 +95,21 @@ func (m *Manager) ExportFrom(ctx context.Context, probe string, dst io.Writer, q
 	case <-time.After(taskStartMax):
 		return fmt.Errorf("probe %s did not answer the PCAP request", probe)
 	}
-	defer close(res.done)
+	complete := false
+	defer func() { res.done <- complete; close(res.done) }()
 	if res.class != "" {
-		msg, _ := io.ReadAll(io.LimitReader(res.body, 4096))
+		msg, err := io.ReadAll(io.LimitReader(res.body, 4096))
+		complete = err == nil && len(msg) < 4096
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return classError(res.class, string(msg))
 	}
 	_, err := io.Copy(dst, res.body)
+	complete = err == nil
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return err
 }
 
@@ -146,21 +157,42 @@ func (m *Manager) handleTaskResult(w http.ResponseWriter, r *http.Request, name 
 	t := m.tasks[r.PathValue("id")]
 	m.mu.Unlock()
 	if t == nil || t.probe != name {
+		abortUpload(w, name)
 		writeError(w, http.StatusNotFound, "unknown task")
 		return
 	}
-	res := taskResult{class: r.Header.Get(agent.HeaderError), body: r.Body, done: make(chan struct{})}
+	res := taskResult{class: r.Header.Get(agent.HeaderError), body: r.Body, done: make(chan bool, 1)}
 	select {
 	case t.result <- res:
 	case <-t.gone:
+		abortUpload(w, name)
 		writeError(w, http.StatusGone, "requester gone")
 		return
 	}
+	complete := false
 	select {
-	case <-res.done:
+	case complete = <-res.done:
 	case <-r.Context().Done():
+	case <-t.gone:
+		select {
+		case complete = <-res.done: // sent before gone closes when the exporter returns
+		default:
+		}
+	}
+	if !complete {
+		abortUpload(w, name)
+		<-res.done
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// abortUpload fails pending and later reads of the request body. The exporter
+// may be waiting for a stalled upload, and so would net/http, which drains an
+// unread HTTP/1.1 body before it sends the response.
+func abortUpload(w http.ResponseWriter, probe string) {
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now()); err != nil {
+		slog.Warn("aborting a PCAP upload", "probe", probe, "err", err)
+	}
 }
 
 // LiveSnapshot sums the latest heartbeats of the online probes, so the
