@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // protocols maps shark protocol names to their mapping functions.
@@ -80,7 +82,7 @@ func bodyLen(body any) uint64 {
 }
 
 // A DNS response repeats the question, so it alone can fill a row.
-func mapDNS(c *msg) { c.visit(func(f map[string]any) { dnsMessage(c, f) }) }
+func mapDNS(c *msg) { pipeline.VisitDNS(c.e, func(f map[string]any) { dnsMessage(c, f) }) }
 
 func dnsMessage(c *msg, f map[string]any) {
 	if !boolean(f["Response"]) {

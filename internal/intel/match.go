@@ -48,17 +48,19 @@ func (g *Engine) WriteEvent(_ int, e *shark.Event) error {
 				m.tls(x, e.Session)
 			}
 		}
-	case "dns", "http":
+	case "dns":
+		pipeline.VisitDNS(e, func(fields map[string]any) {
+			for _, f := range g.feeds {
+				if x := f.current.Load(); x != nil {
+					m.dns(x, fields)
+				}
+			}
+		})
+	case "http":
 		// Visit synchronously. Only the JSON evidence outlives the visit.
 		e.VisitFields(func(fields map[string]any) error {
 			for _, f := range g.feeds {
-				x := f.current.Load()
-				if x == nil {
-					continue
-				}
-				if e.Protocol == "dns" {
-					m.dns(x, fields)
-				} else {
+				if x := f.current.Load(); x != nil {
 					m.http(x, fields)
 				}
 			}

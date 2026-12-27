@@ -258,6 +258,25 @@ func TestDNSTunnel(t *testing.T) {
 	expect(t, "small txt", run(txt("hello")), 0, "")
 }
 
+// The DNS rules read messages over TCP as they do over UDP.
+func TestDNSTunnelOverTCP(t *testing.T) {
+	frame := func(flags, counts, body string) string {
+		m := "\x00\x01" + flags + counts + "\x00\x00\x00\x00" + body
+		return string([]byte{byte(len(m) >> 8), byte(len(m))}) + m
+	}
+	label := strings.Repeat("a", dnsMaxLabel+1)
+	question := "\x33" + label + "\x04test\x00\x00\x10\x00\x01"
+	text := strings.Repeat("b", dnsMaxTXT+1)
+	short := "\x01a\x04test\x00\x00\x10\x00\x01"
+	answer := "\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x3c\x00\xca\xc9" + text
+	expect(t, "long label", run(sessionEvents(t, 53, msg{0, frame("\x01\x00", "\x00\x01\x00\x00", question)})...),
+		9100001, "query="+label+".test")
+	expect(t, "large txt", run(sessionEvents(t, 53,
+		msg{0, frame("\x01\x00", "\x00\x01\x00\x00", short)},
+		msg{1, frame("\x81\x80", "\x00\x01\x00\x01", short+answer)})...),
+		9100002, "name=a.test txt_bytes=201")
+}
+
 func TestTLSOddPort(t *testing.T) {
 	hello := func(dst string) *shark.Event {
 		return &shark.Event{Protocol: "tls", Transport: "tcp", Source: "10.0.0.1:50000", Destination: dst,

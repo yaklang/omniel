@@ -163,7 +163,7 @@ differ per parser; every number goes through one conversion (`num`).
 | table | columns ← shark |
 | --- | --- |
 | http | method/uri/version ← `F.Message.HTTP Request.FirstLine`; host, user_agent, referrer, *_content_type, server, location ← `Headers` lines; *_body_len ← len(`Body.Octets`), chunked: sum over `Body.DataChunks[].Octets`; status ← `HTTP Response.FirstLine`; paired by `TransactionID`/`ResponseTo` |
-| dns | `F.ID/Flags/Opcode/RCODE/Truncated/Questions[0]/Answers[]` (value: Address, Target, ..., TXT `Text` strings joined, CAA `Value`); paired by `TransactionID`/`ResponseTo` |
+| dns | `F.` (over TCP `S.DNS`) `ID/Flags/Opcode/RCODE/Truncated/Questions[0]/Answers[]` (value: Address, Target, ..., TXT `Text` strings joined, CAA `Value`); paired by `TransactionID`/`ResponseTo` |
 | tls | sni, version, cipher, negotiated alpn, certificate (leaf of `Handshake Messages[].Certificates`), `JA3/JA4/JA3S` ← `S.`; client_version ← first field of `S.JA3 String` |
 | ssh | `S.Identification` by direction, `S.Kex Algorithm/Host Key Algorithm/Encryption */MAC */Host Key Fingerprint`; closes on `S.Encrypted` |
 | smb | `S.Packet Name/Operation/Response/Status Name/Message ID/Session ID/Tree ID/Resource/File Name/FileId`, compound → `Command Names`/`Compound Operations` |

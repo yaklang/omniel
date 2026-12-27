@@ -261,6 +261,102 @@ func TestEveReaderResumeAfterRotations(t *testing.T) {
 	h.stop()
 }
 
+// The checkpoint's file can be gone after several rotations, and its inode
+// number taken by a newer file. Reading goes on with the oldest file rotated
+// since, not with older ones.
+func TestEveReaderResumeFileGone(t *testing.T) {
+	for name, edit := range map[string]func(h *eveHarness, pos map[string]any){
+		"deleted": func(*eveHarness, map[string]any) {},
+		"inode reused": func(h *eveHarness, pos map[string]any) {
+			fi, err := os.Stat(h.path)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			pos["inode"] = inode(fi)
+		},
+		"checkpoint without mod_time": func(_ *eveHarness, pos map[string]any) { delete(pos, "mod_time") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newEveHarness(t)
+			base := time.Now().Add(time.Hour)
+			h.write(h.path+".old", 0, eveLine(100))
+			if err := os.Chtimes(h.path+".old", base, base.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			h.append(eveLine(1))
+			h.start()
+			h.waitSIDs(1)
+			h.stop()
+
+			h.rotate(base)
+			h.append(eveLine(2))
+			h.rotate(base.Add(time.Minute))
+			h.append(eveLine(3))
+			if err := os.Rename(h.path+".1", h.path+".3"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(h.path + ".2"); err != nil {
+				t.Fatal(err)
+			}
+			h.append(eveLine(4))
+			h.editCheckpoint(func(pos map[string]any) { edit(h, pos) })
+			h.start()
+			h.waitSIDs(1, 2, 3, 4)
+			h.stop()
+		})
+	}
+}
+
+// The same when eve.json itself appears only after the start.
+func TestEveReaderResumeFileGoneBeforeLog(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	if err := os.Remove(h.path); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(2))
+	h.rotate(time.Now().Add(time.Hour))
+
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(3))
+	for range 2 {
+		if switched, err := r.follow(context.Background(), tail); err != nil || !switched {
+			t.Fatalf("switched %v, err %v", switched, err)
+		}
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2, 3)
+}
+
+// editCheckpoint changes the saved position of a stopped reader.
+func (h *eveHarness) editCheckpoint(edit func(pos map[string]any)) {
+	h.t.Helper()
+	path := filepath.Join(h.dir, "eve.pos")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var pos map[string]any
+	if err := json.Unmarshal(b, &pos); err != nil {
+		h.t.Fatal(err)
+	}
+	edit(pos)
+	if b, err = json.Marshal(pos); err != nil {
+		h.t.Fatal(err)
+	}
+	h.write(path, os.O_TRUNC, string(b))
+}
+
 // Two rotations between polls lose nothing either.
 func TestEveReaderFollowRotations(t *testing.T) {
 	h := newEveHarness(t)
@@ -381,6 +477,277 @@ func TestEveReaderRewrittenPastOffset(t *testing.T) {
 	h.stop()
 }
 
+// copyTruncate rotates eve.json to a copy last written at the given time and
+// empties it.
+func (h *eveHarness) copyTruncate(to string, at time.Time) {
+	h.t.Helper()
+	b, err := os.ReadFile(h.path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.write(to, os.O_TRUNC, string(b))
+	if err := os.Chtimes(to, at, at); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Truncate(h.path, 0); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// Lines that copy-truncate rotation moved to the copy before they were read
+// come from there, whether the reader was stopped or running.
+func TestEveReaderCopyTruncateUnread(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.write(h.path+".part", 0, eveLine(1)) // an incomplete copy
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(h.path+".part", past, past); err != nil {
+		t.Fatal(err)
+	}
+	h.copyTruncate(h.path+".1", past.Add(time.Minute))
+	h.append(eveLine(3))
+	h.start()
+	h.waitSIDs(1, 2, 3)
+	h.stop()
+
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(4))
+	h.copyTruncate(h.path+".2", past.Add(2*time.Minute))
+	h.append(eveLine(5) + eveLine(6))
+	for range 2 {
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2, 3, 4, 5, 6)
+}
+
+// Lines read between the copy and the truncation are not in the copy, and
+// nothing is read twice.
+func TestEveReaderCopyTruncateRead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.write(h.path+".1", 0, eveLine(1))
+	h.append(eveLine(2))
+	h.start()
+	h.waitSIDs(1, 2)
+	h.stop()
+	h.write(h.path, os.O_TRUNC, eveLine(3))
+	h.start()
+	h.waitSIDs(1, 2, 3)
+	h.stop()
+}
+
+// A checkpoint at the start of eve.json does not hide the copy.
+func TestEveReaderCopyTruncateNothingRead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	h.start()
+	h.waitOffset(0)
+	h.stop()
+	h.append(eveLine(1))
+	h.copyTruncate(h.path+".1", time.Now().Add(time.Hour))
+	h.append(eveLine(2))
+	h.start()
+	h.waitSIDs(1, 2)
+	h.stop()
+}
+
+// The same while running: the copy is found although no byte of eve.json was
+// read before the truncation, both at the first start and after a rotation.
+func TestEveReaderCopyTruncateNothingReadRunning(t *testing.T) {
+	h := newEveHarness(t)
+	h.write(h.path+".old", 0, eveLine(100)) // from before the first start
+	h.append("")
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	poll := func() {
+		t.Helper()
+		for switched := true; switched; {
+			if err := r.drain(context.Background(), tail); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if switched, err = r.follow(context.Background(), tail); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	poll()
+	h.append(eveLine(1))
+	h.copyTruncate(h.path+".1", time.Now())
+	h.append(eveLine(2))
+	poll()
+	h.waitSIDs(1, 2)
+
+	// Two rotations between polls, after eve.json was found empty.
+	h.append(eveLine(3))
+	h.copyTruncate(h.path+".2", time.Now())
+	poll()
+	h.append(eveLine(4))
+	h.copyTruncate(h.path+".3", time.Now())
+	h.append(eveLine(5))
+	h.copyTruncate(h.path+".4", time.Now().Add(time.Second))
+	h.append(eveLine(6))
+	poll()
+	h.waitSIDs(1, 2, 3, 4, 5, 6)
+}
+
+// A copy still being written is left alone: its lines come from eve.json, and
+// from the copy only after the truncation.
+func TestEveReaderCopyInProgress(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	r := &EveReader{Path: h.path, Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(1) + eveLine(2))
+	h.write(h.path+".1", 0, eveLine(1))
+	if err := r.drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	h.waitSIDs(1, 2)
+	h.append(eveLine(3))
+	h.copyTruncate(h.path+".1", time.Now())
+	h.append(eveLine(4))
+	for range 2 {
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2, 3, 4)
+}
+
+// Files written within one tick of the file system clock have equal
+// modification times. None is skipped, and those read are not read again while
+// the new eve.json is empty, even if a late line makes them newer.
+func TestEveReaderEqualModTimes(t *testing.T) {
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	t.Run("file gone", func(t *testing.T) {
+		h := newEveHarness(t)
+		h.append(eveLine(1))
+		if err := os.Chtimes(h.path, at, at); err != nil {
+			t.Fatal(err)
+		}
+		h.start()
+		h.waitSIDs(1)
+		h.stop()
+		h.rotate(at)
+		h.append(eveLine(2))
+		h.rotate(at)
+		if err := os.Remove(h.path + ".2"); err != nil {
+			t.Fatal(err)
+		}
+		h.append(eveLine(3))
+		h.start()
+		h.waitSIDs(1, 2, 3)
+		h.stop()
+	})
+	t.Run("nothing read", func(t *testing.T) {
+		h := newEveHarness(t)
+		h.append("")
+		if err := os.Chtimes(h.path, at, at); err != nil {
+			t.Fatal(err)
+		}
+		h.start()
+		h.waitOffset(0)
+		h.stop()
+		h.append(eveLine(1))
+		h.copyTruncate(h.path+".1", at)
+		h.append(eveLine(2))
+		h.start()
+		h.waitSIDs(1, 2)
+		h.stop()
+	})
+	t.Run("already read", func(t *testing.T) {
+		h := newEveHarness(t)
+		h.append(eveLine(1))
+		h.start()
+		h.waitSIDs(1)
+		h.stop()
+		h.rotate(at)
+		h.append(eveLine(2))
+		h.rotate(at)
+		h.append("")
+		if err := os.Chtimes(h.path, at, at); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			h.start()
+			h.waitSIDs(1, 2)
+			h.waitOffset(0)
+			time.Sleep(20 * time.Millisecond) // several polls
+			h.stop()
+			h.write(h.path+".1", os.O_APPEND, "{}\n")
+		}
+		h.append(eveLine(3))
+		h.start()
+		h.waitSIDs(1, 2, 3)
+		h.stop()
+	})
+}
+
+// Rotations at the pace of the real clock, without setting any times.
+func TestEveReaderRotationsRealClock(t *testing.T) {
+	rename := func(h *eveHarness, from, to string) {
+		h.t.Helper()
+		if err := os.Rename(h.path+from, h.path+to); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	t.Run("file gone", func(t *testing.T) {
+		h := newEveHarness(t)
+		h.append(eveLine(1))
+		h.start()
+		h.waitSIDs(1)
+		h.stop()
+		rename(h, "", ".2")
+		h.append(eveLine(2))
+		rename(h, "", ".1")
+		h.append(eveLine(3))
+		if err := os.Remove(h.path + ".2"); err != nil {
+			t.Fatal(err)
+		}
+		h.start()
+		h.waitSIDs(1, 2, 3)
+		h.stop()
+	})
+	t.Run("nothing read", func(t *testing.T) {
+		h := newEveHarness(t)
+		h.append("")
+		h.start()
+		h.waitOffset(0)
+		h.append(eveLine(1))
+		h.write(h.path+".1", 0, eveLine(1))
+		h.write(h.path, os.O_TRUNC, eveLine(2))
+		// The running reader may deliver line 1 before the truncation.
+		h.waitSIDs(1, 2)
+		h.stop()
+	})
+}
+
 type sinkFunc func(*Alert) error
 
 func (f sinkFunc) WriteAlert(a *Alert) error { return f(a) }
@@ -432,13 +799,17 @@ func TestEveReaderResumeShorterWithoutHead(t *testing.T) {
 	for _, before := range []string{"", eveLine(2)} {
 		h := newEveHarness(t)
 		h.append(before)
-		f, ino, err := openInode(h.path)
+		f, err := os.Open(h.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := f.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
 		tail := &eveTail{}
 		defer tail.close()
-		tail.open(f, evePosition{Inode: ino, Offset: int64(2 * len(eveLine(1)))})
+		tail.open(f, evePosition{Inode: inode(fi), Offset: int64(2 * len(eveLine(1)))})
 		h.write(h.path, os.O_TRUNC, eveLine(2)+eveLine(3)+eveLine(4))
 		if err := (&EveReader{Path: h.path, Sink: h.sink}).drain(context.Background(), tail); err != nil {
 			t.Fatal(err)
