@@ -259,7 +259,6 @@ func TestLocalReloadComparesContent(t *testing.T) {
 	}
 }
 
-// Text lines have no length limit of their own.
 // Neither loading nor checking a local file holds it in memory.
 func TestLocalFileMemory(t *testing.T) {
 	const size = 16 << 20
@@ -284,6 +283,7 @@ func TestLocalFileMemory(t *testing.T) {
 	}
 }
 
+// Text lines have no length limit of their own.
 func TestTextLongLines(t *testing.T) {
 	long := strings.Repeat("a", 70<<10)
 	s := Source{Name: "test", Format: "text"}
