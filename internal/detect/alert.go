@@ -41,6 +41,10 @@ type Alert struct {
 	AppProto    string `json:"app_proto,omitempty"`
 	Action      string `json:"action,omitempty"` // Suricata alert action
 	Detail      string `json:"detail,omitempty"` // rule evidence or anomaly layer and code
+	// XFF is the last X-Forwarded-For address of the HTTP request,
+	// empty when it has none. A reverse proxy writes its client there; a
+	// client that is not behind a proxy can write anything.
+	XFF string `json:"forwarded_for,omitempty"`
 	// Encapsulation is that of the event or flow (see package pipeline),
 	// empty when not known. Notifications do not carry it.
 	Encapsulation string `json:"-"`

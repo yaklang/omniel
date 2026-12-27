@@ -58,6 +58,7 @@ export interface Alert {
   app_proto?: string;
   action?: string;
   detail?: string;
+  forwarded_for?: string;
 }
 
 export interface FlowDetail {

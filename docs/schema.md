@@ -176,7 +176,7 @@ differ per parser; every number goes through one conversion (`num`).
 | dnp3 | `S.Source/Destination/Control/Application Control/Function/Role/In Reply To/IIN1/IIN2` |
 | s7comm | `S.COTP Type/ROSCTR/Function/PDU Reference/Error Class/Error Code` |
 | iec104 | apci ← `S.Format`; `S.TypeID/COT`, common address ← `S.ASDU.Common Address` |
-| alerts | `detect.Alert` through `Sink.WriteAlert`; endpoints are `::` when the alert has none |
+| alerts | `detect.Alert` through `Sink.WriteAlert`; endpoints are `::` when the alert has none. `forwarded_for` is the last `X-Forwarded-For` address of an HTTP request, for Suricata alerts only: trust it when the packet came from your own reverse proxy |
 | quic | opens on the client Initial carrying the complete ClientHello (`S.JA4` set): `S.Version/SNI/Offered ALPN/JA3/JA4`, dcid/scid ← hex `S.DCID/SCID`; closes on the server Initial: `S.JA3S`, answered |
 | dhcp | `S.Packet Name/Xid/Hostname/Vendor Class/Client Identifier (hex)/Client IP/Requested IP/Offered IP (assigned_ip)/Server Identifier/Relay IP/Lease Seconds/Domain`, client_mac ← `S.CHADDR`; unset addresses are `::` |
 | local_names | mdns and llmnr ← `S.DNS`, nbns ← `S`: `ID`/`Transaction ID`, `Opcode/Response/RCODE`, `Questions[0].Name/Type`; names/answers/answer_types/ttls ← every record of Answers, Authority and Additional except OPT (value: as in dns, NetBIOS `Addresses[0].Address`); NetBIOS names as `NAME<xx>` with `Suffix` |
