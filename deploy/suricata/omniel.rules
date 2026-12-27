@@ -1,0 +1,14 @@
+# Gaps in the ET Open rules, for Suricata 8. SIDs 9200001-9200099.
+
+# Time-based SQL injection. ET Open covers WAITFOR DELAY and BENCHMARK, not SLEEP and pg_sleep.
+alert http any any -> $HOME_NET any (msg:"OMNIEL Time-based SQL injection attempt in URI"; flow:established,to_server; http.uri; content:"sleep("; nocase; fast_pattern; pcre:"/(?:\b(?:and|or|select|when|then)\b[^&]{0,200}|\bif\([^&]{0,200},\s*|(?:\|\||'\s*[+\-*])\s*(?:pg_)?)(?<!\.)sleep\(\s*[\d.]/i"; classtype:web-application-attack; sid:9200001; rev:1;)
+alert http any any -> $HOME_NET any (msg:"OMNIEL Time-based SQL injection attempt in request body"; flow:established,to_server; http.request_body; content:"sleep"; nocase; fast_pattern; pcre:"/(?:(?:\b|%[\da-f]{2})(?:and|or|select|when|then)(?:\s|\+|%20|%28|\()[^&]{0,200}|(?:\b|%[\da-f]{2})if(?:\(|%28)[^&]{0,200}(?:,|%2c)(?:\s|\+|%20)*|(?:\|\||%7c%7c)(?:\s|\+|%20)*(?:pg_)?)(?<!\.)sleep(?:\(|%28)\s*[\d.]/i"; classtype:web-application-attack; sid:9200002; rev:1;)
+
+# Exposed files: a request alone is routine internet noise and stays low; the server handing the file out is what matters.
+alert http any any -> $HOME_NET any (msg:"OMNIEL Request for a Git repository over HTTP"; flow:established,to_server; http.uri; content:"/.git/"; fast_pattern; pcre:"/\/\.git\/(?:config|HEAD|index)$/"; flowbits:set,omniel.git; classtype:attempted-recon; priority:3; sid:9200003; rev:1;)
+alert http $HOME_NET any -> any any (msg:"OMNIEL Git repository exposed over HTTP"; flow:established,to_client; flowbits:isset,omniel.git; http.stat_code; content:"200"; file.data; pcre:"/^(?:\s*\[core\]|ref: refs\/|DIRC)/"; classtype:successful-recon-limited; priority:1; sid:9200004; rev:1;)
+alert http any any -> $HOME_NET any (msg:"OMNIEL Request for an environment file over HTTP"; flow:established,to_server; http.uri; content:"/.env"; fast_pattern; pcre:"/\/\.env(?:\.[a-z]+)?$/"; flowbits:set,omniel.env; flowbits:noalert; sid:9200005; rev:1;)
+alert http $HOME_NET any -> any any (msg:"OMNIEL Environment file exposed over HTTP"; flow:established,to_client; flowbits:isset,omniel.env; http.stat_code; content:"200"; file.data; content:"="; pcre:"/^(?:\s*#[^\n]*\n|\s*\n)*\s*(?:export )?[A-Z][A-Z0-9_]*\s*=/"; classtype:successful-recon-limited; priority:1; sid:9200006; rev:1;)
+
+# The tunnelled packet is inspected on its own. Without this the outer datagram matches UDP rules as well and one attack is reported several times.
+pass udp any any -> any $VXLAN_PORTS (msg:"OMNIEL VXLAN outer packet"; sid:9200010; rev:1;)

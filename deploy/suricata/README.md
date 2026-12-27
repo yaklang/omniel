@@ -12,7 +12,8 @@ Omniel's `capture.fanout_id` on the same interface (default 28525).
 ```sh
 envsubst '${OMNIEL_IFACE} ${OMNIEL_SURICATA_THREADS} ${OMNIEL_SURICATA_CLUSTER_ID} ${OMNIEL_HOME_NET}' \
   < suricata.yaml.tmpl > /etc/suricata/suricata.yaml
-suricata-update --disable-conf disable.conf
+cp omniel.rules /etc/suricata/
+suricata-update --disable-conf disable.conf --modify-conf modify.conf
 suricata -c /etc/suricata/suricata.yaml --af-packet -D
 ```
 
@@ -21,9 +22,24 @@ With Docker (tested with `jasonish/suricata` 8.0.9):
 ```sh
 docker run -d --name omniel-suricata --net host --cap-add NET_ADMIN --cap-add NET_RAW \
   -v /etc/suricata/suricata.yaml:/etc/suricata/suricata.yaml:ro \
+  -v /etc/suricata/omniel.rules:/etc/suricata/omniel.rules:ro \
   -v /var/lib/suricata:/var/lib/suricata -v /var/log/suricata:/var/log/suricata \
   jasonish/suricata:latest -c /etc/suricata/suricata.yaml --af-packet
 ```
 
 Replaying a capture needs an explicit log directory:
 `suricata -c suricata.yaml -l /var/log/suricata -r capture.pcap -k none`.
+
+## Rules
+
+- `omniel.rules`: gaps in the ET Open rules (time-based SQL injection with
+  `SLEEP`/`pg_sleep`, `.git` and `.env` files actually handed out) and the
+  pass rule for the outer packets of VXLAN tunnels. SIDs 9200001-9200099.
+- `modify.conf`: lowers hint rules (`ET INFO`) to low severity and limits the
+  "suspicious inbound" database rules to outside addresses.
+- `disable.conf`: rules that fire on ordinary internal traffic.
+
+VXLAN is decoded on ports 4789 and 8472, so traffic between Kubernetes nodes
+running Flannel is inspected as the pods' own connections. Add other ports to
+`VXLAN_PORTS`. `HTTP_PORTS` only matters to old rules written for `tcp`; add
+the ports your web servers listen on.
