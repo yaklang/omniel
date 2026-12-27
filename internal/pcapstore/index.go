@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"slices"
 
@@ -48,7 +49,8 @@ func (b *block) save(entries []uint64) error {
 	return err
 }
 
-func restore(path string, limit int64) (*block, error) {
+// A block may exceed blockBytes if it was written with a larger setting.
+func restore(path string, blockBytes int64) (*block, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -68,7 +70,7 @@ func restore(path string, limit int64) (*block, error) {
 	b := &block{path: path, link: r.LinkType()}
 	idx, err := os.Open(path + ".idx")
 	if os.IsNotExist(err) {
-		return b, b.rebuild(r, limit)
+		return b, b.rebuild(r, blockBytes)
 	}
 	if err != nil {
 		return nil, err
@@ -78,21 +80,24 @@ func restore(path string, limit int64) (*block, error) {
 	if err != nil {
 		return nil, err
 	}
-	if stat.Size()+info.Size() > limit || (stat.Size()-indexHeader)%entrySize != 0 {
-		return nil, errors.New("invalid index or block too large for configured capacity")
+	size := info.Size() + stat.Size()
+	if size > math.MaxUint32 || (stat.Size()-indexHeader)%entrySize != 0 {
+		return nil, errors.New("invalid index or block too large")
 	}
 	var bounds [2]int64
 	if err = binary.Read(idx, le, &bounds); err != nil {
 		return nil, err
 	}
 	b.start, b.end = bounds[0], bounds[1]
+	b.excess = max(0, size-blockBytes)
 	return b, nil
 }
 
 // After an interrupted write only complete records can be retained.
-func (b *block) rebuild(r *pcapgo.Reader, limit int64) error {
+func (b *block) rebuild(r *pcapgo.Reader, blockBytes int64) error {
 	var entries []uint64
 	offset := int64(fileHeader)
+	size := offset + indexHeader
 	for {
 		data, ci, err := r.ZeroCopyReadPacketData()
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -111,10 +116,12 @@ func (b *block) rebuild(r *pcapgo.Reader, limit int64) error {
 		b.end = max(b.end, ci.Timestamp.UnixNano())
 		entries = addEntry(entries, b.link, data, uint32(offset))
 		offset += recordHeader + int64(len(data))
-		if offset+indexHeader+int64(len(entries))*entrySize > limit {
-			return errors.New("block exceeds configured capacity")
+		size = offset + indexHeader + int64(len(entries))*entrySize
+		if size > math.MaxUint32 {
+			return errors.New("block too large")
 		}
 	}
+	b.excess = max(0, size-blockBytes)
 	return b.save(entries)
 }
 
