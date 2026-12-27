@@ -67,7 +67,7 @@ type managed struct {
 
 // joinManager enrolls with the manager if one is configured and returns
 // the configuration to start with: the managed overlay on top of cfg, or
-// cfg itself when the overlay is unusable.
+// fallbackConfig when the overlay is unusable.
 func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if cfg.Manager.URL == "" {
 		return nil, cfg, nil
@@ -88,20 +88,47 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		return m, cfg, nil
 	}
 	eff, err := overlay(cfg, mc)
-	if err == nil && eff.Log != cfg.Log {
-		var log *slog.Logger
-		if log, err = newLogger(eff.Log); err == nil {
-			slog.SetDefault(log)
+	version := mc.Version
+	if err != nil {
+		eff, version = fallbackConfig(ag, cfg, mc)
+	}
+	if eff.Log != cfg.Log {
+		log, err := newLogger(eff.Log)
+		if err != nil {
+			return nil, cfg, err
 		}
+		slog.SetDefault(log)
 	}
 	ag.Applied(mc, nil, err)
 	if err != nil {
-		slog.Error("managed config rejected, starting with the local config", "version", mc.Version, "err", err)
-		return m, cfg, nil
+		slog.Error("managed config rejected, starting with an earlier one or the local config",
+			"version", mc.Version, "using", version, "database", eff.ClickHouse.Database, "err", err)
+	} else {
+		slog.Info("managed config loaded", "probe", ag.Name(), "version", mc.Version)
 	}
-	slog.Info("managed config loaded", "probe", ag.Name(), "version", mc.Version)
 	m.run = eff
 	return m, eff, nil
+}
+
+// fallbackConfig is what a probe starts with when it rejects mc: the last
+// managed config it accepted, or else, as version 0, cfg with the database
+// mc assigns.
+func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config, uint64) {
+	if last := ag.LastApplied(); last.Version != 0 {
+		if eff, err := overlay(cfg, last); err == nil {
+			ag.Applied(last, nil, nil)
+			return eff, last.Version
+		}
+	}
+	var doc struct {
+		ClickHouse struct {
+			Database string `yaml:"database"`
+		} `yaml:"clickhouse"`
+	}
+	if err := yaml.Unmarshal([]byte(mc.YAML), &doc); err == nil && doc.ClickHouse.Database != "" {
+		cfg.ClickHouse.Database = doc.ClickHouse.Database
+	}
+	return cfg, 0
 }
 
 // overlay decodes the managed YAML over base, like the file over defaults.

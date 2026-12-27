@@ -112,15 +112,33 @@ func (a *Agent) Bootstrap(ctx context.Context) (ManagedConfig, error) {
 			return mc, nil
 		}
 	}
-	var cached ManagedConfig
-	if b, rerr := os.ReadFile(a.id.path("config.json")); rerr == nil {
-		json.Unmarshal(b, &cached)
+	return a.readConfig("config.json"), err
+}
+
+// LastApplied returns the last managed configuration that applied without
+// an error, also before a restart. Version 0 means none did.
+func (a *Agent) LastApplied() ManagedConfig { return a.readConfig("applied.json") }
+
+func (a *Agent) readConfig(file string) ManagedConfig {
+	var mc ManagedConfig
+	if b, err := os.ReadFile(a.id.path(file)); err == nil {
+		json.Unmarshal(b, &mc)
 	}
-	return cached, err
+	return mc
+}
+
+func (a *Agent) writeConfig(file string, mc ManagedConfig) {
+	b, _ := json.Marshal(mc)
+	if err := writeFile(a.id.path(file), b); err != nil {
+		slog.Warn("caching managed config", "err", err)
+	}
 }
 
 // Applied records the outcome of applying cfg, reported in heartbeats.
 func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
+	if err == nil {
+		a.writeConfig("applied.json", cfg)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.tried = cfg.Version
@@ -205,10 +223,7 @@ func (a *Agent) fetchConfig(ctx context.Context) (ManagedConfig, error) {
 	if err := a.call(ctx, http.MethodGet, PathConfig, nil, &mc); err != nil {
 		return mc, err
 	}
-	b, _ := json.Marshal(mc)
-	if err := writeFile(a.id.path("config.json"), b); err != nil {
-		slog.Warn("caching managed config", "err", err)
-	}
+	a.writeConfig("config.json", mc)
 	return mc, nil
 }
 

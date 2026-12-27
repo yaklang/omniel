@@ -1,12 +1,20 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yaklang/omniel/internal/agent"
+	"github.com/yaklang/omniel/internal/manager"
+	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
 func TestManagedOverlay(t *testing.T) {
@@ -92,4 +100,89 @@ func TestRejectedConfigKeepsRules(t *testing.T) {
 	if err == nil || !n.rules.on.Load() || !m.run.Detect.Rules {
 		t.Fatalf("rules after rejection: %v, %v", n.rules.on.Load(), err)
 	}
+}
+
+// idleNode only answers heartbeats.
+type idleNode struct{}
+
+func (idleNode) Status(context.Context) agent.Heartbeat                       { return agent.Heartbeat{} }
+func (idleNode) Apply(agent.ManagedConfig) ([]string, error)                  { return nil, nil }
+func (idleNode) ExportPCAP(context.Context, io.Writer, pcapstore.Query) error { return nil }
+
+// A probe that restarts while its managed config is rejected starts with
+// the last one it accepted, or at least with its assigned database.
+func TestRestartWithRejectedManagedConfig(t *testing.T) {
+	const token = "0123456789abcdef-token"
+	m, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := m.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(m.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	defer srv.Close()
+	admin := http.NewServeMux()
+	m.RegisterAdmin(admin)
+	save := func(doc string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"yaml": doc})
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatal(rec.Body)
+		}
+	}
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	base.Manager = agent.Config{URL: srv.URL, Name: "p1", Token: token, CASHA256: m.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+	start := func(bpf string) *managed {
+		t.Helper()
+		mgr, cfg, err := joinManager(context.Background(), base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ClickHouse.Database != "omniel_probe_p1" || cfg.Capture.BPF != bpf || cfg.ClickHouse.TTLDays != 30 {
+			t.Fatalf("started with database %q, bpf %q, ttl_days %d", cfg.ClickHouse.Database, cfg.Capture.BPF, cfg.ClickHouse.TTLDays)
+		}
+		if !reflect.DeepEqual(mgr.run, cfg) {
+			t.Error("the running config is not the one started with")
+		}
+		return mgr
+	}
+
+	save("clickhouse: {ttl_days: -1}") // version 2, nothing accepted before
+	start("")
+	save("capture: {bpf: tcp}") // version 3
+	start("tcp")
+	save("capture: {bpf: udp}\nclickhouse: {ttl_days: -1}") // version 4
+	mgr := start("tcp")
+
+	// The heartbeat names the version in effect and the rejected one.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { mgr.agent.Run(ctx, idleNode{}); close(done) }()
+	stop := func() { cancel(); <-done }
+	defer stop()
+	var v manager.ProbeView
+	for deadline := time.Now().Add(5 * time.Second); v.Heartbeat == nil && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/fleet/probes/p1", nil))
+		json.Unmarshal(rec.Body.Bytes(), &v)
+	}
+	if v.Heartbeat == nil {
+		t.Fatal("no heartbeat")
+	}
+	if c := v.Heartbeat.Config; c.Version != 3 || !strings.HasPrefix(c.Error, "version 4: ") {
+		t.Errorf("reported config %+v", c)
+	}
+
+	// Without the manager the outcome is the same.
+	stop()
+	srv.Close()
+	start("tcp")
 }

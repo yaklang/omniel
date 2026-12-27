@@ -168,7 +168,7 @@ auth:
 #   # OMNIEL_ENROLL_TOKEN, and the CA fingerprint omniel-manager prints.
 #   token: ""
 #   ca_sha256: ""
-#   state_dir: /var/lib/omniel/agent   # key, certificate, cached config
+#   state_dir: /var/lib/omniel/agent   # key, certificate, cached configs
 #   heartbeat: 10s
 
 assets:
