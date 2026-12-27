@@ -13,7 +13,9 @@
 vars:
   address-groups:
     HOME_NET: "${OMNIEL_HOME_NET}"
-    EXTERNAL_NET: "!$HOME_NET"
+    # Attacks reach servers from internal addresses too: a reverse proxy in
+    # front of them, or a compromised neighbour.
+    EXTERNAL_NET: "any"
     HTTP_SERVERS: "$HOME_NET"
     SMTP_SERVERS: "$HOME_NET"
     SQL_SERVERS: "$HOME_NET"
@@ -37,7 +39,7 @@ vars:
     FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
     FTP_PORTS: 21
     GENEVE_PORTS: 6081
-    VXLAN_PORTS: 4789
+    VXLAN_PORTS: "[4789, 8472]"  # 8472: Linux default, used by Flannel
     TEREDO_PORTS: 3544
     SIP_PORTS: "[5060, 5061]"
 
@@ -45,6 +47,7 @@ default-log-dir: /var/log/suricata/
 default-rule-path: /var/lib/suricata/rules
 rule-files:
   - suricata.rules
+  - /etc/suricata/omniel.rules
 classification-file: /etc/suricata/classification.config
 reference-config-file: /etc/suricata/reference.config
 threshold-file: /etc/suricata/threshold.config
@@ -111,6 +114,11 @@ stream:
   reassembly:
     memcap: 4gb
     depth: 1mb
+
+decoder:
+  vxlan:
+    enabled: true
+    ports: $VXLAN_PORTS
 
 app-layer:
   protocols:
