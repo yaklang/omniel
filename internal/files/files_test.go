@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -59,50 +60,104 @@ func (s *sinks) signatures() []uint64 {
 // sniffed as application/x-dosexec.
 var pe = append([]byte("MZ\x90\x00\x03\x00\x00\x00"), bytes.Repeat([]byte("omniel"), 300)...)
 
-// replayDownload feeds one HTTP GET of /tool.exe from server to client
-// through the production worker.
-func replayDownload(t *testing.T, r *Recorder, client, server net.IP) {
+// replay feeds synthetic TCP connections through the production worker.
+type replay struct {
+	t  *testing.T
+	w  *capture.Worker
+	ts time.Time
+}
+
+func newReplay(t *testing.T, r *Recorder) *replay {
 	t.Helper()
 	opts := append([]shark.CaptureOption{pcaputil.WithCaptureReplayClock()}, r.CaptureOptions()...)
 	w, err := capture.NewWorker(0, capture.Options{Shark: opts})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := time.Unix(1800000000, 0)
+	return &replay{t: t, w: w, ts: time.Unix(1800000000, 0)}
+}
+
+func (r *replay) close() {
+	r.t.Helper()
+	if err := r.w.Close(); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// connect opens a connection and returns its sender. Payloads are split
+// into segments; the flags "FA" close one side.
+func (r *replay) connect(client, server net.IP, clientPort, serverPort layers.TCPPort) func(fromClient bool, flags string, payload []byte) {
 	seq := map[bool]uint32{true: 1000, false: 5000}
-	send := func(fromClient bool, flags string, payload []byte) {
-		t.Helper()
+	segment := func(fromClient bool, flags string, payload []byte) {
+		r.t.Helper()
 		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: client, DstIP: server}
-		tcp := &layers.TCP{SrcPort: 41000, DstPort: 80, Seq: seq[fromClient], Ack: seq[!fromClient], Window: 65535,
+		tcp := &layers.TCP{SrcPort: clientPort, DstPort: serverPort, Seq: seq[fromClient], Ack: seq[!fromClient], Window: 65535,
 			SYN: flags == "S" || flags == "SA", ACK: flags != "S", PSH: len(payload) > 0, FIN: flags == "FA"}
 		if !fromClient {
 			ip.SrcIP, ip.DstIP = server, client
-			tcp.SrcPort, tcp.DstPort = 80, 41000
+			tcp.SrcPort, tcp.DstPort = serverPort, clientPort
 		}
 		tcp.SetNetworkLayerForChecksum(ip)
 		buf := gopacket.NewSerializeBuffer()
 		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(payload)); err != nil {
-			t.Fatal(err)
+			r.t.Fatal(err)
 		}
 		wire := buf.Bytes()
-		w.Feed(wire, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
-		ts = ts.Add(time.Millisecond)
+		r.w.Feed(wire, gopacket.CaptureInfo{Timestamp: r.ts, CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+		r.ts = r.ts.Add(time.Millisecond)
 		seq[fromClient] += uint32(len(payload))
 		if tcp.SYN || tcp.FIN {
 			seq[fromClient]++
 		}
 	}
-	send(true, "S", nil)
-	send(false, "SA", nil)
-	send(true, "A", nil)
+	segment(true, "S", nil)
+	segment(false, "SA", nil)
+	segment(true, "A", nil)
+	return func(fromClient bool, flags string, payload []byte) {
+		r.t.Helper()
+		const mss = 60000
+		for len(payload) > mss {
+			segment(fromClient, flags, payload[:mss])
+			payload = payload[mss:]
+		}
+		segment(fromClient, flags, payload)
+	}
+}
+
+// http feeds one GET of /tool.exe from server to client.
+func (r *replay) http(client, server net.IP, body []byte) {
+	r.t.Helper()
+	send := r.connect(client, server, 41000, 80)
 	send(true, "PA", []byte("GET /dl/tool.exe HTTP/1.1\r\nHost: files.example\r\n\r\n"))
-	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", len(pe))
-	send(false, "PA", append([]byte(resp), pe...))
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", len(body))
+	send(false, "PA", append([]byte(resp), body...))
 	send(true, "FA", nil)
 	send(false, "FA", nil)
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+}
+
+// ftp feeds one passive RETR of tool.exe from server to client.
+func (r *replay) ftp(client, server net.IP, body []byte) {
+	r.t.Helper()
+	control := r.connect(client, server, 42000, 21)
+	control(false, "PA", []byte("220 FTP server ready\r\n"))
+	control(true, "PA", []byte("PASV\r\n"))
+	s := server.To4()
+	control(false, "PA", fmt.Appendf(nil, "227 Entering Passive Mode (%d,%d,%d,%d,200,1)\r\n", s[0], s[1], s[2], s[3]))
+	control(true, "PA", []byte("RETR tool.exe\r\n"))
+	data := r.connect(client, server, 42001, 200<<8+1)
+	control(false, "PA", []byte("150 opening\r\n"))
+	data(false, "PA", body)
+	data(false, "FA", nil)
+	data(true, "FA", nil)
+	control(false, "PA", []byte("226 done\r\n"))
+}
+
+// replayDownload feeds one HTTP GET of /tool.exe from server to client.
+func replayDownload(t *testing.T, r *Recorder, client, server net.IP) {
+	t.Helper()
+	p := newReplay(t, r)
+	p.http(client, server, pe)
+	p.close()
 }
 
 func hashes(b []byte) (string, string) {
@@ -181,6 +236,53 @@ func TestRecorderStoresAndAlerts(t *testing.T) {
 	}
 	if st := r.Stats(); st.Files != 2 || st.Stored != 1 || st.Duplicates != 1 || st.Alerts != 6 {
 		t.Errorf("stats %+v", st)
+	}
+}
+
+// Files up to MaxFileSize are stored whatever carries them, larger ones are
+// recorded without content.
+func TestRecorderMaxFileSize(t *testing.T) {
+	const mib = 1 << 20
+	for _, c := range []struct {
+		name  string
+		limit int64
+		size  int
+		feed  func(p *replay, client, server net.IP, body []byte)
+		want  string
+	}{
+		{"http at the default limit", 16 * mib, 16 * mib, (*replay).http, StorageStored},
+		{"http above the default limit", 16 * mib, 16*mib + 1, (*replay).http, StorageTooLarge},
+		{"http below a raised limit", 32 * mib, 17 * mib, (*replay).http, StorageStored},
+		{"http at the largest message", 128 * mib, 63 * mib, (*replay).http, StorageStored},
+		{"ftp above a low limit", mib, 2 * mib, (*replay).ftp, StorageTooLarge},
+		{"ftp below a raised limit", 32 * mib, 17 * mib, (*replay).ftp, StorageStored},
+		{"ftp at the largest file", 128 * mib, 64 * mib, (*replay).ftp, StorageStored},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &sinks{}
+			v, err := OpenVault(t.TempDir(), 256*mib)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := NewRecorder(Options{Rows: s, Vault: v, Policy: Policy{MaxFileSize: c.limit}})
+			p := newReplay(t, r)
+			body := make([]byte, c.size)
+			c.feed(p, lan, internet, body)
+			p.close()
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.rows) != 1 {
+				t.Fatalf("%d rows", len(s.rows))
+			}
+			_, sha := hashes(body)
+			if row := s.rows[0]; row.Storage != c.want || !row.Complete || row.Size != int64(c.size) || row.SHA256 != sha {
+				t.Fatalf("got %+v, want %s", *row, c.want)
+			}
+			if v.Has(sha) != (c.want == StorageStored) {
+				t.Fatalf("content stored: %v", v.Has(sha))
+			}
+		})
 	}
 }
 
@@ -272,6 +374,166 @@ func TestVaultEvictsOldest(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, keys[1][:2], ".tmp-x")); !os.IsNotExist(err) {
 		t.Error("temporary file left")
+	}
+}
+
+// A file that cannot be deleted stays indexed and counted.
+func TestVaultEvictRemoveFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	v, err := OpenVault(dir, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := func(i int) (string, []byte) {
+		b := bytes.Repeat([]byte{byte('a' + i)}, 10)
+		_, sha := hashes(b)
+		return sha, b
+	}
+	put := func(i int) (string, error) {
+		sha, b := content(i)
+		_, err := v.Put(sha, b)
+		return sha, err
+	}
+	lock := func(sha string) {
+		sub := filepath.Dir(v.path(sha))
+		if err := os.Chmod(sub, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(sub, 0o700) })
+	}
+	check := func(step string, files int, held ...string) {
+		t.Helper()
+		if n, used := v.Usage(); n != files || used != int64(10*files) {
+			t.Fatalf("%s: %d files, %d bytes", step, n, used)
+		}
+		for _, sha := range held {
+			f, err := v.Open(sha)
+			if err != nil {
+				t.Fatalf("%s: %v", step, err)
+			}
+			f.Close()
+		}
+	}
+
+	a, err := put(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock(a)
+	b, err := put(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The next oldest file makes room instead.
+	c, err := put(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("a locked", 2, a, c)
+	if v.Has(b) {
+		t.Fatal("b not evicted")
+	}
+
+	// Without room the new file is refused and leaves nothing behind.
+	lock(c)
+	d, err := put(3)
+	if err == nil {
+		t.Fatal("stored beyond the size limit")
+	}
+	check("all locked", 2, a, c)
+	if left, _ := os.ReadDir(filepath.Dir(v.path(d))); len(left) != 0 {
+		t.Fatalf("left on disk: %v", left)
+	}
+
+	// Reopening counts what it could not delete.
+	if v, err = OpenVault(dir, 15); err != nil {
+		t.Fatal(err)
+	}
+	check("reopened", 2, a, c)
+
+	// Once deletable, the files are evicted as usual.
+	os.Chmod(filepath.Dir(v.path(a)), 0o700)
+	os.Chmod(filepath.Dir(v.path(c)), 0o700)
+	if _, err := put(3); err != nil {
+		t.Fatal(err)
+	}
+	check("unlocked", 1, d)
+}
+
+// A file someone else deleted does not block eviction.
+func TestVaultEvictMissingFile(t *testing.T) {
+	v, err := OpenVault(t.TempDir(), 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, recent := []byte("0123456789"), []byte("abcdefghij")
+	_, oldSHA := hashes(old)
+	_, recentSHA := hashes(recent)
+	if _, err := v.Put(oldSHA, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(v.path(oldSHA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Put(recentSHA, recent); err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(recentSHA) {
+		t.Fatalf("%d files, %d bytes", n, used)
+	}
+}
+
+// Making room must not copy the index, which can hold very many files.
+func TestVaultEvictKeepsIndexInPlace(t *testing.T) {
+	const files, puts = 100_000, 100
+	for _, tc := range []struct {
+		name     string
+		maxBytes int64
+		stuck    bool
+	}{
+		{"room left", files + puts, false},
+		{"full", files, false},
+		{"full, oldest cannot be deleted", files, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := OpenVault(t.TempDir(), tc.maxBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Only the index matters: files missing on disk count as deleted.
+			hash := func(i int) string { return fmt.Sprintf("%064x", i) }
+			for i := range files {
+				v.add(hash(i), 1)
+			}
+			if tc.stuck {
+				// A directory that is not empty cannot be removed.
+				if err := os.MkdirAll(filepath.Join(v.path(hash(0)), "x"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for i := range puts {
+				if err := v.evict(1); err != nil {
+					t.Fatal(err)
+				}
+				v.add(hash(files+i), 1)
+			}
+			runtime.ReadMemStats(&after)
+			// One copy of the index takes 1.6 MB; growing it may need a few.
+			if n := after.TotalAlloc - before.TotalAlloc; n > 16<<20 {
+				t.Fatalf("%d bytes allocated for %d files", n, puts)
+			}
+			if v.Has(hash(0)) != (tc.stuck || tc.maxBytes > files) {
+				t.Fatal("wrong file evicted")
+			}
+			if n, used := v.Usage(); used != min(tc.maxBytes, files+puts) || n != int(used) || len(v.order) != n {
+				t.Fatalf("%d files, %d bytes, %d in order", n, used, len(v.order))
+			}
+		})
 	}
 }
 

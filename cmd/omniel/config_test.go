@@ -55,10 +55,17 @@ func TestParseArgsRejects(t *testing.T) {
 		{"-i", "eth1", "-pcap-max", "10XB"},
 		{"-i", "eth1", "-config", debug}, // debug endpoints off loopback
 		{"-i", "eth1", "-ttl-days", "-1"},
+		{"-i", "eth1", "-ttl-days", "10001"},
 	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("%q: no error", args)
 		}
+	}
+}
+
+func TestParseArgsLongestRetention(t *testing.T) {
+	if _, err := parseArgs([]string{"-i", "eth1", "-ttl-days", "10000"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
