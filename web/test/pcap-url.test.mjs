@@ -8,12 +8,22 @@ const range = (...args) => {
 };
 
 test('the time range covers the first and last packet despite rounding', () => {
-  for (let i = 0n; i < 2000n; i++) {
-    const ns = 1766770000123456789n + i * 1000003n;
-    const parsed = JSON.parse(String(ns)); // as in an API response
-    const [start, end] = range(parsed, parsed).map(BigInt);
-    assert.ok(start <= ns && ns <= end, `${ns} is outside ${start}..${end}`);
-    assert.ok(end - start <= 1024n, `${start}..${end} is too wide`);
+  // Powers of two are where the rounding step of a number doubles.
+  for (const base of [2n ** 53n, 2n ** 60n, 1766770000123456789n, 2n ** 61n, 2n ** 62n]) {
+    const step = BigInt(Math.ceil(Number(base) * Number.EPSILON));
+    for (let i = -2000n; i < 2000n; i++) {
+      const ns = base + i * 7n;
+      const parsed = JSON.parse(String(ns)); // as in an API response
+      const [start, end] = range(parsed, parsed).map(BigInt);
+      assert.ok(start <= ns && ns <= end, `${ns} is outside ${start}..${end}`);
+      assert.ok(end - start <= 6n * step, `${start}..${end} is too wide`);
+    }
+  }
+});
+
+test('times that are exact stay unchanged', () => {
+  for (const ns of [1, 100, 255, 256, Number.MAX_SAFE_INTEGER]) {
+    assert.deepEqual(range(ns, ns), [String(ns), String(ns)]);
   }
 });
 
