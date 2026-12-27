@@ -120,13 +120,15 @@ func dnsHeader(r *DNS, f map[string]any) {
 	}
 }
 
+// dnsValue is the main value of a record: the property value of CAA, the
+// joined character-strings of TXT.
 func dnsValue(rr any) string {
-	for _, k := range []string{"Address", "Target", "Exchange", "MNAME", "Text"} {
+	for _, k := range []string{"Address", "Target", "Exchange", "MNAME", "Text", "Value"} {
 		if v := own(get(rr, k)); v != "" {
 			return v
 		}
 	}
-	return ""
+	return strings.Clone(strings.Join(strs(get(rr, "Text")), ""))
 }
 
 // A TLS row opens with the first handshake record and closes with the

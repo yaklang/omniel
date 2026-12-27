@@ -161,7 +161,7 @@ differ per parser; every number goes through one conversion (`num`).
 | table | columns ← shark |
 | --- | --- |
 | http | method/uri/version ← `F.Message.HTTP Request.FirstLine`; host, user_agent, referrer, *_content_type, server, location ← `Headers` lines; *_body_len ← len(`Body.Octets`), chunked: sum over `Body.DataChunks[].Octets`; status ← `HTTP Response.FirstLine`; paired by `TransactionID`/`ResponseTo` |
-| dns | `F.ID/Flags/Opcode/RCODE/Truncated/Questions[0]/Answers[]`; paired by `TransactionID`/`ResponseTo` |
+| dns | `F.ID/Flags/Opcode/RCODE/Truncated/Questions[0]/Answers[]` (value: Address, Target, ..., TXT `Text` strings joined, CAA `Value`); paired by `TransactionID`/`ResponseTo` |
 | tls | sni, version, cipher, negotiated alpn, certificate (leaf of `Handshake Messages[].Certificates`), `JA3/JA4/JA3S` ← `S.`; client_version ← first field of `S.JA3 String` |
 | ssh | `S.Identification` by direction, `S.Kex Algorithm/Host Key Algorithm/Encryption */MAC */Host Key Fingerprint`; closes on `S.Encrypted` |
 | smb | `S.Packet Name/Operation/Response/Status Name/Message ID/Session ID/Tree ID/Resource/File Name/FileId`, compound → `Command Names`/`Compound Operations` |
@@ -177,7 +177,7 @@ differ per parser; every number goes through one conversion (`num`).
 | alerts | `detect.Alert` through `Sink.WriteAlert`; endpoints are `::` when the alert has none |
 | quic | opens on the client Initial carrying the complete ClientHello (`S.JA4` set): `S.Version/SNI/Offered ALPN/JA3/JA4`, dcid/scid ← hex `S.DCID/SCID`; closes on the server Initial: `S.JA3S`, answered |
 | dhcp | `S.Packet Name/Xid/Hostname/Vendor Class/Client Identifier (hex)/Client IP/Requested IP/Offered IP (assigned_ip)/Server Identifier/Relay IP/Lease Seconds/Domain`, client_mac ← `S.CHADDR`; unset addresses are `::` |
-| local_names | mdns and llmnr ← `S.DNS`, nbns ← `S`: `ID`/`Transaction ID`, `Opcode/Response/RCODE`, `Questions[0].Name/Type`; names/answers/answer_types/ttls ← every record of Answers, Authority and Additional except OPT (value: Address, Target, ..., NetBIOS `Addresses[0].Address`); NetBIOS names as `NAME<xx>` with `Suffix` |
+| local_names | mdns and llmnr ← `S.DNS`, nbns ← `S`: `ID`/`Transaction ID`, `Opcode/Response/RCODE`, `Questions[0].Name/Type`; names/answers/answer_types/ttls ← every record of Answers, Authority and Additional except OPT (value: as in dns, NetBIOS `Addresses[0].Address`); NetBIOS names as `NAME<xx>` with `Suffix` |
 | dcerpc | `S.Packet Name/Call ID/PType/OpNum/Security Trailer.Auth Type/Auth Level`; interface ← `S.Interface` or the `S.Abstract Syntax` UUID; Bind, AlterContext and Request pair with their reply by call id |
 | arp | `S.Operation/Sender MAC`; src/dst ← sender/target IP |
 | ldap | also cldap events (CLDAP netlogon pings); their responses usually need context shark lacks, so requests are written after `PairTimeout` |
