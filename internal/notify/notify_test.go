@@ -144,6 +144,9 @@ channels:
 		{"syslog port zero", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:0"}}}},
 		{"syslog port missing", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:"}}}},
 		{"syslog service unknown", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:no-such-service", Network: "tcp"}}}},
+		{"webhook host missing", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://:8080/hook"}}}},
+		{"feishu host missing", Config{Channels: []ChannelConfig{{Type: ChannelFeishu, URL: "https://:8443/hook"}}}},
+		{"syslog host missing", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: ":514"}}}},
 		{"webhook header name", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1/hook", Headers: map[string]string{"Bad Header": "x"}}}}},
 		{"webhook header value", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1/hook", Headers: map[string]string{"X-Token": "a\nb"}}}}},
 	}
