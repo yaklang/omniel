@@ -30,6 +30,7 @@ const (
 	DefaultSyslogFac    = 16 // local0
 	DefaultSyslogApp    = "omniel"
 
+	maxQueueSize     = 1 << 20 // each queue is allocated up front
 	maxRetryBackoff  = 10 * time.Second
 	maxDedupEntries  = 10000
 	defaultCloseWait = 10 * time.Second
@@ -162,6 +163,8 @@ func (c Config) Validate() error {
 	}
 	if c.QueueSize < 0 {
 		errs = append(errs, fmt.Errorf("notify.queue_size must be non-negative"))
+	} else if c.QueueSize > maxQueueSize {
+		errs = append(errs, fmt.Errorf("notify.queue_size must be at most %d", maxQueueSize))
 	}
 	if c.RetryMax < 0 {
 		errs = append(errs, fmt.Errorf("notify.retry_max must be non-negative"))
@@ -237,8 +240,10 @@ func (ch ChannelConfig) validate(prefix string) error {
 		}
 		if ch.Address == "" {
 			errs = append(errs, fmt.Errorf("%s.address is required", prefix))
-		} else if _, port, err := net.SplitHostPort(ch.Address); err != nil {
+		} else if host, port, err := net.SplitHostPort(ch.Address); err != nil {
 			errs = append(errs, fmt.Errorf("%s.address %q: %w", prefix, ch.Address, err))
+		} else if host == "" {
+			errs = append(errs, fmt.Errorf("%s.address %q: missing host", prefix, ch.Address))
 		} else if err := validatePort(network, port); err != nil {
 			errs = append(errs, fmt.Errorf("%s.address %q: %w", prefix, ch.Address, err))
 		}
@@ -267,7 +272,7 @@ func validateHTTPURL(raw string) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("scheme %q: want http or https", u.Scheme)
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" { // u.Host may be a bare port
 		return errors.New("missing host")
 	}
 	if u.Port() != "" { // else the scheme's port

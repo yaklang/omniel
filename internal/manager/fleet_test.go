@@ -14,6 +14,7 @@ import (
 
 	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/pcapstore"
+	"github.com/yaklang/omniel/internal/schema"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
@@ -46,6 +47,125 @@ func TestFleetReplaceFailure(t *testing.T) {
 	if probes, err := f.locate(context.Background(), "id", pcapstore.Query{}); err != nil || fmt.Sprint(probes) != "[east]" {
 		t.Fatalf("probes %v, %v", probes, err)
 	}
+}
+
+// Tables no probe has yet are created with the manager's own columns, once.
+func TestFleetMissingTables(t *testing.T) {
+	fleet := map[string]string{} // system.columns rows by table
+	created := 0
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch sql := strings.TrimSpace(string(body)); {
+		case strings.HasPrefix(sql, "CREATE OR REPLACE TABLE omniel_fleet."):
+			created++
+			name, def, _ := strings.Cut(strings.TrimPrefix(sql, "CREATE OR REPLACE TABLE omniel_fleet."), " (")
+			def, _, _ = strings.Cut(def, ") ENGINE")
+			var cols [][2]string
+			for _, col := range strings.Split(def, ", `") {
+				col, typ, _ := strings.Cut(strings.TrimPrefix(col, "`"), "` ")
+				cols = append(cols, [2]string{col, typ})
+			}
+			row, _ := json.Marshal(map[string]any{"table": name, "database": "omniel_fleet", "cols": cols})
+			fleet[name] = string(row)
+		case strings.HasPrefix(sql, "SELECT table, database"):
+			for _, row := range fleet {
+				fmt.Fprintln(w, row)
+			}
+			fmt.Fprintln(w, `{"table":"conn","database":"omniel_probe_east","cols":[["ts","DateTime"]]}`)
+		}
+	}))
+	defer ch.Close()
+	cfg := ClickHouseConfig{HTTP: ch.URL}
+	cfg.defaults()
+	f := newFleet(cfg)
+	for range 2 {
+		if err := f.sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"assets", "asset_services", "asset_subdevices"}
+	for _, table := range schema.Tables {
+		want = append(want, table.Name)
+	}
+	for _, name := range want {
+		if fleet[name] == "" {
+			t.Errorf("no fleet table %s", name)
+		}
+	}
+	if created != len(want) {
+		t.Errorf("%d tables created in two syncs, want %d", created, len(want))
+	}
+	if want := `{"cols":[["ts","DateTime"]],"database":"omniel_fleet","table":"conn"}`; fleet["conn"] != want {
+		t.Errorf("conn %s, want the probe's columns", fleet["conn"])
+	}
+}
+
+// Every query answers before any probe has written, and while the probes
+// have only some of the tables.
+func TestFleetQueriesWithoutProbeTables(t *testing.T) {
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	db := fmt.Sprintf("omniel_test_missing_%d", time.Now().UnixNano())
+	cfg := ClickHouseConfig{HTTP: endpoint, Database: db, ProbePrefix: db + "_sensor_"}
+	cfg.defaults()
+	f := newFleet(cfg)
+	query := func(sql string) string {
+		t.Helper()
+		out, err := f.query(ctx, sql, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	probe := f.database("east")
+	defer query("DROP DATABASE IF EXISTS " + db)
+	defer query("DROP DATABASE IF EXISTS " + probe)
+	store, err := cfg.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(api.ServerConfig{Store: store, Assets: store.AssetHandler(), BackendName: "manager"})
+	check := func(paths map[string]int) {
+		t.Helper()
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// A second sync finds nothing to replace.
+		uuids := "SELECT name, uuid FROM system.tables WHERE database = '" + db + "' ORDER BY name"
+		before := query(uuids)
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if after := query(uuids); after != before {
+			t.Errorf("tables replaced without a change:\n%s\n%s", before, after)
+		}
+		for path, code := range paths {
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/"+path, nil))
+			if w.Code != code {
+				t.Errorf("%s: %d %s, want %d", path, w.Code, w.Body, code)
+			}
+		}
+	}
+	paths := map[string]int{"flows": 200, "flows/detail?community_id=same": 404, "protocols": 200, "alerts": 200,
+		"overview": 200, "assets": 200, "assets/detail?ip=10.0.0.1": 404}
+	check(paths)
+
+	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	query("DROP TABLE " + probe + ".alerts")
+	query("DROP TABLE " + probe + ".http")
+	query("INSERT INTO " + probe + ".conn (ts, community_id) VALUES (1700000000, 'same')")
+	paths["flows/detail?community_id=same"] = 200
+	check(paths)
 }
 
 // Queries keep working while fleet tables are replaced.

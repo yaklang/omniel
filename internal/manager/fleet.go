@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/yaklang/omniel/internal/api"
+	"github.com/yaklang/omniel/internal/asset"
 	"github.com/yaklang/omniel/internal/pcapstore"
+	"github.com/yaklang/omniel/internal/schema"
+	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
 // ClickHouseConfig points at the cluster every probe writes to. Each probe
@@ -114,6 +117,7 @@ func (f *fleet) run(ctx context.Context) {
 
 // sync gives the federated database one Merge table per probe table, with
 // the columns of the probe database that has the most (the newest schema).
+// Tables the API reads but no probe has get the manager's own columns.
 // Merge tables hold no data, so a stale one is simply replaced.
 func (f *fleet) sync(ctx context.Context) error {
 	c := f.cfg
@@ -136,24 +140,37 @@ FORMAT JSONEachRow`, map[string]string{"prefix": c.ProbePrefix, "fleet": c.Datab
 		Cols            [][2]string
 	}
 	// Rows per table: the fleet's own first (if any), then probes by width.
-	var cur, fleetRow *row
+	fleetCols, synced := map[string][][2]string{}, map[string]bool{}
+	ensure := func(table string, cols [][2]string) error {
+		if synced[table] {
+			return nil // narrower probe schema
+		}
+		synced[table] = true
+		if sameCols(fleetCols[table], cols) {
+			return nil
+		}
+		return f.createMerge(ctx, table, cols)
+	}
 	for _, line := range bytes.Split(bytes.TrimSpace(out), []byte("\n")) {
 		var r row
 		if len(line) == 0 || json.Unmarshal(line, &r) != nil {
 			continue
 		}
-		if cur != nil && cur.Table == r.Table {
-			continue // narrower probe schema
-		}
 		if r.Database == c.Database {
-			fleetRow = &r
-			continue
+			fleetCols[r.Table] = r.Cols
+		} else if err := ensure(r.Table, r.Cols); err != nil {
+			return err
 		}
-		cur = &r
-		if fleetRow == nil || fleetRow.Table != r.Table || !sameCols(fleetRow.Cols, r.Cols) {
-			if err := f.createMerge(ctx, r.Table, r.Cols); err != nil {
-				return err
-			}
+	}
+	// The API reads these whether or not a probe has them yet.
+	for _, t := range schema.Tables {
+		if err := ensure(t.Name, clickhouse.Columns(t)); err != nil {
+			return err
+		}
+	}
+	for _, t := range asset.Tables {
+		if err := ensure(t.Name, t.Columns); err != nil {
+			return err
 		}
 	}
 	return nil

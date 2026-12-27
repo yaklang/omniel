@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,6 +131,7 @@ channels:
 	}{
 		{"negative dedup", Config{DedupWindow: -time.Second}},
 		{"negative rate", Config{RateLimit: -1}},
+		{"queue size above maximum", Config{QueueSize: 1<<20 + 1}},
 		{"bad regex", Config{Filter: FilterConfig{Signatures: []string{"[unclosed"}}}},
 		{"bad channel type", Config{Channels: []ChannelConfig{{Type: "email"}}}},
 		{"missing webhook url", Config{Channels: []ChannelConfig{{Type: ChannelWebhook}}}},
@@ -144,6 +146,9 @@ channels:
 		{"syslog port zero", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:0"}}}},
 		{"syslog port missing", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:"}}}},
 		{"syslog service unknown", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: "127.0.0.1:no-such-service", Network: "tcp"}}}},
+		{"webhook host missing", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://:8080/hook"}}}},
+		{"feishu host missing", Config{Channels: []ChannelConfig{{Type: ChannelFeishu, URL: "https://:8443/hook"}}}},
+		{"syslog host missing", Config{Channels: []ChannelConfig{{Type: ChannelSyslog, Address: ":514"}}}},
 		{"webhook header name", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1/hook", Headers: map[string]string{"Bad Header": "x"}}}}},
 		{"webhook header value", Config{Channels: []ChannelConfig{{Type: ChannelWebhook, URL: "http://127.0.0.1/hook", Headers: map[string]string{"X-Token": "a\nb"}}}}},
 	}
@@ -151,6 +156,21 @@ channels:
 		if err := tc.cfg.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", tc.name)
 		}
+	}
+}
+
+// An oversized queue is a configuration error and the maximum is usable.
+func TestQueueSizeLimit(t *testing.T) {
+	if d, err := New(Config{QueueSize: math.MaxInt}); err == nil {
+		d.Close()
+		t.Error("oversized queue accepted")
+	}
+	d, err := New(Config{QueueSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Error(err)
 	}
 }
 

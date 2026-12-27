@@ -82,18 +82,6 @@ func (c *Collector) DrainSubDevices() []*SubDevice {
 	return list
 }
 
-func subDevicesDDL(db, set, ttl string) string {
-	return `CREATE TABLE IF NOT EXISTS ` + db + `.asset_subdevices (
-  ip IPv6,
-  network UInt16,
-  mac String,
-  first_seen SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
-  last_seen SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
-  identity ` + set + `
-) ENGINE = AggregatingMergeTree
-ORDER BY (ip, network, mac)` + ttl
-}
-
 func (s *Store) insertSubDevices(ctx context.Context, subs []*SubDevice) error {
 	if len(subs) == 0 {
 		return nil
