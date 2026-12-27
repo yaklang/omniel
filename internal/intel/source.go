@@ -195,19 +195,28 @@ func public(ip netip.Addr) bool {
 }
 
 func (f *feed) local() error {
-	b, err := os.ReadFile(f.Path)
+	file, err := os.Open(f.Path)
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(b)
-	if sum == f.sum {
+	defer file.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, file); err != nil {
+		return err
+	}
+	if [sha256.Size]byte(h.Sum(nil)) == f.sum {
 		return nil
 	}
-	x, err := f.parse(bytes.NewReader(b))
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	// Hash what is parsed, in case the file was written to in between.
+	h.Reset()
+	x, err := f.parse(io.TeeReader(file, h))
 	if err != nil {
 		return err
 	}
-	f.sum = sum
+	f.sum = [sha256.Size]byte(h.Sum(nil))
 	f.publish(x)
 	return nil
 }

@@ -1,6 +1,7 @@
 package intel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -258,6 +259,30 @@ func TestLocalReloadComparesContent(t *testing.T) {
 }
 
 // Text lines have no length limit of their own.
+// Neither loading nor checking a local file holds it in memory.
+func TestLocalFileMemory(t *testing.T) {
+	const size = 16 << 20
+	path := filepath.Join(t.TempDir(), "feed")
+	if err := os.WriteFile(path, append(bytes.Repeat([]byte("\n"), size), "domain example.test"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &feed{Source: Source{Name: "local", Path: path}}
+	for _, step := range []string{"load", "unchanged"} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if err := f.local(); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		if n := after.TotalAlloc - before.TotalAlloc; n > size/4 {
+			t.Errorf("%s: allocated %d bytes for a file of %d", step, n, size)
+		}
+	}
+	if n := f.current.Load().count; n != 1 {
+		t.Fatalf("%d indicators", n)
+	}
+}
+
 func TestTextLongLines(t *testing.T) {
 	long := strings.Repeat("a", 70<<10)
 	s := Source{Name: "test", Format: "text"}
