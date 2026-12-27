@@ -43,7 +43,7 @@ func TestEnrollmentResumes(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	for _, restart := range []bool{false, true} {
-		for _, failure := range []string{"response", "ca.pem", "key.pem"} {
+		for _, failure := range []string{"response", "ca.pem", "cert.pem", "key.pem"} {
 			name := "p_" + strings.ReplaceAll(failure, ".", "_")
 			if restart {
 				name += "_restart"
