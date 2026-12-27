@@ -534,11 +534,11 @@ func (s *Service) record(r *http.Request, p principal, action, target, detail st
 }
 
 // clientIP is the peer address, or with trust_proxy the address the
-// proxy appended last to X-Forwarded-For. An entry that is not an IP
-// address, with or without a port, is ignored.
+// proxy appended last to X-Forwarded-For, on the same line or on another.
+// An entry that is not an IP address, with or without a port, is ignored.
 func (s *Service) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxy {
-		xff := r.Header.Get("X-Forwarded-For")
+		xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
 		last := strings.TrimSpace(xff[strings.LastIndexByte(xff, ',')+1:])
 		ip, err := netip.ParseAddr(last)
 		if err != nil {
