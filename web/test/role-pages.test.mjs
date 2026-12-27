@@ -7,6 +7,7 @@ import { createServer } from 'vite';
 const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
+globalThis.Event = dom.window.Event; // jsdom does not dispatch events of Node's own class
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 window.scrollTo = () => {};
 
@@ -243,4 +244,37 @@ test('App: the backend status follows later health checks', async (t) => {
   assert.equal(document.querySelector(PILL).textContent, '后端 manager (ok)');
   assert.ok(button('探针管理'));
   assert.equal(count(HEALTH), 3);
+});
+
+const changePassword = async (sessionAlive) => {
+  const me = 'GET /api/v1/auth/me';
+  const unauthorized = (error) => () => Response.json({ error }, { status: 401 });
+  api = {
+    [me]: { user: 'user_a', role: 'analyst', via: 'session' },
+    'GET /api/v1/auth/tokens': [],
+    'POST /api/v1/auth/password': unauthorized('wrong password'),
+  };
+  await render(AccountPage);
+  if (!sessionAlive) api[me] = unauthorized('session expired');
+  const inputs = document.querySelectorAll('input[type="password"]');
+  await act(async () => {
+    for (const el of inputs) {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, 'password-a');
+      el.dispatchEvent(new window.Event('input', { bubbles: true }));
+    }
+  });
+  await click(document.querySelector('form button[type="submit"]'));
+};
+const title = () => document.querySelector('.page-title')?.textContent;
+
+test('AccountPage: a wrong current password shows an error and keeps the session', async () => {
+  await changePassword(true);
+  assert.equal(title(), '我的账户');
+  assert.match(document.querySelector('form').textContent, /修改失败：wrong password/);
+});
+
+test('AccountPage: changing the password in an ended session leads to the login page', async () => {
+  await changePassword(false);
+  assert.equal(title(), undefined);
+  assert.ok(document.querySelector('input[autocomplete="username"]'));
 });
