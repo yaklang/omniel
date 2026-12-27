@@ -115,7 +115,7 @@ type LogConfig struct {
 func defaultConfig() Config {
 	return Config{
 		Capture: CaptureConfig{
-			Cores:       runtime.NumCPU(),
+			Cores:       min(runtime.NumCPU(), capture.MaxCores),
 			FanoutID:    capture.DefaultFanoutID,
 			Promisc:     true,
 			RingBlock:   1 << 20,
@@ -188,6 +188,7 @@ func (c *Config) validate() error {
 	}
 	check(c.Capture.Interface != "", "capture.interface is required")
 	check(c.Capture.Cores > 0, "capture.cores must be positive")
+	check(c.Capture.Cores <= capture.MaxCores, "capture.cores must be at most %d", capture.MaxCores)
 	check(c.Capture.MaxTCPFlows >= c.Capture.Cores && c.Capture.MaxFlows >= c.Capture.Cores, "capture flow limits must be at least one flow per core")
 	check(c.PCAP.Dir != "", "pcap.dir is required")
 	check(c.PCAP.BlockSize > 0 && c.PCAP.MaxSize >= c.PCAP.BlockSize*ByteSize(c.Capture.Cores),

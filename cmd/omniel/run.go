@@ -199,6 +199,8 @@ func captureError(c CaptureConfig, err error) error {
 		return fmt.Errorf("capture %s: %w (needs CAP_NET_RAW, and CAP_NET_ADMIN for promisc)", c.Interface, err)
 	case errors.Is(err, capture.ErrFanout) && errors.Is(err, syscall.EINVAL):
 		return fmt.Errorf("capture %s: %w (fanout_id %d may be in use on another interface or with other settings)", c.Interface, err, c.FanoutID)
+	case errors.Is(err, capture.ErrFanout) && errors.Is(err, syscall.ENOSPC):
+		return fmt.Errorf("capture %s: %w (a fanout group holds at most %d sockets; another capture may share fanout_id %d)", c.Interface, err, capture.MaxCores, c.FanoutID)
 	}
 	return fmt.Errorf("capture %s: %w", c.Interface, err)
 }

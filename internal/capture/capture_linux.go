@@ -21,11 +21,15 @@ import (
 // default is 99), and two captures on different interfaces need different IDs.
 const DefaultFanoutID = 0x6f6d
 
+// MaxCores is the number of sockets the kernel accepts in one fanout group
+// (PACKET_FANOUT_MAX).
+const MaxCores = 256
+
 // Config describes a live capture. Zero values select the defaults, except
 // for FanoutID.
 type Config struct {
 	Interface    string
-	Cores        int           // fanout members, default runtime.NumCPU()
+	Cores        int           // fanout members, default runtime.NumCPU() up to MaxCores
 	FanoutID     uint16        // used as is: 0 is a valid group
 	BlockSize    int           // ring block bytes, default 1 MiB
 	Blocks       int           // ring blocks per core, default 64
@@ -87,7 +91,7 @@ func Open(cfg Config) (*Engine, error) {
 
 func withDefaults(c Config) Config {
 	if c.Cores <= 0 {
-		c.Cores = runtime.NumCPU()
+		c.Cores = min(runtime.NumCPU(), MaxCores)
 	}
 	if c.BlockSize <= 0 {
 		c.BlockSize = 1 << 20
