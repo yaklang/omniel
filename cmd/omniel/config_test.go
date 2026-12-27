@@ -196,6 +196,19 @@ func TestCoresLimit(t *testing.T) {
 	}
 }
 
+func TestIdleTimeoutConfig(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	for _, key := range []string{"tcp_idle_timeout", "other_idle_timeout"} {
+		if _, err := overlay(base, agent.ManagedConfig{YAML: "capture: {" + key + ": 0s}"}); err != nil {
+			t.Errorf("%s 0s: %v", key, err)
+		}
+		if _, err := overlay(base, agent.ManagedConfig{YAML: "capture: {" + key + ": -1s}"}); err == nil || !strings.Contains(err.Error(), "capture."+key+" ") {
+			t.Errorf("%s -1s: %v, want error about the key", key, err)
+		}
+	}
+}
+
 func TestCaptureErrorHint(t *testing.T) {
 	c := CaptureConfig{Interface: "eth1", FanoutID: 7}
 	for _, tc := range []struct {

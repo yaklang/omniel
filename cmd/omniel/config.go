@@ -190,6 +190,8 @@ func (c *Config) validate() error {
 	check(c.Capture.Cores > 0, "capture.cores must be positive")
 	check(c.Capture.Cores <= capture.MaxCores, "capture.cores must be at most %d", capture.MaxCores)
 	check(c.Capture.MaxTCPFlows >= c.Capture.Cores && c.Capture.MaxFlows >= c.Capture.Cores, "capture flow limits must be at least one flow per core")
+	check(c.Capture.TCPIdle >= 0, "capture.tcp_idle_timeout must not be negative")
+	check(c.Capture.FlowIdle >= 0, "capture.other_idle_timeout must not be negative")
 	check(c.PCAP.Dir != "", "pcap.dir is required")
 	check(c.PCAP.BlockSize > 0 && c.PCAP.MaxSize >= c.PCAP.BlockSize*ByteSize(c.Capture.Cores),
 		"pcap.max_size (%s) must hold one pcap.block_size (%s) per core (%d)", c.PCAP.MaxSize, c.PCAP.BlockSize, c.Capture.Cores)
