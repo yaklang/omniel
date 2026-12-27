@@ -83,8 +83,14 @@ func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int, keep
 // runPending applies the pending migrations, one instance at a time.
 func (m *migrator) runPending() error {
 	todo, err := m.pending()
-	if err != nil || len(todo) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(todo) == 0 {
+		if err := m.dropExpiredLocks(); err != nil {
+			slog.Warn("expired clickhouse migration locks not removed", "database", m.db, "err", err)
+		}
+		return nil
 	}
 	if err := m.lock(); err != nil {
 		return err
@@ -156,10 +162,12 @@ func (m *migrator) expireLock(created string) error {
 	return err
 }
 
-// dropExpiredLocks runs once every migration is recorded: from then on an
-// instance that still moves a newer lock away finds nothing to migrate.
+// dropExpiredLocks drops the locks moved away and an expired one still in
+// place. It runs once every migration is recorded: from then on an instance
+// that still moves a newer lock away finds nothing to migrate.
 func (m *migrator) dropExpiredLocks() error {
-	old, err := m.pairs("SELECT name, engine FROM system.tables WHERE database = ? AND startsWith(name, ?)", m.db, lockTable+"_")
+	old, err := m.pairs("SELECT name, engine FROM system.tables WHERE database = ? AND (startsWith(name, ?) OR name = ? AND metadata_modification_time < now() - ?)",
+		m.db, lockTable+"_", lockTable, int(lockExpiry.Seconds()))
 	if err != nil {
 		return err
 	}

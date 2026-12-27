@@ -242,6 +242,38 @@ func TestMigrateExpireLockOnce(t *testing.T) {
 	}
 }
 
+// A start without pending migrations removes expired locks, but not a held one.
+func TestMigrateDropsExpiredLocksWithoutPending(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	defer func(d time.Duration) { lockExpiry = d }(lockExpiry)
+	db := "omniel_test_migrate_lock_leftover"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	must(t, migrate(ctx, conn, db, 7, false))
+	m := &migrator{ctx: ctx, conn: conn, db: db}
+	must(t, m.lock())
+	must(t, m.expireLock("1"))
+	must(t, m.lock())
+
+	locks := func() []string {
+		return strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?)", db, lockTable)
+	}
+	must(t, migrate(ctx, conn, db, 7, false))
+	if left := locks(); !reflect.DeepEqual(left, []string{lockTable}) {
+		t.Fatalf("locks %v, want only the held one", left)
+	}
+	lockExpiry = time.Second
+	time.Sleep(lockExpiry + 1100*time.Millisecond)
+	must(t, migrate(ctx, conn, db, 7, false))
+	if left := locks(); len(left) != 0 {
+		t.Fatalf("locks left behind: %v", left)
+	}
+}
+
 // Instances that find the same expired lock take it over one at a time.
 func TestMigrateExpiredLockConcurrently(t *testing.T) {
 	addr := testAddr(t)
