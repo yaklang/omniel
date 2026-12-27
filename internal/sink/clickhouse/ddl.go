@@ -45,6 +45,15 @@ func columns(t reflect.Type) []column {
 	return out
 }
 
+// Columns lists the names and types of t's columns.
+func Columns(t schema.Table) [][2]string {
+	var out [][2]string
+	for _, c := range columns(reflect.TypeOf(t.Row).Elem()) {
+		out = append(out, [2]string{c.name, c.typ})
+	}
+	return out
+}
+
 func chType(t reflect.Type) string {
 	switch t {
 	case timeType:

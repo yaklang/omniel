@@ -80,7 +80,8 @@ Every probe writes the sink's unchanged schema to its own database on the
 shared ClickHouse. omniel-manager keeps `omniel_fleet` in step: once a
 minute it creates one `Merge(REGEXP('^omniel_probe_'), '^<table>$')` table
 per probe table, with the columns of the newest probe schema, and
-replaces it atomically when they change. The `_database` virtual column tells the
+replaces it atomically when they change. A log or asset table no probe has
+yet is created with the manager's own columns, so queries find it empty. The `_database` virtual column tells the
 probe apart. This was chosen over a `probe` column because it needs no
 schema change in the 15 log tables and the alerts table, works with the
 sink's migrations as they are, and costs nothing at write time. A probe

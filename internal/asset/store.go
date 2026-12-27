@@ -11,50 +11,79 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
+// Table is an asset table's name, sorting key and columns (name, type).
+type Table struct {
+	Name    string
+	Columns [][2]string
+	sortKey string
+}
+
+var stringSet = fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(String))", maxValues)
+
+const (
+	minTime = "SimpleAggregateFunction(min, DateTime64(3, 'UTC'))"
+	maxTime = "SimpleAggregateFunction(max, DateTime64(3, 'UTC'))"
+	counter = "SimpleAggregateFunction(sum, UInt64)"
+)
+
+// Tables lists the asset tables in creation order.
+var Tables = []Table{
+	{"assets", [][2]string{
+		{"ip", "IPv6"},
+		{"first_seen", minTime},
+		{"last_seen", maxTime},
+		{"macs", stringSet},
+		{"hostnames", stringSet},
+		{"os_hints", stringSet},
+		{"ics", stringSet},
+		{"identity", stringSet},
+		{"vlans", fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(UInt16))", maxValues)},
+		{"flows", counter},
+		{"packets_out", counter},
+		{"packets_in", counter},
+		{"bytes_out", counter},
+		{"bytes_in", counter},
+	}, "ip"},
+	{"asset_services", [][2]string{
+		{"ip", "IPv6"},
+		{"transport", "LowCardinality(String)"},
+		{"port", "UInt16"},
+		{"first_seen", minTime},
+		{"last_seen", maxTime},
+		{"protocols", stringSet},
+		{"software", stringSet},
+		{"flows", counter},
+	}, "(ip, transport, port)"},
+	{"asset_subdevices", [][2]string{
+		{"ip", "IPv6"},
+		{"network", "UInt16"},
+		{"mac", "String"},
+		{"first_seen", minTime},
+		{"last_seen", maxTime},
+		{"identity", stringSet},
+	}, "(ip, network, mac)"},
+}
+
 // DDL returns the statements creating the asset tables in db, and adding
 // the columns later versions introduced to tables an older omniel created.
 // Every insert is a delta; AggregatingMergeTree merges the rows of one key,
 // so reads use FINAL. ttlDays 0 keeps assets forever, otherwise rows last
 // seen longer ago expire.
 func DDL(db string, ttlDays int) []string {
-	set := fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(String))", maxValues)
 	ttl := ""
 	if ttlDays > 0 {
 		ttl = fmt.Sprintf("\nTTL toDateTime(last_seen) + INTERVAL %d DAY", ttlDays)
 	}
-	return []string{
-		"CREATE DATABASE IF NOT EXISTS " + db,
-		`CREATE TABLE IF NOT EXISTS ` + db + `.assets (
-  ip IPv6,
-  first_seen SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
-  last_seen SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
-  macs ` + set + `,
-  hostnames ` + set + `,
-  os_hints ` + set + `,
-  ics ` + set + `,
-  identity ` + set + `,
-  vlans ` + fmt.Sprintf("SimpleAggregateFunction(groupUniqArrayArray(%d), Array(UInt16))", maxValues) + `,
-  flows SimpleAggregateFunction(sum, UInt64),
-  packets_out SimpleAggregateFunction(sum, UInt64),
-  packets_in SimpleAggregateFunction(sum, UInt64),
-  bytes_out SimpleAggregateFunction(sum, UInt64),
-  bytes_in SimpleAggregateFunction(sum, UInt64)
-) ENGINE = AggregatingMergeTree
-ORDER BY ip` + ttl,
-		`CREATE TABLE IF NOT EXISTS ` + db + `.asset_services (
-  ip IPv6,
-  transport LowCardinality(String),
-  port UInt16,
-  first_seen SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
-  last_seen SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
-  protocols ` + set + `,
-  software ` + set + `,
-  flows SimpleAggregateFunction(sum, UInt64)
-) ENGINE = AggregatingMergeTree
-ORDER BY (ip, transport, port)` + ttl,
-		"ALTER TABLE " + db + ".assets ADD COLUMN IF NOT EXISTS identity " + set + " AFTER ics",
-		subDevicesDDL(db, set, ttl),
+	out := []string{"CREATE DATABASE IF NOT EXISTS " + db}
+	for _, t := range Tables {
+		var cols []string
+		for _, c := range t.Columns {
+			cols = append(cols, "  "+c[0]+" "+c[1])
+		}
+		out = append(out, "CREATE TABLE IF NOT EXISTS "+db+"."+t.Name+" (\n"+strings.Join(cols, ",\n")+
+			"\n) ENGINE = AggregatingMergeTree\nORDER BY "+t.sortKey+ttl)
 	}
+	return append(out, "ALTER TABLE "+db+".assets ADD COLUMN IF NOT EXISTS identity "+stringSet+" AFTER ics")
 }
 
 // Store reads and writes the asset tables.
