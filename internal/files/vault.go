@@ -90,11 +90,11 @@ func (v *Vault) add(hash string, size int64) {
 // delete stay stored; it fails when they leave too little room. It runs
 // under mu, or before the vault is shared.
 func (v *Vault) evict(size int64) error {
-	var kept []string
+	kept := v.order[:0]
 	var failed error
-	for v.used+size > v.maxBytes && len(v.order) > 0 {
-		hash := v.order[0]
-		v.order = v.order[1:]
+	tried := 0
+	for ; v.used+size > v.maxBytes && tried < len(v.order); tried++ {
+		hash := v.order[tried]
 		if err := os.Remove(v.path(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			kept, failed = append(kept, hash), err
 			continue
@@ -102,7 +102,10 @@ func (v *Vault) evict(size int64) error {
 		v.used -= v.sizes[hash]
 		delete(v.sizes, hash)
 	}
-	v.order = append(kept, v.order...)
+	// Move the kept files up to the untried ones, without copying those.
+	tried -= len(kept)
+	copy(v.order[tried:], kept)
+	v.order = v.order[tried:]
 	if v.used+size > v.maxBytes {
 		return fmt.Errorf("files: no room in the vault: %w", failed)
 	}
