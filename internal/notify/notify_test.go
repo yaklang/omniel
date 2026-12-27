@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,6 +131,7 @@ channels:
 	}{
 		{"negative dedup", Config{DedupWindow: -time.Second}},
 		{"negative rate", Config{RateLimit: -1}},
+		{"queue size above maximum", Config{QueueSize: 1<<20 + 1}},
 		{"bad regex", Config{Filter: FilterConfig{Signatures: []string{"[unclosed"}}}},
 		{"bad channel type", Config{Channels: []ChannelConfig{{Type: "email"}}}},
 		{"missing webhook url", Config{Channels: []ChannelConfig{{Type: ChannelWebhook}}}},
@@ -154,6 +156,21 @@ channels:
 		if err := tc.cfg.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", tc.name)
 		}
+	}
+}
+
+// An oversized queue is a configuration error and the maximum is usable.
+func TestQueueSizeLimit(t *testing.T) {
+	if d, err := New(Config{QueueSize: math.MaxInt}); err == nil {
+		d.Close()
+		t.Error("oversized queue accepted")
+	}
+	d, err := New(Config{QueueSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Error(err)
 	}
 }
 

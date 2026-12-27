@@ -30,6 +30,7 @@ const (
 	DefaultSyslogFac    = 16 // local0
 	DefaultSyslogApp    = "omniel"
 
+	maxQueueSize     = 1 << 20 // each queue is allocated up front
 	maxRetryBackoff  = 10 * time.Second
 	maxDedupEntries  = 10000
 	defaultCloseWait = 10 * time.Second
@@ -162,6 +163,8 @@ func (c Config) Validate() error {
 	}
 	if c.QueueSize < 0 {
 		errs = append(errs, fmt.Errorf("notify.queue_size must be non-negative"))
+	} else if c.QueueSize > maxQueueSize {
+		errs = append(errs, fmt.Errorf("notify.queue_size must be at most %d", maxQueueSize))
 	}
 	if c.RetryMax < 0 {
 		errs = append(errs, fmt.Errorf("notify.retry_max must be non-negative"))
