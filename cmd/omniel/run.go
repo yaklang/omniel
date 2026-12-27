@@ -102,10 +102,8 @@ func (n *node) open(ctx context.Context) error {
 		return fmt.Errorf("pcap store %s: %w", cfg.PCAP.Dir, err)
 	}
 
-	startCtx, cancel := context.WithTimeout(ctx, startTimeout)
-	defer cancel()
 	ch := cfg.ClickHouse
-	n.ch, err = clickhouse.New(startCtx, clickhouse.Config{
+	n.ch, err = clickhouse.New(ctx, clickhouse.Config{
 		Addr:          ch.Addr,
 		Database:      ch.Database,
 		Username:      ch.Username,
@@ -116,12 +114,15 @@ func (n *node) open(ctx context.Context) error {
 		BatchRows:     ch.BatchRows,
 		FlushInterval: ch.FlushInterval,
 		Writers:       ch.Writers,
+		StartTimeout:  startTimeout,
 
 		ProtocolEventsPerSec: ch.ProtocolEventsPerSec,
 	})
 	if err != nil {
 		return fmt.Errorf("clickhouse %v (clickhouse.addr): %w", ch.Addr, err)
 	}
+	startCtx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
 	n.alerts = n.ch
 	if len(cfg.Notify.Channels) > 0 {
 		n.notifier, err = notify.New(cfg.Notify)

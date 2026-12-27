@@ -207,16 +207,41 @@ func TestMigrateExpiredLock(t *testing.T) {
 	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
 	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
 	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
-	must(t, (&migrator{ctx, conn, db}).lock())
+	must(t, (&migrator{ctx: ctx, conn: conn, db: db}).lock())
 
 	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	if err := (&migrator{short, conn, db}).lock(); !errors.Is(err, context.DeadlineExceeded) {
+	if err := (&migrator{ctx: short, conn: conn, db: db}).lock(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock taken twice: %v", err)
 	}
 	must(t, migrate(ctx, conn, db, 7, false))
 	if left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND name = ?", db, lockTable); len(left) != 0 {
 		t.Fatal("lock left behind")
+	}
+}
+
+// Waiting for a lock left by a crash does not count towards StartTimeout.
+func TestNewOutwaitsExpiredLock(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	defer func(d time.Duration) { lockExpiry = d }(lockExpiry)
+	lockExpiry = 5 * time.Second
+	const timeout = 3 * time.Second
+	db := "omniel_test_migrate_lock_start"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
+	must(t, (&migrator{ctx: ctx, conn: conn, db: db}).lock())
+
+	begin := time.Now()
+	s, err := New(ctx, Config{Addr: []string{addr}, Database: db, StartTimeout: timeout})
+	must(t, err)
+	must(t, s.Close())
+	if waited := time.Since(begin); waited < timeout {
+		t.Fatalf("lock taken over after %s", waited)
 	}
 }
 
@@ -231,7 +256,7 @@ func TestMigrateExpireLockOnce(t *testing.T) {
 	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
 	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
 	must(t, conn.Exec(ctx, "CREATE DATABASE "+db))
-	m := &migrator{ctx, conn, db}
+	m := &migrator{ctx: ctx, conn: conn, db: db}
 	must(t, m.lock())
 	must(t, m.expireLock("1"))
 	must(t, m.expireLock("1")) // no lock at the moment
@@ -262,7 +287,7 @@ func TestMigrateExpiredLockConcurrently(t *testing.T) {
 	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
 	t.Cleanup(func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
 	createFirstSchema(t, conn, db)
-	must(t, (&migrator{ctx, conn, db}).lock())
+	must(t, (&migrator{ctx: ctx, conn: conn, db: db}).lock())
 	time.Sleep(lockExpiry + 1100*time.Millisecond)
 
 	errs := make([]error, instances)
@@ -282,6 +307,10 @@ func TestMigrateExpiredLockConcurrently(t *testing.T) {
 	if left := strs(t, conn, "SELECT name FROM system.tables WHERE database = ? AND startsWith(name, ?)", db, lockTable); len(left) != 0 {
 		t.Errorf("locks left behind: %v", left)
 	}
+}
+
+func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int, keepTTL bool) error {
+	return (&migrator{ctx: ctx, conn: conn, db: db}).migrate(ttlDays, keepTTL)
 }
 
 func createFirstSchema(t *testing.T, conn driver.Conn, db string) {
@@ -316,7 +345,7 @@ func strs(t *testing.T, conn driver.Conn, query string, args ...any) []string {
 }
 
 func engines(t *testing.T, conn driver.Conn, db string) map[string]string {
-	m := &migrator{context.Background(), conn, db}
+	m := &migrator{ctx: context.Background(), conn: conn, db: db}
 	out, err := m.pairs("SELECT name, engine_full FROM system.tables WHERE database = ? AND name != 'schema_migrations'", db)
 	must(t, err)
 	return out
