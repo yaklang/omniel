@@ -24,13 +24,17 @@ import (
 	"github.com/yaklang/shark"
 )
 
+// MaxTTLDays is the longest retention. ClickHouse computes the expiry as a
+// 32-bit DateTime, which ends in 2106 and wraps around beyond.
+const MaxTTLDays = 10000
+
 // Config configures the sink. Zero values take the defaults in brackets.
 type Config struct {
 	Addr     []string // native protocol endpoints [127.0.0.1:9000]
 	Database string   // [omniel]
 	Username string   // [default]
 	Password string
-	TTLDays  int  // retention of every table; 0 keeps data forever
+	TTLDays  int  // retention of every table, at most MaxTTLDays; 0 keeps data forever
 	KeepTTL  bool // TTLDays only applies to tables New creates
 	Cores    int  // number of worker cores calling the sink [1]
 
@@ -94,6 +98,9 @@ var (
 func New(ctx context.Context, cfg Config) (*Sink, error) {
 	if cfg.TTLDays < 0 {
 		return nil, fmt.Errorf("clickhouse: negative TTLDays %d", cfg.TTLDays)
+	}
+	if cfg.TTLDays > MaxTTLDays {
+		return nil, fmt.Errorf("clickhouse: TTLDays %d above %d, use 0 to keep data forever", cfg.TTLDays, MaxTTLDays)
 	}
 	cfg = withDefaults(cfg)
 	conn, err := ch.Open(&ch.Options{

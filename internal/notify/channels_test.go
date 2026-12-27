@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -445,6 +446,69 @@ func TestSyslogTCPChannel(t *testing.T) {
 				t.Fatal("timed out waiting for TCP syslog message")
 			}
 		})
+	}
+}
+
+// A peer that stops reading does not hold up a canceled delivery, nor the
+// ones queued behind it.
+func TestSyslogTCPCloseDeadline(t *testing.T) {
+	const timeout = 5 * time.Second
+	s := newSyslogSender(ChannelConfig{Type: ChannelSyslog, Network: "tcp", Address: "127.0.0.1:0"})
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	s.conn = conn
+	d, err := newDispatcher(Config{
+		Channels: []ChannelConfig{{Type: ChannelSyslog}},
+		Timeout:  timeout,
+	}, []Sender{s}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		_ = d.WriteAlert(sampleAlert(fmt.Sprintf("stalled %d", i), detect.SeverityHigh, "10.3.1.1", "10.3.1.2"))
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != nil { // the first write is now in flight
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := d.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+	}
+	if took := time.Since(start); took > timeout/2 {
+		t.Fatalf("close took %v", took)
+	}
+	if st := d.Stats(); st.Sent != 0 || st.Failed != 3 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// A connection left idle after a delivery stays usable, a canceled context
+// sends nothing on it.
+func TestSyslogTCPCanceledContext(t *testing.T) {
+	s := newSyslogSender(ChannelConfig{Type: ChannelSyslog, Network: "tcp", Address: "127.0.0.1:0"})
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	s.conn = conn
+	defer s.Close()
+	go io.Copy(io.Discard, peer)
+	n := Notification{Alert: *sampleAlert("cancel", detect.SeverityHigh, "10.3.1.1", "10.3.1.2"), Count: 1}
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := s.Send(ctx, n)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Send(ctx, n); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want %v", err, context.Canceled)
+	}
+	if err := s.Send(context.Background(), n); err != nil {
+		t.Fatal(err)
 	}
 }
 
