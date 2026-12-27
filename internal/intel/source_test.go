@@ -1,7 +1,9 @@
 package intel
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"errors"
 	"io"
 	"net/http"
@@ -257,6 +259,30 @@ func TestLocalReloadComparesContent(t *testing.T) {
 	}
 }
 
+// Neither loading nor checking a local file holds it in memory.
+func TestLocalFileMemory(t *testing.T) {
+	const size = 16 << 20
+	path := filepath.Join(t.TempDir(), "feed")
+	if err := os.WriteFile(path, append(bytes.Repeat([]byte("\n"), size), "domain example.test"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &feed{Source: Source{Name: "local", Path: path}}
+	for _, step := range []string{"load", "unchanged"} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if err := f.local(); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		if n := after.TotalAlloc - before.TotalAlloc; n > size/4 {
+			t.Errorf("%s: allocated %d bytes for a file of %d", step, n, size)
+		}
+	}
+	if n := f.current.Load().count; n != 1 {
+		t.Fatalf("%d indicators", n)
+	}
+}
+
 // Text lines have no length limit of their own.
 func TestTextLongLines(t *testing.T) {
 	long := strings.Repeat("a", 70<<10)
@@ -267,6 +293,42 @@ func TestTextLongLines(t *testing.T) {
 	}
 	if x.count != 2 {
 		t.Fatalf("%d indicators, want 2", x.count)
+	}
+}
+
+func TestCSVBlankLinesAndComments(t *testing.T) {
+	for _, tc := range []struct {
+		name, typ, feed string
+		want            int
+	}{
+		{"blank", "", "domain,a.test\n \t \n\r\n  \r\ndomain,b.test\n  ", 2},
+		{"blank with fixed type", "domain", "a.test\n \t \nb.test\n", 2},
+		{"before header", "", " \n  # comment\ntype,value\ndomain,a.test\n", 1},
+		{"comment", "", "domain,a.test\n  # one, \"two\n\t#\n#three \"\ndomain,b.test\n # end", 2},
+		{"comment with fixed type", "domain", "  # one, \"two\na.test\n", 1},
+		{"long comments", "", strings.Repeat(" # comment\n", 1<<17) + "domain,a.test\n", 1},
+		{"quoted lines", "", "domain,a.test,\"x\n \n  # \"\"y\"\"\n#z\"\ndomain,b.test\n", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, err := Source{Name: "csv", Format: "csv", Type: tc.typ}.parse(strings.NewReader(tc.feed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if x.count != tc.want {
+				t.Fatalf("%d indicators, want %d", x.count, tc.want)
+			}
+			if tc.name == "quoted lines" {
+				if got := x.domains[len("a.test")]["a.test"].Source; got != "x\n \n  # \"y\"\n#z" {
+					t.Fatalf("source %q", got)
+				}
+			}
+		})
+	}
+	// Skipped lines still count in error positions.
+	_, err := Source{Name: "csv", Format: "csv"}.parse(strings.NewReader(" \n # comment\ndomain,a\"b\n"))
+	var pe *csv.ParseError
+	if !errors.As(err, &pe) || pe.Line != 3 {
+		t.Fatalf("error %v, want line 3", err)
 	}
 }
 

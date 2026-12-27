@@ -42,6 +42,40 @@ func (r *rowReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// recordReader empties the lines between CSV records that are blank or
+// comments, indented or not, which csv.Reader takes for records if they have
+// leading space. It keeps the newlines, for the positions in errors, and
+// quoted fields that span lines.
+type recordReader struct {
+	io.Reader
+	record, comment, quoted bool
+}
+
+func (r *recordReader) Read(p []byte) (int, error) {
+	for {
+		n, err := r.Reader.Read(p)
+		out := p[:0]
+		for _, b := range p[:n] {
+			if b == '\n' && !r.quoted {
+				r.record, r.comment = false, false
+				out = append(out, b)
+				continue
+			}
+			if !r.record && !r.comment {
+				r.comment = b == '#'
+				r.record = !r.comment && !strings.ContainsRune(" \t\r\v\f", rune(b))
+			}
+			if r.record {
+				r.quoted = r.quoted != (b == '"')
+				out = append(out, b)
+			}
+		}
+		if len(out) > 0 || err != nil || len(p) == 0 {
+			return len(out), err
+		}
+	}
+}
+
 func (s Source) parse(src io.Reader) (*index, error) {
 	r := bufio.NewReader(src)
 	if b, _ := r.Peek(3); string(b) == "\ufeff" { // optional UTF-8 byte order mark
@@ -88,8 +122,7 @@ func (x *index) readCSV(r io.Reader, base Indicator) error {
 	if x.limit > 0 {
 		r = rows
 	}
-	c := csv.NewReader(r)
-	c.Comment = '#'
+	c := csv.NewReader(&recordReader{Reader: r})
 	c.FieldsPerRecord = -1
 	c.TrimLeadingSpace = true
 	c.ReuseRecord = true
