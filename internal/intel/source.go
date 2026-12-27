@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,8 @@ type Source struct {
 	Name       string        `yaml:"name"`
 	Path       string        `yaml:"path"`
 	URL        string        `yaml:"url"`
+	TokenFile  string        `yaml:"token_file"` // bearer token for url
+	CAFile     string        `yaml:"ca_file"`    // CA to trust for url instead of the system's
 	Format     string        `yaml:"format"`
 	Type       string        `yaml:"type"`
 	Interval   time.Duration `yaml:"interval"`
@@ -44,6 +48,14 @@ func (s Source) validate() error {
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return errors.New("invalid HTTP(S) source URL")
 		}
+		if s.TokenFile != "" && u.Scheme != "https" && !loopback(u.Hostname()) {
+			return errors.New("token_file needs an https URL, the token would travel in clear text")
+		}
+		if s.CAFile != "" && u.Scheme != "https" {
+			return errors.New("ca_file needs an https URL")
+		}
+	} else if s.TokenFile != "" || s.CAFile != "" {
+		return errors.New("token_file and ca_file need a url")
 	}
 	if s.Format != "" && s.Format != "text" && s.Format != "csv" && s.Format != "stix" {
 		return errors.New("format must be text, csv or stix")
@@ -57,8 +69,14 @@ func (s Source) validate() error {
 	return nil
 }
 
+func loopback(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || err == nil && ip.Unmap().IsLoopback()
+}
+
 type feed struct {
 	Source
+	roots          *x509.CertPool // from CAFile, nil for the system's
 	current        atomic.Pointer[index]
 	sum            [sha256.Size]byte // content of the loaded local file
 	etag, modified string
@@ -95,6 +113,16 @@ func New(sources []Source, sink detect.AlertSink) (*Engine, error) {
 				return nil, fmt.Errorf("intel %s: %w", s.Name, err)
 			}
 		}
+		if s.CAFile != "" {
+			pem, err := os.ReadFile(s.CAFile)
+			if err != nil {
+				return nil, fmt.Errorf("intel %s: %w", s.Name, err)
+			}
+			f.roots = x509.NewCertPool()
+			if !f.roots.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("intel %s: no certificate in %s", s.Name, s.CAFile)
+			}
+		}
 		g.feeds = append(g.feeds, f)
 	}
 	return g, nil
@@ -121,8 +149,7 @@ func (f *feed) run(ctx context.Context) {
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
-	u, _ := url.Parse(f.URL) // checked by validate, empty for a local feed
-	client := newClient(u.Hostname())
+	client := f.client()
 	for {
 		select {
 		case <-ctx.Done():
@@ -142,12 +169,37 @@ func (f *feed) run(ctx context.Context) {
 	}
 }
 
+var errTokenRedirect = errors.New("redirect to another host or port, which must not see the token")
+
+// client is newClient with the feed's own CA. With a token it stays on the
+// configured scheme, host and port: net/http alone would hand the token to
+// subdomains and other ports.
+func (f *feed) client() *http.Client {
+	u, _ := url.Parse(f.URL) // checked by validate, empty for a local feed
+	c := newClient(u.Hostname())
+	if f.roots != nil {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.TLSClientConfig = &tls.Config{RootCAs: f.roots}
+		c.Transport = feedTransport{u.Hostname(), t}
+	}
+	if f.TokenFile != "" {
+		check := c.CheckRedirect
+		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != u.Scheme || authority(req.URL.Host, u.Scheme) != authority(u.Host, u.Scheme) {
+				return errTokenRedirect
+			}
+			return check(req, via)
+		}
+	}
+	return c
+}
+
 var errInternalRedirect = errors.New("redirect to an internal address on another host")
 
 // newClient fetches a feed from host. Redirects may not leave HTTPS, and
 // may lead to another host only at a public address.
 func newClient(host string) *http.Client {
-	return &http.Client{Timeout: time.Minute, Transport: feedTransport{host}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	return &http.Client{Timeout: time.Minute, Transport: feedTransport{host, http.DefaultTransport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
@@ -165,10 +217,16 @@ func newClient(host string) *http.Client {
 
 // feedTransport reaches the configured host wherever it is, other hosts
 // through publicTransport unless a proxy connects to them.
-type feedTransport struct{ host string }
+type feedTransport struct {
+	host   string
+	direct http.RoundTripper // for host
+}
 
 func (t feedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if proxy, _ := http.ProxyFromEnvironment(req); proxy != nil || strings.EqualFold(req.URL.Hostname(), t.host) {
+	if strings.EqualFold(req.URL.Hostname(), t.host) {
+		return t.direct.RoundTrip(req)
+	}
+	if proxy, _ := http.ProxyFromEnvironment(req); proxy != nil {
 		return http.DefaultTransport.RoundTrip(req)
 	}
 	return publicTransport.RoundTrip(req)
@@ -221,10 +279,30 @@ func (f *feed) local() error {
 	return nil
 }
 
+// token reads the file on every request, so that a new token needs no restart.
+func (f *feed) token() (string, error) {
+	b, err := os.ReadFile(f.TokenFile)
+	if err != nil {
+		return "", err
+	}
+	token := string(bytes.TrimSpace(b))
+	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+		return "", fmt.Errorf("%s does not hold a single token", f.TokenFile)
+	}
+	return token, nil
+}
+
 func (f *feed) fetch(ctx context.Context, c *http.Client) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.URL, nil)
 	if err != nil {
 		return errors.New("invalid feed request")
+	}
+	if f.TokenFile != "" {
+		token, err := f.token()
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if f.etag != "" {
 		req.Header.Set("If-None-Match", f.etag)

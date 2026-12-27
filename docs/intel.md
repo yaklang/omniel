@@ -25,6 +25,43 @@ a CSV header or a STIX bundle without objects is valid and clears the
 index, as does emptying a local text or CSV file. State is in memory
 only.
 
+## Feeds that need a token
+
+`token_file` names a file whose content is sent as `Authorization: Bearer`
+to the `url`. It is read for every request, so replace it by atomic rename to
+rotate the token. A missing or empty file is a failed refresh. The URL must
+be https, except on loopback. A feed with a token follows redirects only on
+the same scheme, host and port.
+
+`ca_file` names a PEM file with the CA, or the self-signed certificate, to
+trust for the configured host instead of those of the system. It is read at
+startup and must hold a certificate.
+
+Both files must be readable by the user `omniel`. Keep them in `/etc/omniel`,
+the token with mode 0640 and group `omniel`.
+
+[OpenXDR](https://github.com/yaklang/OpenXDR) exports its indicators in the
+CSV format below. Create an integration with only the scope `intel:read` and
+issue a token.
+
+```yaml
+intel:
+  - name: openxdr
+    url: https://xdr.example.com/api/integration/v1/intel?format=csv
+    format: csv
+    token_file: /etc/omniel/openxdr.token
+    ca_file: /etc/omniel/openxdr-ca.crt # only for a private CA
+    interval: 1m
+```
+
+The source of its indicators is `openxdr:manual`, `openxdr:confirmed` or
+`openxdr:blocked`. The first two have the tag `severity:1` to `severity:5`.
+`openxdr:blocked` lists public addresses blocked right now, until the block
+ends. A scanner that is blocked keeps coming back, so expect many of these
+matches. They confirm that the source is known, and are no new incidents.
+
+## Public feeds
+
 The commented examples use the [Feodo recommended IP list](https://feodotracker.abuse.ch/blocklist/)
 and [SSLBL JA3 CSV](https://sslbl.abuse.ch/blacklist/). Check the provider's
 [terms](https://abuse.ch/terms-of-use/) and data freshness before use.
