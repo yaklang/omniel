@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,7 +54,11 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 		}
 		name := d.Name()
 		if strings.HasPrefix(name, ".tmp-") {
-			return os.Remove(path)
+			// Not part of the index, so it may stay until the next start.
+			if err := os.Remove(path); err != nil {
+				slog.Warn("temporary vault file not removed", "err", err)
+			}
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil || !validSHA256(name) || filepath.Dir(path) != v.subdir(name) {
