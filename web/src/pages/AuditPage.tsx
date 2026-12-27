@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { authApi, type AuditEvent } from '../auth';
 import { IconRefresh } from '../components/Icons';
 import { formatTimeNs } from '../format';
@@ -25,16 +25,23 @@ export const AuditPage: React.FC = () => {
   const [user, setUser] = useState('');
   const [action, setAction] = useState('');
   const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [reloads, setReloads] = useState(0);
   const [err, setErr] = useState<string | null>(null);
 
-  const load = useCallback(() => {
+  // Refetch on action change; the user filter applies on submit.
+  useEffect(() => {
+    const ac = new AbortController();
     setErr(null);
     authApi
-      .audit({ user: user.trim(), action, limit: 500 })
-      .then(setEvents, (e: Error) => setErr(e.message));
-  }, [user, action]);
-  // Refetch on action change; the user filter applies on submit.
-  useEffect(load, [action]);
+      .audit({ user: user.trim(), action, limit: 500 }, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) setEvents(res);
+      })
+      .catch((e: Error) => {
+        if (!ac.signal.aborted) setErr(e.message);
+      });
+    return () => ac.abort();
+  }, [action, reloads]);
 
   return (
     <>
@@ -49,7 +56,7 @@ export const AuditPage: React.FC = () => {
         className="filter-bar"
         onSubmit={(e) => {
           e.preventDefault();
-          load();
+          setReloads((n) => n + 1);
         }}
       >
         <select className="select" value={action} onChange={(e) => setAction(e.target.value)}>

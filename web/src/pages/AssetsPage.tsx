@@ -121,6 +121,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
   const [data, setData] = useState<AssetPage | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  const [opened, setOpened] = useState<{ ip: string; probe?: string } | null>(null);
   const [selected, setSelected] = useState<Asset | null>(null);
 
   const load = useCallback(
@@ -151,15 +152,27 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
     return () => ac.abort();
   }, [load]);
 
-  const openAsset = (asset: Asset) => {
-    const sp = new URLSearchParams({ ip: asset.ip });
-    if (asset.probe) sp.set('probe', asset.probe);
-    getJSON<Asset>(`/api/v1/assets/detail?${sp}`)
+  // Only the row opened last may fill the detail view.
+  useEffect(() => {
+    if (!opened) return;
+    const ac = new AbortController();
+    const sp = new URLSearchParams({ ip: opened.ip });
+    if (opened.probe) sp.set('probe', opened.probe);
+    getJSON<Asset>(`/api/v1/assets/detail?${sp}`, ac.signal)
       .then((a) => {
+        if (ac.signal.aborted) return;
         setSelected(a);
         window.scrollTo(0, 0);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: Error) => {
+        if (!ac.signal.aborted) setErr(e.message);
+      });
+    return () => ac.abort();
+  }, [opened]);
+
+  const closeDetail = () => {
+    setOpened(null);
+    setSelected(null);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -181,7 +194,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
         </div>
       </div>
 
-      {selected && <AssetDetail asset={selected} onClose={() => setSelected(null)} />}
+      {selected && <AssetDetail asset={selected} onClose={closeDetail} />}
 
       <form className="filter-bar" onSubmit={handleSubmit}>
         {manager && (
@@ -269,7 +282,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
                 </tr>
               ) : (
                 data.items.map((a) => (
-                  <tr key={`${a.probe}/${a.ip}`} className="clickable" onClick={() => openAsset(a)}>
+                  <tr key={`${a.probe}/${a.ip}`} className="clickable" onClick={() => setOpened({ ip: a.ip, probe: a.probe })}>
                     {manager && <td className="mono">{a.probe}</td>}
                     <td className="mono" style={{ whiteSpace: 'nowrap' }}>
                       {a.ip}

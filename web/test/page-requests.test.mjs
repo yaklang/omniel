@@ -9,6 +9,7 @@ const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+window.scrollTo = () => {};
 
 const vite = await createServer({
   root: new URL('..', import.meta.url).pathname,
@@ -25,6 +26,9 @@ const { FlowsPage } = await vite.ssrLoadModule('/src/pages/FlowsPage.tsx');
 const { ProtocolsPage } = await vite.ssrLoadModule('/src/pages/ProtocolsPage.tsx');
 const { AlertsPage } = await vite.ssrLoadModule('/src/pages/AlertsPage.tsx');
 const { OverviewPage } = await vite.ssrLoadModule('/src/pages/OverviewPage.tsx');
+const { AuditPage } = await vite.ssrLoadModule('/src/pages/AuditPage.tsx');
+const { FilesPage } = await vite.ssrLoadModule('/src/pages/FilesPage.tsx');
+const { AssetsPage } = await vite.ssrLoadModule('/src/pages/AssetsPage.tsx');
 
 let root;
 let requests;
@@ -126,3 +130,94 @@ test('OverviewPage: a refresh superseded by another window is ignored', async ()
   assert.match(document.querySelector('.error-banner').textContent, /current/);
   assert.equal(button('刷新').disabled, false);
 });
+
+const auditEvent = (target) => ({ ts_ns: 1, ip: '192.0.2.1', action: 'query', target, status: 200 });
+
+test('AuditPage: a superseded response is ignored', async () => {
+  await render(AuditPage);
+  await requests[0].reply([]);
+  await click('查询');
+  await select('login');
+  const [, stale, current] = requests;
+  assert.equal(current.query.get('action'), 'login');
+  assert.equal(stale.signal?.aborted, true);
+
+  await current.reply([auditEvent('current')]);
+  await stale.reply([auditEvent('stale')]);
+  assert.match(document.querySelector('tbody').textContent, /current/);
+});
+
+test('AuditPage: a superseded failure is ignored', async () => {
+  await render(AuditPage);
+  await select('login');
+  const [stale, current] = requests;
+  await current.reply([auditEvent('current')]);
+  await stale.reply({ error: 'stale' }, 500);
+  assert.ok(document.querySelector('.error-banner') === null);
+});
+
+const file = (id) => ({
+  ts_ns: 1, community_id: '', src_ip: '192.0.2.1', src_port: 80, dst_ip: '192.0.2.2', dst_port: 1024,
+  protocol: 'http', direction: 'download', filename: id, size: 1, complete: true, sha256: id, storage: 'stored',
+});
+const asset = (id) => ({
+  ip: id, hostnames: [], macs: [], os_hints: [], ics: [], vlans: [], services: [], domains: [], device: {},
+  claims: [], subdevices: [], subdevices_total: 0, first_seen_ns: 1, last_seen_ns: 1, flows: 1,
+  packets_out: 1, packets_in: 1, bytes_out: 1, bytes_in: 1,
+});
+
+for (const [component, param, row, detail] of [
+  [FilesPage, 'sha256', file, (id) => ({ sha256: id, available: true, sightings: [file(id)], total: 1 })],
+  [AssetsPage, 'ip', asset, asset],
+]) {
+  const ids = ['192.0.2.10', '192.0.2.20'];
+  const open = (i) => act(async () => document.querySelectorAll('tr.clickable')[i].click());
+  const shown = () => document.querySelector('.detail-hero .tuple-flow span')?.textContent;
+  const list = async () => {
+    await render(component);
+    await requests[0].reply({ ...result(2), items: ids.map(row) });
+  };
+
+  test(`${component.name}: the detail view shows the row clicked last`, async () => {
+    await list();
+    await open(0);
+    await open(1);
+    const [, stale, current] = requests;
+    assert.deepEqual([stale, current].map((r) => r.query.get(param)), ids);
+    assert.equal(stale.signal?.aborted, true);
+
+    await current.reply(detail(ids[1]));
+    assert.equal(shown(), ids[1]);
+    await stale.reply(detail(ids[0]));
+    assert.equal(shown(), ids[1]);
+  });
+
+  test(`${component.name}: a superseded detail failure is ignored`, async () => {
+    await list();
+    await open(0);
+    await open(1);
+    const [, stale, current] = requests;
+    await current.reply(detail(ids[1]));
+    await stale.reply({ error: 'stale' }, 500);
+    assert.ok(document.querySelector('.error-banner') === null);
+  });
+
+  test(`${component.name}: a closed detail view stays closed`, async () => {
+    await list();
+    await open(0);
+    await requests[1].reply(detail(ids[0]));
+    await open(1);
+    await click('关闭');
+    await requests[2].reply(detail(ids[1]));
+    assert.equal(shown(), undefined);
+  });
+
+  test(`${component.name}: a row can be opened again`, async () => {
+    await list();
+    await open(0);
+    await requests[1].reply({ error: 'failed' }, 500);
+    await open(0);
+    await requests[2].reply(detail(ids[0]));
+    assert.equal(shown(), ids[0]);
+  });
+}

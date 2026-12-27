@@ -53,7 +53,7 @@ export function atLeast(role: Role | undefined, min: Role): boolean {
 /** Fired by any API call answered with 401; the gate shows the login page. */
 export const UNAUTHORIZED_EVENT = 'omniel-unauthorized';
 
-async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, {
     method,
     headers: {
@@ -61,6 +61,7 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   if (res.status === 401 && !url.endsWith('/login')) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
@@ -103,12 +104,12 @@ export const authApi = {
       'DELETE',
       `/api/v1/auth/users/${encodeURIComponent(name)}/tokens/${encodeURIComponent(id)}`,
     ),
-  audit: (q: { user?: string; action?: string; limit?: number }) => {
+  audit: (q: { user?: string; action?: string; limit?: number }, signal?: AbortSignal) => {
     const sp = new URLSearchParams();
     if (q.user) sp.set('user', q.user);
     if (q.action) sp.set('action', q.action);
     if (q.limit) sp.set('limit', String(q.limit));
-    return call<AuditEvent[]>('GET', `/api/v1/auth/audit?${sp}`);
+    return call<AuditEvent[]>('GET', `/api/v1/auth/audit?${sp}`, undefined, signal);
   },
 };
 
