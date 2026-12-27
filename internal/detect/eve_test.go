@@ -477,6 +477,94 @@ func TestEveReaderRewrittenPastOffset(t *testing.T) {
 	h.stop()
 }
 
+// copyTruncate rotates eve.json to a copy last written at the given time and
+// empties it.
+func (h *eveHarness) copyTruncate(to string, at time.Time) {
+	h.t.Helper()
+	b, err := os.ReadFile(h.path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.write(to, os.O_TRUNC, string(b))
+	if err := os.Chtimes(to, at, at); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Truncate(h.path, 0); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// Lines that copy-truncate rotation moved to the copy before they were read
+// come from there, whether the reader was stopped or running.
+func TestEveReaderCopyTruncateUnread(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.write(h.path+".part", 0, eveLine(1)) // an incomplete copy
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(h.path+".part", past, past); err != nil {
+		t.Fatal(err)
+	}
+	h.copyTruncate(h.path+".1", past.Add(time.Minute))
+	h.append(eveLine(3))
+	h.start()
+	h.waitSIDs(1, 2, 3)
+	h.stop()
+
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(4))
+	h.copyTruncate(h.path+".2", past.Add(2*time.Minute))
+	h.append(eveLine(5) + eveLine(6))
+	for range 2 {
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2, 3, 4, 5, 6)
+}
+
+// Lines read between the copy and the truncation are not in the copy, and
+// nothing is read twice.
+func TestEveReaderCopyTruncateRead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.write(h.path+".1", 0, eveLine(1))
+	h.append(eveLine(2))
+	h.start()
+	h.waitSIDs(1, 2)
+	h.stop()
+	h.write(h.path, os.O_TRUNC, eveLine(3))
+	h.start()
+	h.waitSIDs(1, 2, 3)
+	h.stop()
+}
+
+// A checkpoint at the start of eve.json does not hide the copy.
+func TestEveReaderCopyTruncateNothingRead(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	h.start()
+	h.waitOffset(0)
+	h.stop()
+	h.append(eveLine(1))
+	h.copyTruncate(h.path+".1", time.Now().Add(time.Hour))
+	h.append(eveLine(2))
+	h.start()
+	h.waitSIDs(1, 2)
+	h.stop()
+}
+
 type sinkFunc func(*Alert) error
 
 func (f sinkFunc) WriteAlert(a *Alert) error { return f(a) }
@@ -528,13 +616,17 @@ func TestEveReaderResumeShorterWithoutHead(t *testing.T) {
 	for _, before := range []string{"", eveLine(2)} {
 		h := newEveHarness(t)
 		h.append(before)
-		f, ino, err := openInode(h.path)
+		f, err := os.Open(h.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := f.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
 		tail := &eveTail{}
 		defer tail.close()
-		tail.open(f, evePosition{Inode: ino, Offset: int64(2 * len(eveLine(1)))})
+		tail.open(f, evePosition{Inode: inode(fi), Offset: int64(2 * len(eveLine(1)))})
 		h.write(h.path, os.O_TRUNC, eveLine(2)+eveLine(3)+eveLine(4))
 		if err := (&EveReader{Path: h.path, Sink: h.sink}).drain(context.Background(), tail); err != nil {
 			t.Fatal(err)

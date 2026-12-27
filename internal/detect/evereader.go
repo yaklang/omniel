@@ -77,7 +77,7 @@ func (r *EveReader) Run(ctx context.Context) error {
 }
 
 // resume continues from the checkpoint. If eve.json was rotated while we
-// were stopped, it opens the old file and follow moves on from there.
+// were stopped, follow moves on from the old file.
 func (r *EveReader) resume(t *eveTail) error {
 	if b, err := os.ReadFile(r.Checkpoint); err == nil {
 		_ = json.Unmarshal(b, &t.pos)
@@ -90,21 +90,45 @@ func (r *EveReader) resume(t *eveTail) error {
 		// Checkpoint written before ModTime existed.
 		t.pos.ModTime = fi.ModTime()
 	}
+	return r.locate(t)
+}
+
+// locate opens the file that holds the position: its own or, after
+// copy-truncate rotation, the copy. If both are gone, reading goes on with the
+// next file.
+func (r *EveReader) locate(t *eveTail) error {
+	t.close()
+	var found *os.File
+	pos, size := t.pos, int64(-1)
 	paths, _ := filepath.Glob(r.Path + "*")
 	for _, p := range paths {
-		f, ino, err := openInode(p)
+		f, err := os.Open(p)
 		if err != nil {
 			continue
 		}
-		// A new file can have the inode number of a deleted one.
-		if ino != t.pos.Inode || !t.pos.in(f) {
-			f.Close()
-			continue
+		fi, err := f.Stat()
+		switch {
+		case err != nil || !t.pos.startsIn(f):
+		case inode(fi) == t.pos.Inode && fi.Size() >= t.pos.Offset:
+			if t.pos.Offset == 0 && p == filepath.Clean(r.Path) {
+				break // unread, so files rotated since come first
+			}
+			found.Close()
+			t.open(f, t.pos)
+			return nil
+		// The most complete copy. It can miss lines read before the truncation.
+		case inode(fi) != t.pos.Inode && len(t.pos.Head) > 0 && fi.Size() > size:
+			f, found = found, f
+			size = fi.Size()
+			pos.Inode, pos.Offset = inode(fi), min(t.pos.Offset, size)
 		}
-		t.open(f, t.pos)
-		return nil
+		f.Close()
 	}
-	return r.reopen(t)
+	if found == nil {
+		return r.reopen(t)
+	}
+	t.open(found, pos)
+	return r.save(t)
 }
 
 // reopen starts the file after a position whose own file is gone: the oldest
@@ -129,13 +153,17 @@ func (r *EveReader) reopen(t *eveTail) error {
 	return r.save(t)
 }
 
-// drain delivers every complete line and checkpoints the new position. It
-// starts over if the file was truncated since the last pass.
+// drain delivers every complete line and checkpoints the new position. If the
+// file was truncated since the last pass, it first finishes the copy.
 func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 	if t.f == nil {
 		return nil
 	}
-	t.checkTruncated()
+	if !t.pos.in(t.f) {
+		if err := r.locate(t); err != nil || t.f == nil {
+			return err
+		}
+	}
 	start := t.pos.Offset
 	for ctx.Err() == nil {
 		line, err := t.br.ReadBytes('\n')
@@ -320,17 +348,14 @@ func (t *eveTail) open(f *os.File, pos evePosition) {
 // with the bytes read before.
 func (p evePosition) in(f *os.File) bool {
 	fi, err := f.Stat()
-	head := make([]byte, len(p.Head))
-	n, _ := f.ReadAt(head, 0)
-	return err == nil && fi.Size() >= p.Offset && bytes.Equal(head[:n], p.Head)
+	return err == nil && fi.Size() >= p.Offset && p.startsIn(f)
 }
 
-// checkTruncated rewinds when the file no longer holds the position, as after
-// copy-truncate rotation.
-func (t *eveTail) checkTruncated() {
-	if !t.pos.in(t.f) {
-		t.open(t.f, evePosition{Inode: t.pos.Inode})
-	}
+// startsIn reports whether f starts with the bytes read before.
+func (p evePosition) startsIn(f *os.File) bool {
+	head := make([]byte, len(p.Head))
+	n, _ := f.ReadAt(head, 0)
+	return bytes.Equal(head[:n], p.Head)
 }
 
 func (t *eveTail) close() {
@@ -338,19 +363,6 @@ func (t *eveTail) close() {
 		t.f.Close()
 		t.f = nil
 	}
-}
-
-func openInode(path string) (*os.File, uint64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, 0, err
-	}
-	return f, inode(fi), nil
 }
 
 func inode(fi fs.FileInfo) uint64 {
