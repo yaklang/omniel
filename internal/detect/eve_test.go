@@ -16,6 +16,18 @@ import (
 	"github.com/yaklang/omniel/internal/pipeline"
 )
 
+// A reverse proxy names its client in X-Forwarded-For; the header is free text.
+func TestParseEveForwardedFor(t *testing.T) {
+	for xff, want := range map[string]string{
+		"203.0.113.7": "203.0.113.7", "2001:db8::5": "2001:db8::5", "::ffff:203.0.113.7": "203.0.113.7", "<script>": "", "": "",
+	} {
+		a, err := ParseEve(fmt.Appendf(nil, `{"timestamp":"2026-12-27T20:05:41.043135+0000","event_type":"alert","proto":"TCP","alert":{"signature_id":9200001,"xff":%q}}`, xff))
+		if err != nil || a.XFF != want {
+			t.Errorf("%q: %q, %v, want %q", xff, a.XFF, err, want)
+		}
+	}
+}
+
 func TestParseEve(t *testing.T) {
 	data, err := os.ReadFile("testdata/eve.json")
 	if err != nil {

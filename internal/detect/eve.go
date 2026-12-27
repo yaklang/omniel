@@ -2,6 +2,7 @@ package detect
 
 import (
 	"encoding/json"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ type eveRecord struct {
 		Signature   string `json:"signature"`
 		Category    string `json:"category"`
 		Severity    uint8  `json:"severity"`
+		XFF         string `json:"xff"`
 	} `json:"alert"`
 	Anomaly *struct {
 		AppProto string `json:"app_proto"`
@@ -73,6 +75,9 @@ func ParseEve(line []byte) (*Alert, error) {
 		a.Category = r.Alert.Category
 		a.Severity = r.Alert.Severity
 		a.Action = r.Alert.Action
+		if ip, err := netip.ParseAddr(r.Alert.XFF); err == nil {
+			a.XFF = ip.Unmap().String()
+		}
 	case r.Anomaly != nil:
 		a.Signature = r.Anomaly.Event
 		a.Category = "anomaly/" + r.Anomaly.Type

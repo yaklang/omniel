@@ -219,6 +219,7 @@ func (s *Sink) WriteAlert(a *detect.Alert) error {
 		},
 		Source: a.Source, Type: a.Type, SignatureID: a.SignatureID, Signature: a.Signature,
 		Category: a.Category, Severity: a.Severity, AppProto: a.AppProto, Action: a.Action, Detail: a.Detail,
+		XFF: a.XFF,
 	})
 	c.mu.Unlock()
 	return nil

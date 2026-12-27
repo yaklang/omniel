@@ -30,6 +30,14 @@ docker run -d --name omniel-suricata --net host --cap-add NET_ADMIN --cap-add NE
 Replaying a capture needs an explicit log directory:
 `suricata -c suricata.yaml -l /var/log/suricata -r capture.pcap -k none`.
 
+## Reverse proxies
+
+Behind a reverse proxy every request has the proxy's address. Suricata also
+records the last `X-Forwarded-For` address (`xff` in `suricata.yaml.tmpl`), which
+Omniel stores as `forwarded_for` and shows with the alert. The proxy must set the
+header itself. A client that reaches the sensor's network without a proxy can put
+any address there.
+
 ## Rules
 
 - `omniel.rules`: gaps in the ET Open rules (time-based SQL injection with

@@ -304,7 +304,7 @@ func (s *ClickHouseStore) QueryAlerts(ctx context.Context, f AlertFilter) (Alert
 	var raw []chAlertRow
 	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail)) AS id,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, source, type, signature_id, signature, category, severity,
-	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail
+	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail, forwarded_for
 FROM `+alerts+` `+where+`
 ORDER BY ts DESC
 LIMIT {limit:UInt32} OFFSET {offset:UInt64}
@@ -828,6 +828,7 @@ type chAlertRow struct {
 	AppProto    string     `json:"app_proto"`
 	Action      string     `json:"action"`
 	Detail      string     `json:"detail"`
+	XFF         string     `json:"forwarded_for"`
 }
 
 func (r chAlertRow) toAlert() Alert {
@@ -850,6 +851,7 @@ func (r chAlertRow) toAlert() Alert {
 		AppProto:    r.AppProto,
 		Action:      r.Action,
 		Detail:      r.Detail,
+		XFF:         r.XFF,
 	}
 }
 

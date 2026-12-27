@@ -69,6 +69,13 @@ outputs:
       filename: eve.json
       community-id: yes
       community-id-seed: 0
+      # Behind a reverse proxy the packets come from the proxy. Record the
+      # client it names; a client without a proxy can write any address.
+      xff:
+        enabled: yes
+        mode: extra-data
+        deployment: reverse
+        header: X-Forwarded-For
       types:
         - alert:
             tagged-packets: no
