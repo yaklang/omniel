@@ -193,3 +193,54 @@ for (const role of ['analyst', 'viewer']) {
     assert.equal(cell.colSpan, cell.closest('table').querySelectorAll('th').length);
   });
 }
+
+const HEALTH = 'GET /api/v1/health';
+const PILL = '.health-pill';
+const degraded = () => Response.json({ status: 'degraded', backend: 'manager', error: 'store down' }, { status: 503 });
+
+// Opens the overview as an admin and returns a function that runs the next
+// scheduled health check.
+const openWithHealth = async (t, health) => {
+  let next;
+  t.mock.method(window, 'setTimeout', (fn) => {
+    next = fn;
+    return 0;
+  });
+  window.history.replaceState(null, '', '/');
+  api = { ...pages('admin'), [HEALTH]: health };
+  await render(App);
+  return () => act(async () => {
+    next();
+    await settle();
+  });
+};
+
+test('App: a degraded manager keeps its name and the probe page', async (t) => {
+  await openWithHealth(t, degraded);
+  assert.equal(document.querySelector(PILL).textContent, '后端 manager (degraded)');
+  assert.ok(button('探针管理'));
+});
+
+for (const [name, health] of [
+  ['a network error', () => Promise.reject(new TypeError('failed'))],
+  ['a response that is not JSON', () => new Response('unavailable', { status: 503 })],
+  ['a JSON response without a backend', () => Response.json({ error: 'failed' }, { status: 502 })],
+]) {
+  test(`App: ${name} shows the backend as offline`, async (t) => {
+    await openWithHealth(t, health);
+    assert.equal(document.querySelector(PILL).textContent, '后端 offline (degraded)');
+    assert.equal(button('探针管理'), undefined);
+  });
+}
+
+test('App: the backend status follows later health checks', async (t) => {
+  const check = await openWithHealth(t, () => Promise.reject(new TypeError('failed')));
+  api[HEALTH] = degraded;
+  await check();
+  assert.equal(document.querySelector(PILL).textContent, '后端 manager (degraded)');
+  api[HEALTH] = { status: 'ok', backend: 'manager' };
+  await check();
+  assert.equal(document.querySelector(PILL).textContent, '后端 manager (ok)');
+  assert.ok(button('探针管理'));
+  assert.equal(count(HEALTH), 3);
+});

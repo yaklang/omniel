@@ -87,6 +87,8 @@ function routeToUrl(r: Route): string {
   }
 }
 
+const HEALTH_INTERVAL_MS = 15000;
+
 export const App: React.FC = () => {
   const [route, setRoute] = useState<Route>(() => parseLocation());
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -109,10 +111,21 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const ac = new AbortController();
-    fetchHealth(ac.signal)
-      .then(setHealth)
-      .catch(() => setHealth({ status: 'degraded', backend: 'offline' }));
-    return () => ac.abort();
+    let timer: number | undefined;
+    const check = () => {
+      fetchHealth(ac.signal)
+        .catch((): HealthStatus => ({ status: 'degraded', backend: 'offline' }))
+        .then((h) => {
+          if (ac.signal.aborted) return;
+          setHealth(h);
+          timer = window.setTimeout(check, HEALTH_INTERVAL_MS);
+        });
+    };
+    check();
+    return () => {
+      ac.abort();
+      window.clearTimeout(timer);
+    };
   }, []);
 
   const openFlow = useCallback(
