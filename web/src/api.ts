@@ -133,11 +133,15 @@ export function fetchAlerts(q: AlertQuery, signal?: AbortSignal): Promise<AlertP
   );
 }
 
+// JSON.parse rounds current Unix nanoseconds to a multiple of 256. Widening the
+// range by one step on each side keeps the first and last packet inside it.
+const NS_STEP = 256;
+
 export function buildPCAPUrl(communityId: string, startNs?: number, endNs?: number, vlan?: number, probe?: string): string {
   return `/api/v1/flows/pcap${qs({
     community_id: communityId,
-    start_ns: startNs,
-    end_ns: endNs,
+    start_ns: startNs && startNs - NS_STEP,
+    end_ns: endNs && endNs + NS_STEP,
     vlan: vlan?.toString(), // qs drops the number 0, which means untagged
     probe,
   })}`;
