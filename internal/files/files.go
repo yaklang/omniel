@@ -122,14 +122,33 @@ func NewRecorder(opt Options) *Recorder {
 	return r
 }
 
-// CaptureOptions turn on shark's file extraction with this recorder.
+// Shark's bounds for one HTTP message or FTP file: its defaults, which are
+// only raised, and the largest message it accepts. A TFTP file is always
+// limited to 16 MiB.
+const (
+	defaultAssembly  = 16 << 20
+	defaultBuffered  = 128 << 20
+	maxMessage       = 64 << 20
+	httpMessageExtra = 1 << 20 // header and chunk framing around a body
+)
+
+// CaptureOptions turn on shark's file extraction with this recorder. With a
+// vault, files up to the policy's size fit shark's assembly limits as far as
+// shark allows.
 func (r *Recorder) CaptureOptions() []shark.CaptureOption {
 	x := pcaputil.FileExtraction{}
+	opts := []shark.CaptureOption{pcaputil.WithOnFile(r.Handle)}
 	if r.opt.Vault != nil {
-		x.MaxContentBytes = int(r.opt.Policy.MaxFileSize)
-		x.MaxBufferedBytes = max(64<<20, 2*r.opt.Policy.MaxFileSize)
+		size := r.opt.Policy.MaxFileSize
+		x.MaxContentBytes = int(size)
+		x.MaxBufferedBytes = max(64<<20, 2*size)
+		message := int(min(max(size+httpMessageExtra, defaultAssembly), maxMessage))
+		ftp := int(min(max(size, defaultAssembly), pcaputil.MaxFTPFileBytes))
+		opts = append(opts,
+			pcaputil.WithProtocolBudget(message, max(defaultBuffered, 4*message)),
+			pcaputil.WithProtocolFTPFileAssembly(ftp))
 	}
-	return []shark.CaptureOption{pcaputil.WithFileExtraction(x), pcaputil.WithOnFile(r.Handle)}
+	return append(opts, pcaputil.WithFileExtraction(x))
 }
 
 // Handle records one file. Several cores call it concurrently.
