@@ -30,6 +30,13 @@ const (
 // kicks in.
 var hashSlots = make(chan struct{}, 4)
 
+// hashInSlot is hashPassword for requests: it waits for a free hash slot.
+func hashInSlot(pw string) string {
+	hashSlots <- struct{}{}
+	defer func() { <-hashSlots }()
+	return hashPassword(pw)
+}
+
 type principal struct {
 	user    string
 	role    Role
@@ -271,9 +278,7 @@ func (s *Service) handlePassword(w http.ResponseWriter, r *http.Request, p princ
 	if status != http.StatusOK {
 		return
 	}
-	hashSlots <- struct{}{}
-	hash := hashPassword(req.New) // outside update, which blocks every user lookup
-	<-hashSlots
+	hash := hashInSlot(req.New) // outside update, which blocks every user lookup
 	err := s.users.update(func(users map[string]*userRecord) error {
 		u, ok := users[p.user]
 		if !ok {
@@ -398,7 +403,7 @@ func (s *Service) handleCreateUser(w http.ResponseWriter, r *http.Request, p pri
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rec := &userRecord{Name: req.Name, Role: role, Password: hashPassword(req.Password), CreatedNs: s.now().UnixNano()}
+	rec := &userRecord{Name: req.Name, Role: role, Password: hashInSlot(req.Password), CreatedNs: s.now().UnixNano()}
 	err = s.users.update(func(users map[string]*userRecord) error {
 		if _, ok := users[req.Name]; ok {
 			return errExists
@@ -440,7 +445,7 @@ func (s *Service) handleUpdateUser(w http.ResponseWriter, r *http.Request, p pri
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		hash = hashPassword(*req.Password)
+		hash = hashInSlot(*req.Password)
 		changes = append(changes, "password")
 	}
 	if req.Disabled != nil {

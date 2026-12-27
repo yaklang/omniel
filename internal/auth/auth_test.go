@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -559,6 +560,21 @@ func duringPasswordCheck(fn func(), requests ...func()) {
 	wg.Wait()
 }
 
+// resetPassword saves a reset as handleUpdateUser does, but without a hash
+// slot, so it also works inside duringPasswordCheck.
+func (e *env) resetPassword(name, pw string) {
+	e.t.Helper()
+	hash := hashPassword(pw)
+	err := e.s.users.update(func(users map[string]*userRecord) error {
+		users[name].Password = hash
+		return nil
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.s.sessions.dropUser(name, "")
+}
+
 func TestPasswordResetEndsConcurrentLogin(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
@@ -567,12 +583,12 @@ func TestPasswordResetEndsConcurrentLogin(t *testing.T) {
 	for round := range 30 {
 		next := fmt.Sprintf("reset-password-%d", round)
 		var cookie string
-		var code, reset int
+		var code int
 		duringPasswordCheck(func() {
-			reset = e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": next}).Code
+			e.resetPassword("vic", next)
 		}, func() { cookie, code = e.login("vic", pw) })
-		if reset != http.StatusOK || code != http.StatusUnauthorized || cookie != "" {
-			t.Fatalf("round %d: reset %d, login with the replaced password %d", round, reset, code)
+		if code != http.StatusUnauthorized || cookie != "" {
+			t.Fatalf("round %d: login with the replaced password %d", round, code)
 		}
 		for id, s := range e.s.sessions.m {
 			if s.user == "vic" {
@@ -591,14 +607,14 @@ func TestPasswordChangeKeepsConcurrentReset(t *testing.T) {
 	pw := "vic-password-1"
 	for round := range 30 {
 		next := fmt.Sprintf("reset-password-%d", round)
-		var change, reset int
+		var change int
 		duringPasswordCheck(func() {
-			reset = e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": next}).Code
+			e.resetPassword("vic", next)
 		}, func() {
 			change = e.do("POST", "/api/v1/auth/password", vic, map[string]string{"current": pw, "new": "own-password-1"}).Code
 		})
-		if reset != http.StatusOK || change != http.StatusConflict {
-			t.Fatalf("round %d: reset %d, change %d", round, reset, change)
+		if change != http.StatusConflict {
+			t.Fatalf("round %d: change %d", round, change)
 		}
 		vic = e.mustLogin("vic", next)
 		pw = next
@@ -672,6 +688,27 @@ func TestPasswordChangeHashesOutsideUserLock(t *testing.T) {
 	e.mustLogin("admin", "admin-password-2")
 }
 
+func TestAdminPasswordHashesTakeSlot(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	var slots []int
+	orig := rand.Reader
+	t.Cleanup(func() { rand.Reader = orig })
+	rand.Reader = saltReader{orig, func() { slots = append(slots, len(hashSlots)) }}
+	create := e.do("POST", "/api/v1/auth/users", admin, map[string]string{"name": "vic", "role": "viewer", "password": "vic-password-1"}).Code
+	reset := e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": "vic-password-2"}).Code
+	if create != http.StatusCreated || reset != http.StatusOK {
+		t.Fatalf("create %d, reset %d", create, reset)
+	}
+	if !slices.Equal(slots, []int{1, 1}) {
+		t.Errorf("hash slots taken while hashing %v, want [1 1]", slots)
+	}
+	if n := len(hashSlots); n != 0 {
+		t.Errorf("%d hash slots still taken", n)
+	}
+	e.mustLogin("vic", "vic-password-2")
+}
+
 func TestAPITokens(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
@@ -737,6 +774,49 @@ func TestAuditEndpoint(t *testing.T) {
 	json.Unmarshal(w.Body.Bytes(), &events)
 	if len(events) != 3 || events[0].Action != actionLogin || events[0].User != "vic" || events[1].Action != actionUserCreate {
 		t.Fatalf("newest first: %+v", events)
+	}
+}
+
+func TestAuditAfterPartialLine(t *testing.T) {
+	for name, old := range map[string]string{
+		"partial":    `{"ts_ns":1,"action":"lo`,
+		"no newline": `{"ts_ns":1,"action":"logout"}`,
+		"complete":   `{"ts_ns":1,"action":"logout"}` + "\n",
+		"empty":      "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a, err := openAudit(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.close()
+			a.write(AuditEvent{TimeNs: 2, Action: actionLogin})
+			a.write(AuditEvent{TimeNs: 3, Action: actionQuery})
+			var want []int64
+			if json.Valid([]byte(old)) {
+				want = []int64{3, 2, 1}
+			} else {
+				want = []int64{3, 2}
+			}
+			events, err := a.tail(10, func(*AuditEvent) bool { return true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, e := range events {
+				got = append(got, e.TimeNs)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("events %v, want %v", got, want)
+			}
+			if b, _ := os.ReadFile(path); bytes.HasPrefix(b, []byte("\n")) || bytes.Contains(b, []byte("\n\n")) {
+				t.Errorf("empty line in %q", b)
+			}
+		})
 	}
 }
 
@@ -821,6 +901,66 @@ func TestSelfSignedHTTPS(t *testing.T) {
 	// Go's TLS server answers plain HTTP with a bare 400.
 	if resp, err := http.Get("http://" + ln.Addr().String() + "/api/v1/health"); err == nil && resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("plain HTTP on the TLS listener: %d", resp.StatusCode)
+	}
+}
+
+func TestSelfSignedReplacesPartialFiles(t *testing.T) {
+	for _, name := range []string{"tls.crt", "tls.key"} {
+		for _, half := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s half=%v", name, half), func(t *testing.T) {
+				dir := t.TempDir()
+				if _, err := loadSelfSigned(dir, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, name)
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				size := 0
+				if half {
+					size = len(b) / 2
+				}
+				if err := os.Truncate(path, int64(size)); err != nil {
+					t.Fatal(err)
+				}
+				first, err := loadSelfSigned(dir, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				again, err := loadSelfSigned(dir, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(first.Certificate[0], again.Certificate[0]) {
+					t.Error("new certificate not reused")
+				}
+			})
+		}
+	}
+}
+
+func TestSelfSignedKeepsMismatchedPair(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadSelfSigned(dir, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := selfSigned(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath, certPath := filepath.Join(dir, "tls.key"), filepath.Join(dir, "tls.crt")
+	if err := os.WriteFile(keyPath, key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := os.ReadFile(certPath)
+	if _, err := loadSelfSigned(dir, time.Now()); err == nil {
+		t.Error("mismatched pair accepted")
+	}
+	keyAfter, _ := os.ReadFile(keyPath)
+	certAfter, _ := os.ReadFile(certPath)
+	if !bytes.Equal(key, keyAfter) || !bytes.Equal(cert, certAfter) {
+		t.Error("complete files were replaced")
 	}
 }
 
