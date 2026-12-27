@@ -35,8 +35,13 @@ function qs(params: Record<string, string | number | undefined>): string {
   return s ? `?${s}` : '';
 }
 
-export function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
-  return getJSON<HealthStatus>('/api/v1/health', signal);
+/** Also resolves with the body of a 503, which a reachable but degraded backend sends. */
+export async function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
+  const res = await fetch('/api/v1/health', { signal });
+  if (res.status === 401) window.dispatchEvent(new Event('omniel-unauthorized'));
+  const body = (await res.json()) as Partial<HealthStatus>;
+  if (!body.status || !body.backend) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return body as HealthStatus;
 }
 
 export function fetchOverview(window: string, signal?: AbortSignal): Promise<Overview> {

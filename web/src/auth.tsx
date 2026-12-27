@@ -50,8 +50,10 @@ export function atLeast(role: Role | undefined, min: Role): boolean {
   return !!role && RANK[role] >= RANK[min];
 }
 
-/** Fired by any API call answered with 401; the gate shows the login page. */
+/** Fired when a 401 means there is no session; the gate shows the login page. */
 export const UNAUTHORIZED_EVENT = 'omniel-unauthorized';
+
+const PASSWORD_URL = '/api/v1/auth/password';
 
 async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, {
@@ -63,7 +65,10 @@ async function call<T>(method: string, url: string, body?: unknown, signal?: Abo
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal,
   });
-  if (res.status === 401 && !url.endsWith('/login')) {
+  if (res.status === 401 && url === PASSWORD_URL) {
+    // Also the answer to a wrong current password: /me fires the event if the session is gone.
+    authApi.me().catch(() => {});
+  } else if (res.status === 401 && !url.endsWith('/login')) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
   if (!res.ok) {
@@ -85,7 +90,7 @@ export const authApi = {
     call<Me>('POST', '/api/v1/auth/login', { username, password }),
   logout: () => call<void>('POST', '/api/v1/auth/logout'),
   changePassword: (current: string, next: string) =>
-    call<void>('POST', '/api/v1/auth/password', { current, new: next }),
+    call<void>('POST', PASSWORD_URL, { current, new: next }),
   tokens: () => call<ApiToken[]>('GET', '/api/v1/auth/tokens'),
   createToken: (name: string, expiresDays: number) =>
     call<ApiToken & { token: string }>('POST', '/api/v1/auth/tokens', {

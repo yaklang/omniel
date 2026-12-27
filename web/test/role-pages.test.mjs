@@ -7,6 +7,7 @@ import { createServer } from 'vite';
 const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
+globalThis.Event = dom.window.Event; // jsdom does not dispatch events of Node's own class
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 window.scrollTo = () => {};
 
@@ -193,3 +194,87 @@ for (const role of ['analyst', 'viewer']) {
     assert.equal(cell.colSpan, cell.closest('table').querySelectorAll('th').length);
   });
 }
+
+const HEALTH = 'GET /api/v1/health';
+const PILL = '.health-pill';
+const degraded = () => Response.json({ status: 'degraded', backend: 'manager', error: 'store down' }, { status: 503 });
+
+// Opens the overview as an admin and returns a function that runs the next
+// scheduled health check.
+const openWithHealth = async (t, health) => {
+  let next;
+  t.mock.method(window, 'setTimeout', (fn) => {
+    next = fn;
+    return 0;
+  });
+  window.history.replaceState(null, '', '/');
+  api = { ...pages('admin'), [HEALTH]: health };
+  await render(App);
+  return () => act(async () => {
+    next();
+    await settle();
+  });
+};
+
+test('App: a degraded manager keeps its name and the probe page', async (t) => {
+  await openWithHealth(t, degraded);
+  assert.equal(document.querySelector(PILL).textContent, '后端 manager (degraded)');
+  assert.ok(button('探针管理'));
+});
+
+for (const [name, health] of [
+  ['a network error', () => Promise.reject(new TypeError('failed'))],
+  ['a response that is not JSON', () => new Response('unavailable', { status: 503 })],
+  ['a JSON response without a backend', () => Response.json({ error: 'failed' }, { status: 502 })],
+]) {
+  test(`App: ${name} shows the backend as offline`, async (t) => {
+    await openWithHealth(t, health);
+    assert.equal(document.querySelector(PILL).textContent, '后端 offline (degraded)');
+    assert.equal(button('探针管理'), undefined);
+  });
+}
+
+test('App: the backend status follows later health checks', async (t) => {
+  const check = await openWithHealth(t, () => Promise.reject(new TypeError('failed')));
+  api[HEALTH] = degraded;
+  await check();
+  assert.equal(document.querySelector(PILL).textContent, '后端 manager (degraded)');
+  api[HEALTH] = { status: 'ok', backend: 'manager' };
+  await check();
+  assert.equal(document.querySelector(PILL).textContent, '后端 manager (ok)');
+  assert.ok(button('探针管理'));
+  assert.equal(count(HEALTH), 3);
+});
+
+const changePassword = async (sessionAlive) => {
+  const me = 'GET /api/v1/auth/me';
+  const unauthorized = (error) => () => Response.json({ error }, { status: 401 });
+  api = {
+    [me]: { user: 'user_a', role: 'analyst', via: 'session' },
+    'GET /api/v1/auth/tokens': [],
+    'POST /api/v1/auth/password': unauthorized('wrong password'),
+  };
+  await render(AccountPage);
+  if (!sessionAlive) api[me] = unauthorized('session expired');
+  const inputs = document.querySelectorAll('input[type="password"]');
+  await act(async () => {
+    for (const el of inputs) {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, 'password-a');
+      el.dispatchEvent(new window.Event('input', { bubbles: true }));
+    }
+  });
+  await click(document.querySelector('form button[type="submit"]'));
+};
+const title = () => document.querySelector('.page-title')?.textContent;
+
+test('AccountPage: a wrong current password shows an error and keeps the session', async () => {
+  await changePassword(true);
+  assert.equal(title(), '我的账户');
+  assert.match(document.querySelector('form').textContent, /修改失败：wrong password/);
+});
+
+test('AccountPage: changing the password in an ended session leads to the login page', async () => {
+  await changePassword(false);
+  assert.equal(title(), undefined);
+  assert.ok(document.querySelector('input[autocomplete="username"]'));
+});
