@@ -64,6 +64,7 @@ export interface Alert {
 export interface FlowDetail {
   flow: Flow;
   protocols: ProtocolLog[];
+  protocols_total: number;
   alerts: Alert[];
 }
 

@@ -104,9 +104,10 @@ func (s *MockStore) GetFlow(_ context.Context, communityID string) (*FlowDetail,
 
 	found.AlertCount = len(alerts)
 	return &FlowDetail{
-		Flow:      *found,
-		Protocols: protos,
-		Alerts:    alerts,
+		Flow:           *found,
+		Protocols:      protos,
+		ProtocolsTotal: len(protos),
+		Alerts:         alerts,
 	}, nil
 }
 

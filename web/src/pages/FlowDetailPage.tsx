@@ -12,6 +12,9 @@ import {
 } from '../format';
 import type { FlowDetail } from '../types';
 
+// Notes that a list holds only the latest entries of total.
+const latestOnly = (shown: number, total: number) => (shown < total ? ` · 仅显示最新 ${shown} 条` : '');
+
 interface FlowDetailPageProps {
   communityId: string;
   probe?: string;
@@ -61,7 +64,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
     );
   }
 
-  const { flow, protocols, alerts } = detail;
+  const { flow, protocols, protocols_total: protocolsTotal, alerts } = detail;
   const c2sPct = flow.total_bytes > 0 ? (flow.bytes_c2s / flow.total_bytes) * 100 : 50;
   const flagsC2S = formatTCPFlags(flow.tcp_flags_c2s);
   const flagsS2C = formatTCPFlags(flow.tcp_flags_s2c);
@@ -116,7 +119,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
               <span className="badge badge-trans">关闭原因: {flow.close_reason}</span>
             )}
             {alerts.length > 0 && (
-              <span className="badge badge-critical">{alerts.length} 条关联告警</span>
+              <span className="badge badge-critical">{flow.alert_count} 条关联告警</span>
             )}
           </div>
         </div>
@@ -165,8 +168,8 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
       {alerts.length > 0 && (
         <section className="panel">
           <div className="panel-head">
-            <h2 className="panel-title">关联威胁告警 ({alerts.length})</h2>
-            <span className="text-muted">通过 Community ID v1 关联</span>
+            <h2 className="panel-title">关联威胁告警 ({flow.alert_count})</h2>
+            <span className="text-muted">通过 Community ID v1 关联{latestOnly(alerts.length, flow.alert_count)}</span>
           </div>
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {alerts.map((al) => (
@@ -198,8 +201,8 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
 
       <section className="panel">
         <div className="panel-head">
-          <h2 className="panel-title">协议解析字段树 ({protocols.length} 条事件)</h2>
-          <span className="text-muted">shark 协议解析结构 · 支持字段搜索与 JSON 切换</span>
+          <h2 className="panel-title">协议解析字段树 ({protocolsTotal} 条事件)</h2>
+          <span className="text-muted">shark 协议解析结构 · 支持字段搜索与 JSON 切换{latestOnly(protocols.length, protocolsTotal)}</span>
         </div>
         <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {protocols.length === 0 ? (
