@@ -337,21 +337,22 @@ func (w *writer) seal() error {
 	if err := w.save(w.current.Load().index); err != nil {
 		return err
 	}
-	if err := w.file.Close(); err != nil {
+	if err := w.file.Close(); err != nil && !errors.Is(err, os.ErrClosed) { // closed by a failed seal
 		return err
 	}
 	w.active = nil
 	return nil
 }
 
-// Close seals all cores after capture has stopped. Export remains available.
+// Close seals all blocks after capture has stopped, including those that
+// failed to seal when they were rotated out. Export remains available.
 func (s *Store) Close() error {
 	s.closing.Do(func() {
 		s.closed.Store(true)
-		for i, w := range s.cores {
-			if w != nil {
+		clear(s.cores)
+		for _, b := range slices.Clone(s.blocks) { // seal may evict blocks
+			if w := b.active; w != nil {
 				s.closeErr = errors.Join(s.closeErr, s.seal(w))
-				s.cores[i] = nil
 			}
 		}
 	})
