@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -559,6 +560,21 @@ func duringPasswordCheck(fn func(), requests ...func()) {
 	wg.Wait()
 }
 
+// resetPassword saves a reset as handleUpdateUser does, but without a hash
+// slot, so it also works inside duringPasswordCheck.
+func (e *env) resetPassword(name, pw string) {
+	e.t.Helper()
+	hash := hashPassword(pw)
+	err := e.s.users.update(func(users map[string]*userRecord) error {
+		users[name].Password = hash
+		return nil
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.s.sessions.dropUser(name, "")
+}
+
 func TestPasswordResetEndsConcurrentLogin(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
@@ -567,12 +583,12 @@ func TestPasswordResetEndsConcurrentLogin(t *testing.T) {
 	for round := range 30 {
 		next := fmt.Sprintf("reset-password-%d", round)
 		var cookie string
-		var code, reset int
+		var code int
 		duringPasswordCheck(func() {
-			reset = e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": next}).Code
+			e.resetPassword("vic", next)
 		}, func() { cookie, code = e.login("vic", pw) })
-		if reset != http.StatusOK || code != http.StatusUnauthorized || cookie != "" {
-			t.Fatalf("round %d: reset %d, login with the replaced password %d", round, reset, code)
+		if code != http.StatusUnauthorized || cookie != "" {
+			t.Fatalf("round %d: login with the replaced password %d", round, code)
 		}
 		for id, s := range e.s.sessions.m {
 			if s.user == "vic" {
@@ -591,14 +607,14 @@ func TestPasswordChangeKeepsConcurrentReset(t *testing.T) {
 	pw := "vic-password-1"
 	for round := range 30 {
 		next := fmt.Sprintf("reset-password-%d", round)
-		var change, reset int
+		var change int
 		duringPasswordCheck(func() {
-			reset = e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": next}).Code
+			e.resetPassword("vic", next)
 		}, func() {
 			change = e.do("POST", "/api/v1/auth/password", vic, map[string]string{"current": pw, "new": "own-password-1"}).Code
 		})
-		if reset != http.StatusOK || change != http.StatusConflict {
-			t.Fatalf("round %d: reset %d, change %d", round, reset, change)
+		if change != http.StatusConflict {
+			t.Fatalf("round %d: change %d", round, change)
 		}
 		vic = e.mustLogin("vic", next)
 		pw = next
@@ -670,6 +686,27 @@ func TestPasswordChangeHashesOutsideUserLock(t *testing.T) {
 		t.Errorf("%d hash slots taken while hashing, want 1", slots)
 	}
 	e.mustLogin("admin", "admin-password-2")
+}
+
+func TestAdminPasswordHashesTakeSlot(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	var slots []int
+	orig := rand.Reader
+	t.Cleanup(func() { rand.Reader = orig })
+	rand.Reader = saltReader{orig, func() { slots = append(slots, len(hashSlots)) }}
+	create := e.do("POST", "/api/v1/auth/users", admin, map[string]string{"name": "vic", "role": "viewer", "password": "vic-password-1"}).Code
+	reset := e.do("PATCH", "/api/v1/auth/users/vic", admin, map[string]string{"password": "vic-password-2"}).Code
+	if create != http.StatusCreated || reset != http.StatusOK {
+		t.Fatalf("create %d, reset %d", create, reset)
+	}
+	if !slices.Equal(slots, []int{1, 1}) {
+		t.Errorf("hash slots taken while hashing %v, want [1 1]", slots)
+	}
+	if n := len(hashSlots); n != 0 {
+		t.Errorf("%d hash slots still taken", n)
+	}
+	e.mustLogin("vic", "vic-password-2")
 }
 
 func TestAPITokens(t *testing.T) {
