@@ -17,15 +17,21 @@ import (
 )
 
 // loadSelfSigned reuses dir/tls.crt and dir/tls.key, creating them on first
-// start, so browsers keep their certificate exception across restarts.
+// start, so browsers keep their certificate exception across restarts. A file
+// cut short by an interrupted first start counts as missing.
 func loadSelfSigned(dir string, now time.Time) (tls.Certificate, error) {
 	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-	if !errors.Is(err, os.ErrNotExist) {
+	if !errors.Is(err, os.ErrNotExist) && !partialPEM(certPath) && !partialPEM(keyPath) {
 		return cert, err
 	}
 	certPEM, keyPEM, err := selfSigned(now)
 	if err != nil {
+		return cert, err
+	}
+	// Without the old certificate, an interruption from here on leaves a
+	// missing or partial file, never a complete pair that does not match.
+	if err := os.Remove(certPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return cert, err
 	}
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
@@ -35,6 +41,17 @@ func loadSelfSigned(dir string, now time.Time) (tls.Certificate, error) {
 		return cert, err
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+// partialPEM reports whether the file at path is readable but holds no
+// complete PEM block.
+func partialPEM(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	block, _ := pem.Decode(b)
+	return block == nil
 }
 
 // selfSigned makes a 10-year P-256 certificate for the host name, localhost

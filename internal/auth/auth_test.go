@@ -861,6 +861,66 @@ func TestSelfSignedHTTPS(t *testing.T) {
 	}
 }
 
+func TestSelfSignedReplacesPartialFiles(t *testing.T) {
+	for _, name := range []string{"tls.crt", "tls.key"} {
+		for _, half := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s half=%v", name, half), func(t *testing.T) {
+				dir := t.TempDir()
+				if _, err := loadSelfSigned(dir, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, name)
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				size := 0
+				if half {
+					size = len(b) / 2
+				}
+				if err := os.Truncate(path, int64(size)); err != nil {
+					t.Fatal(err)
+				}
+				first, err := loadSelfSigned(dir, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				again, err := loadSelfSigned(dir, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(first.Certificate[0], again.Certificate[0]) {
+					t.Error("new certificate not reused")
+				}
+			})
+		}
+	}
+}
+
+func TestSelfSignedKeepsMismatchedPair(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadSelfSigned(dir, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := selfSigned(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath, certPath := filepath.Join(dir, "tls.key"), filepath.Join(dir, "tls.crt")
+	if err := os.WriteFile(keyPath, key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := os.ReadFile(certPath)
+	if _, err := loadSelfSigned(dir, time.Now()); err == nil {
+		t.Error("mismatched pair accepted")
+	}
+	keyAfter, _ := os.ReadFile(keyPath)
+	certAfter, _ := os.ReadFile(certPath)
+	if !bytes.Equal(key, keyAfter) || !bytes.Equal(cert, certAfter) {
+		t.Error("complete files were replaced")
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	for _, c := range []Config{
 		{Dir: "", TLS: TLSOff, SessionTTL: time.Hour},
