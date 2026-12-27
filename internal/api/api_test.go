@@ -512,6 +512,46 @@ func TestPageNumberDoesNotOverflow(t *testing.T) {
 	}
 }
 
+// A flow detail lists at most 200 protocol logs and alerts but counts all.
+func TestFlowDetailCountsEventsPastTheLimit(t *testing.T) {
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sql, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(string(sql), "GROUP BY sev"):
+		case strings.Contains(string(sql), "OFFSET"):
+			n, _ := strconv.Atoi(r.URL.Query().Get("param_limit"))
+			io.WriteString(w, strings.Repeat("{}\n", n))
+		case strings.Contains(string(sql), "count()") && strings.Contains(string(sql), "alerts"):
+			io.WriteString(w, `{"total":"250"}`)
+		case strings.Contains(string(sql), "count()"):
+			io.WriteString(w, `{"total":"300"}`)
+		default:
+			io.WriteString(w, `{"community_id":"1:x"}`)
+		}
+	}))
+	defer ch.Close()
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: ch.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"detail?community_id=1:x", "1:x"} {
+		rec := httptest.NewRecorder()
+		NewServer(ServerConfig{Store: store}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/"+path, nil))
+		var res struct {
+			Flow           Flow              `json:"flow"`
+			Protocols      []json.RawMessage `json:"protocols"`
+			ProtocolsTotal int               `json:"protocols_total"`
+			Alerts         []json.RawMessage `json:"alerts"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %.200s", path, rec.Code, rec.Body)
+		}
+		if len(res.Protocols) != 200 || res.ProtocolsTotal != 300 || len(res.Alerts) != 200 || res.Flow.AlertCount != 250 {
+			t.Errorf("%s: %d of %d protocol logs, %d of %d alerts", path, len(res.Protocols), res.ProtocolsTotal, len(res.Alerts), res.Flow.AlertCount)
+		}
+	}
+}
+
 type pcapErrExporterFunc func(context.Context, io.Writer, pcapstore.Query) error
 
 func (f pcapErrExporterFunc) Export(ctx context.Context, dst io.Writer, q pcapstore.Query) error {

@@ -112,11 +112,14 @@ type Alert struct {
 	Detail      string `json:"detail,omitempty"`
 }
 
-// FlowDetail joins a session summary with its protocol logs and alerts.
+// FlowDetail joins a session summary with its protocol logs and alerts. The
+// lists may hold only the latest entries: ProtocolsTotal and Flow.AlertCount
+// count all of them.
 type FlowDetail struct {
-	Flow      Flow          `json:"flow"`
-	Protocols []ProtocolLog `json:"protocols"`
-	Alerts    []Alert       `json:"alerts"`
+	Flow           Flow          `json:"flow"`
+	Protocols      []ProtocolLog `json:"protocols"`
+	ProtocolsTotal int           `json:"protocols_total"`
+	Alerts         []Alert       `json:"alerts"`
 }
 
 // LiveMetrics captures current capture/pipeline throughput and health counters.

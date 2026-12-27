@@ -202,7 +202,7 @@ func (s *ClickHouseStore) GetFlowOnProbe(ctx context.Context, communityID, probe
 		return nil, err
 	}
 	flow.AlertCount = alerts.Total
-	return &FlowDetail{Flow: flow, Protocols: protos.Items, Alerts: alerts.Items}, nil
+	return &FlowDetail{Flow: flow, Protocols: protos.Items, ProtocolsTotal: protos.Total, Alerts: alerts.Items}, nil
 }
 
 // QueryProtocols searches the per-protocol log tables. Each row's
