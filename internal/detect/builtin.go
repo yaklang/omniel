@@ -31,6 +31,7 @@ const (
 	dnsMaxTXT      = 200
 	uploadMinBytes = 1 << 30
 	ephemeralPort  = 32768 // lowest default client port on current systems
+	tcpSYN         = 0x02
 )
 
 // The DNS rules skip messages too short to qualify before decoding.
@@ -310,15 +311,32 @@ func dnp3Write(f map[string]any) (string, bool) {
 }
 
 func largeUpload(f *pipeline.FlowRecord) (string, bool) {
-	if f.Bytes[0] < uploadMinBytes {
+	if max(f.Bytes[0], f.Bytes[1]) < uploadMinBytes {
 		return "", false
 	}
 	src, err1 := netip.ParseAddr(f.SrcIP)
 	dst, err2 := netip.ParseAddr(f.DstIP)
-	if err1 != nil || err2 != nil || !internal(src) || internal(dst) {
+	if err1 != nil || err2 != nil || internal(src) == internal(dst) {
 		return "", false
 	}
-	return fmt.Sprintf("client_bytes=%d server_bytes=%d", f.Bytes[0], f.Bytes[1]), true
+	client, server := f.Bytes[0], f.Bytes[1]
+	if internal(dst) {
+		if !serverFirst(f) {
+			return "", false
+		}
+		client, server = server, client
+	}
+	if client < uploadMinBytes {
+		return "", false
+	}
+	return fmt.Sprintf("client_bytes=%d server_bytes=%d", client, server), true
+}
+
+// serverFirst reports whether the capture began with server traffic, so that
+// f has the server as its source: the ports show it, and the other side did
+// not answer a SYN.
+func serverFirst(f *pipeline.FlowRecord) bool {
+	return f.SrcPort < ephemeralPort && f.DstPort >= ephemeralPort && f.TCPFlags[1]&tcpSYN == 0
 }
 
 func internal(a netip.Addr) bool {
