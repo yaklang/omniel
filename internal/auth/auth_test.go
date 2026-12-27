@@ -419,6 +419,29 @@ func TestClientIPBehindProxy(t *testing.T) {
 	}
 }
 
+// A proxy may append its entry as another X-Forwarded-For line.
+func TestClientIPForwardedLines(t *testing.T) {
+	s := &Service{cfg: Config{TrustProxy: true}}
+	for _, c := range []struct {
+		lines []string
+		want  string
+	}{
+		{nil, "192.0.2.10"},
+		{[]string{"203.0.113.1", "198.51.100.7"}, "198.51.100.7"},
+		{[]string{"203.0.113.1", "203.0.113.2, 198.51.100.7"}, "198.51.100.7"},
+		{[]string{"203.0.113.1", "unknown"}, "192.0.2.10"},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = "192.0.2.10:40000"
+		for _, l := range c.lines {
+			r.Header.Add("X-Forwarded-For", l)
+		}
+		if got := s.clientIP(r); got != c.want {
+			t.Errorf("X-Forwarded-For %q: client %q, want %q", c.lines, got, c.want)
+		}
+	}
+}
+
 func TestCSRFHeaderRequiredForCookies(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)

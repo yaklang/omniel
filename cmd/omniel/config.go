@@ -20,6 +20,7 @@ import (
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/notify"
+	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
 // Config is the YAML configuration file. See deploy/omniel.example.yaml.
@@ -195,6 +196,7 @@ func (c *Config) validate() error {
 	check(len(c.ClickHouse.Addr) > 0, "clickhouse.addr is required")
 	check(c.ClickHouse.HTTP != "", "clickhouse.http is required")
 	check(c.ClickHouse.TTLDays >= 0, "clickhouse.ttl_days must not be negative")
+	check(c.ClickHouse.TTLDays <= clickhouse.MaxTTLDays, "clickhouse.ttl_days must be at most %d, use 0 to keep logs forever", clickhouse.MaxTTLDays)
 	if err := capture.CheckBPF(c.Capture.Interface, c.Capture.BPF); err != nil {
 		errs = append(errs, fmt.Errorf("capture.bpf: %w", err))
 	}
