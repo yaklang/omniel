@@ -135,6 +135,34 @@ func TestRing(t *testing.T) {
 	exported(t, s, Query{Tuple: &flow}, 5, 6)
 }
 
+// Blocks written with a larger BlockBytes stay readable and count with their
+// actual size.
+func TestSmallerBlockBytes(t *testing.T) {
+	for _, indexed := range []bool{true, false} {
+		cfg := Config{t.TempDir(), 1, time.Second, 216, 216 * 3} // two 64-byte frames per block
+		s := openStore(t, cfg)
+		d := frame(64, false)
+		for ts := range int64(6) {
+			must(t, s.WritePacket(0, info(ts+1, len(d)), eth, d))
+		}
+		must(t, s.Close())
+		if !indexed {
+			for _, b := range s.blocks {
+				must(t, os.Remove(b.path+".idx"))
+			}
+		}
+		cfg.BlockBytes, cfg.MaxBytes = 128, 128*6
+		s = openStore(t, cfg)
+		exported(t, s, Query{Tuple: &flow}, 1, 2, 3, 4, 5, 6)
+		must(t, s.WritePacket(0, info(7, len(d)), eth, d))
+		exported(t, s, Query{Tuple: &flow}, 3, 4, 5, 6, 7)
+		for ts := range int64(6) {
+			must(t, s.WritePacket(0, info(ts+8, len(d)), eth, d))
+		}
+		exported(t, s, Query{Tuple: &flow}, 8, 9, 10, 11, 12, 13)
+	}
+}
+
 func TestRecovery(t *testing.T) {
 	cfg := Config{t.TempDir(), 1, time.Second, 1024, 2048}
 	s := openStore(t, cfg)

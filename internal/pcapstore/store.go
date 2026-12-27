@@ -33,7 +33,7 @@ type Config struct {
 	Dir           string        // dedicated to a single Store
 	Cores         int           // valid core IDs are [0, Cores)
 	BlockDuration time.Duration // UTC-aligned capture time windows
-	BlockBytes    int64         // maximum combined PCAP and index bytes, up to 4 GiB - 1
+	BlockBytes    int64         // maximum combined PCAP and index bytes of a new block, up to 4 GiB - 1
 	MaxBytes      int64         // rounded down to whole blocks, shared by all cores
 }
 
@@ -52,6 +52,7 @@ type block struct {
 	path       string
 	link       layers.LinkType
 	start, end int64        // inclusive
+	excess     int64        // bytes beyond Config.BlockBytes
 	mu         sync.RWMutex // seal, retire or snapshot a block
 	active     *writer
 	retired    atomic.Bool
@@ -233,12 +234,19 @@ func (s *Store) create(ts int64, link layers.LinkType, w *writer) (*writer, erro
 	return w, nil
 }
 
+// trim evicts the oldest blocks until extra new ones fit into MaxBytes.
 // An idle core cannot pin an old block indefinitely.
 func (s *Store) trim(extra int) error {
-	for int64(len(s.blocks)+extra) > s.cfg.MaxBytes/s.cfg.BlockBytes {
+	free := s.cfg.MaxBytes/s.cfg.BlockBytes*s.cfg.BlockBytes - int64(extra)*s.cfg.BlockBytes
+	for _, b := range s.blocks {
+		free -= s.cfg.BlockBytes + b.excess
+	}
+	for free < 0 {
+		size := s.cfg.BlockBytes + s.blocks[0].excess
 		if err := s.evict(0); err != nil {
 			return err
 		}
+		free += size
 	}
 	return nil
 }
