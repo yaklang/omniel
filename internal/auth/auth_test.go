@@ -777,6 +777,49 @@ func TestAuditEndpoint(t *testing.T) {
 	}
 }
 
+func TestAuditAfterPartialLine(t *testing.T) {
+	for name, old := range map[string]string{
+		"partial":    `{"ts_ns":1,"action":"lo`,
+		"no newline": `{"ts_ns":1,"action":"logout"}`,
+		"complete":   `{"ts_ns":1,"action":"logout"}` + "\n",
+		"empty":      "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a, err := openAudit(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.close()
+			a.write(AuditEvent{TimeNs: 2, Action: actionLogin})
+			a.write(AuditEvent{TimeNs: 3, Action: actionQuery})
+			var want []int64
+			if json.Valid([]byte(old)) {
+				want = []int64{3, 2, 1}
+			} else {
+				want = []int64{3, 2}
+			}
+			events, err := a.tail(10, func(*AuditEvent) bool { return true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, e := range events {
+				got = append(got, e.TimeNs)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("events %v, want %v", got, want)
+			}
+			if b, _ := os.ReadFile(path); bytes.HasPrefix(b, []byte("\n")) || bytes.Contains(b, []byte("\n\n")) {
+				t.Errorf("empty line in %q", b)
+			}
+		})
+	}
+}
+
 func TestAbortedDownloadIsAudited(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)

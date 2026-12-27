@@ -51,24 +51,51 @@ type auditLog struct {
 	mu   sync.Mutex
 	path string
 	f    *os.File
+	torn bool // the file ends in a line without its newline
 }
 
 func openAudit(path string) (*auditLog, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &auditLog{path: path, f: f}, nil
+	torn, err := endsMidLine(f)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &auditLog{path: path, f: f, torn: torn}, nil
 }
 
-// write appends e as one write call. Failures are logged, not returned:
+// endsMidLine reports whether the last line of f lacks its newline, as after
+// a crash or a full disk during a write.
+func endsMidLine(f *os.File) (bool, error) {
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], st.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
+}
+
+// write appends e as one write call, on a new line even if the previous
+// write was cut short. Failures are logged, not returned:
 // the request already happened.
 func (a *auditLog) write(e AuditEvent) {
 	e.User, e.Target, e.Detail = clip(e.User, auditFieldMax), clip(e.Target, auditFieldMax), clip(e.Detail, auditFieldMax)
 	line, _ := json.Marshal(e)
 	line = append(line, '\n')
 	a.mu.Lock()
-	_, err := a.f.Write(line)
+	if a.torn {
+		line = append([]byte{'\n'}, line...)
+	}
+	n, err := a.f.Write(line)
+	if n > 0 {
+		a.torn = n < len(line)
+	}
 	a.mu.Unlock()
 	if err != nil {
 		slog.Error("audit log write failed", "path", a.path, "err", err, "action", e.Action, "user", e.User)
