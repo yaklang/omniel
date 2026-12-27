@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -22,12 +23,12 @@ const (
 
 // task is a PCAP retrieval waiting for its probe. The probe's upload is
 // handed to the waiting exporter through result; gone closes when the
-// exporter stops waiting.
+// request is canceled or the exporter returns.
 type task struct {
 	agent.Task
 	probe  string
 	result chan taskResult
-	gone   chan struct{}
+	gone   <-chan struct{}
 }
 
 type taskResult struct {
@@ -63,8 +64,9 @@ func (m *Manager) Export(ctx context.Context, dst io.Writer, q pcapstore.Query) 
 
 // ExportFrom asks probe for q's packets and copies them to dst.
 func (m *Manager) ExportFrom(ctx context.Context, probe string, dst io.Writer, q pcapstore.Query) error {
-	t := &task{Task: agent.Task{ID: newID(), PCAP: q}, probe: probe, result: make(chan taskResult), gone: make(chan struct{})}
-	defer close(t.gone)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	t := &task{Task: agent.Task{ID: newID(), PCAP: q}, probe: probe, result: make(chan taskResult), gone: ctx.Done()}
 	m.mu.Lock()
 	lp := m.live[probe]
 	if !m.online(lp) {
@@ -95,10 +97,16 @@ func (m *Manager) ExportFrom(ctx context.Context, probe string, dst io.Writer, q
 	}
 	defer close(res.done)
 	if res.class != "" {
-		msg, _ := io.ReadAll(io.LimitReader(res.body, 4096))
+		msg, err := io.ReadAll(io.LimitReader(res.body, 4096))
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return classError(res.class, string(msg))
 	}
 	_, err := io.Copy(dst, res.body)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return err
 }
 
@@ -159,6 +167,12 @@ func (m *Manager) handleTaskResult(w http.ResponseWriter, r *http.Request, name 
 	select {
 	case <-res.done:
 	case <-r.Context().Done():
+	case <-t.gone:
+		// The exporter may be waiting for a stalled upload: fail its read.
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now()); err != nil {
+			slog.Warn("aborting a PCAP upload", "probe", name, "err", err)
+		}
+		<-res.done
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
