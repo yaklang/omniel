@@ -516,7 +516,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 }
 
 func parseWindow(raw string) (time.Duration, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	window := strings.ToLower(strings.TrimSpace(raw))
+	switch window {
 	case "", "1h":
 		return time.Hour, nil
 	case "15m":
@@ -526,7 +527,7 @@ func parseWindow(raw string) (time.Duration, error) {
 	case "24h":
 		return 24 * time.Hour, nil
 	default:
-		d, err := time.ParseDuration(raw)
+		d, err := time.ParseDuration(window)
 		if err != nil || d <= 0 || d > 7*24*time.Hour {
 			return 0, fmt.Errorf("invalid window %q (allowed: 15m, 1h, 6h, 24h)", raw)
 		}

@@ -100,6 +100,23 @@ func TestAPIHealthAndOverview(t *testing.T) {
 	}
 }
 
+// Presets and other durations ignore case and surrounding space alike.
+func TestParseWindowNormalizesDurations(t *testing.T) {
+	for raw, want := range map[string]time.Duration{
+		" 1h ": time.Hour, "1H": time.Hour,
+		" 2h ": 2 * time.Hour, "2H": 2 * time.Hour, "1H30M": 90 * time.Minute,
+	} {
+		if d, err := parseWindow(raw); err != nil || d != want {
+			t.Errorf("parseWindow(%q) = %v, %v, want %v", raw, d, err, want)
+		}
+	}
+	for _, raw := range []string{"bad", "2 h", "0h", "-1h", "169h"} {
+		if d, err := parseWindow(raw); err == nil {
+			t.Errorf("parseWindow(%q) = %v, want an error", raw, d)
+		}
+	}
+}
+
 func TestAPIFlowsProtocolsAlertsAndDetail(t *testing.T) {
 	fixed := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	srv := NewServer(ServerConfig{Store: NewMockStore(fixed)})
