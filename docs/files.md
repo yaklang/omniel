@@ -47,8 +47,24 @@ ending in `/` takes a whole type) and `max_file_size` are written to
 goroutine writes completed files so capture cores never wait for the disk.
 When its queue is full the file is recorded as `busy`. Beyond `max_size`
 the oldest files are deleted; the `storage` of their rows still tells what
-happened at capture time. At startup the directory is indexed by
-modification time and leftovers of interrupted writes are removed.
+happened at capture time.
+
+Shark also bounds what it assembles, so `max_file_size` stores files only up
+to these sizes. SMB2 has no such bound.
+
+| protocol | largest stored file | larger files |
+| --- | --- | --- |
+| HTTP | 64 MiB per message, with its header and chunk framing | `too_large`, or `incomplete` without hashes if chunked |
+| FTP | 64 MiB in at most 4,096 captured data segments | no row |
+| TFTP | 16 MiB | no row |
+
+The bounds follow `max_file_size` between 16 MiB and 64 MiB: an FTP file
+above both 16 MiB and `max_file_size` has no row. Each capture core buffers
+up to 128 MiB of protocol data, and up to 256 MiB as `max_file_size` grows
+beyond 31 MiB.
+
+At startup the vault directory is indexed by modification time and leftovers
+of interrupted writes are removed.
 
 ## Detection
 

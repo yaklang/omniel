@@ -72,8 +72,8 @@ without IP endpoints.
 `CODEC(ZSTD(1))` (`ts`: `Delta, ZSTD(1)`), bloom filter skip indexes on
 `community_id` and per-table lookup columns, optional
 `TTL toDateTime(ts) + INTERVAL N DAY` with `ttl_only_drop_parts`. Every start
-sets each table's TTL to `TTLDays` (`clickhouse.ttl_days`): `MODIFY TTL`, or
-`REMOVE TTL` for 0. Existing parts only get their TTL recalculated
+sets each table's TTL to `TTLDays` (`clickhouse.ttl_days`, at most 10000):
+`MODIFY TTL`, or `REMOVE TTL` for 0. Existing parts only get their TTL recalculated
 (`materialize_ttl_recalculate_only`), and expired days drop as whole parts.
 
 The sink retries a failed insert up to twice. The server may have stored the
