@@ -313,6 +313,7 @@ type Alert struct {
 	AppProto    string `ch:"app_proto" type:"LowCardinality(String)"`
 	Action      string `ch:"action" type:"LowCardinality(String)"`
 	Detail      string `ch:"detail"`
+	XFF         string `ch:"forwarded_for"`
 }
 
 func (*Conn) Table() string       { return "conn" }

@@ -58,6 +58,7 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 		TsNs: flow.LastSeenNs, CommunityID: cid, Source: detect.SourceRule, Type: detect.TypeAlert, SignatureID: 9100003,
 		Signature: "OMNIEL TLS ClientHello on non-standard port", Category: "Suspicious encrypted channel", Severity: detect.SeverityLow,
 		Transport: "tcp", SrcIP: "127.0.0.1", SrcPort: 59262, DstIP: "127.0.0.1", DstPort: 18443, AppProto: "tls", Detail: "port 18443",
+		XFF: "203.0.113.7",
 	}))
 	// One mDNS response (local_names) and one STP BPDU (protocol_events).
 	must(t, sink.WriteEvent(0, &shark.Event{
@@ -92,7 +93,7 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 		detail.Protocols[0].Summary == "" || detail.Protocols[0].ID == "" || detail.Protocols[0].DstIP != "127.0.0.1" {
 		t.Fatalf("protocols %+v", detail.Protocols)
 	}
-	if detail.Flow.Probe != "" || detail.Flow.AlertCount != 1 || detail.Alerts[0].Detail != "port 18443" || detail.Alerts[0].Severity != SeverityLow {
+	if detail.Flow.Probe != "" || detail.Flow.AlertCount != 1 || detail.Alerts[0].Detail != "port 18443" || detail.Alerts[0].XFF != "203.0.113.7" || detail.Alerts[0].Severity != SeverityLow {
 		t.Fatalf("alerts %+v", detail.Alerts)
 	}
 	if _, err := store.GetFlow(ctx, "1:missing"); err != ErrNotFound {

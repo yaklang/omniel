@@ -110,6 +110,7 @@ type Alert struct {
 	AppProto    string `json:"app_proto,omitempty"`
 	Action      string `json:"action,omitempty"`
 	Detail      string `json:"detail,omitempty"`
+	XFF         string `json:"forwarded_for,omitempty"` // detect.Alert.XFF
 }
 
 // FlowDetail joins a session summary with its protocol logs and alerts.

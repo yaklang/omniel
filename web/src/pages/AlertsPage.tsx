@@ -194,6 +194,11 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                     </td>
                     <td className="mono" style={{ whiteSpace: 'nowrap' }}>
                       {al.src_ip}:{al.src_port} → {al.dst_ip}:{al.dst_port}
+                      {al.forwarded_for && (
+                        <div className="text-muted" style={{ fontSize: 11 }}>
+                          转发自 {al.forwarded_for}
+                        </div>
+                      )}
                     </td>
                     {onOpenFlow && (
                       <td style={{ whiteSpace: 'nowrap' }}>
