@@ -6,7 +6,7 @@ capture:
   # Interface receiving the mirrored traffic (SPAN port or TAP).
   interface: eth1
   # Capture cores, one AF_PACKET ring and one shark analyzer each.
-  # Default: all CPUs. Leave cores for ClickHouse and Suricata when they
+  # Default: all CPUs, at most 256. Leave cores for ClickHouse and Suricata when they
   # share the machine.
   cores: 8
   # PACKET_FANOUT group ID (0-65535). It must differ from Suricata's

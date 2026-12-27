@@ -37,6 +37,9 @@ type Config struct {
 	TTLDays  int  // retention of every table, at most MaxTTLDays; 0 keeps data forever
 	KeepTTL  bool // TTLDays only applies to tables New creates
 	Cores    int  // number of worker cores calling the sink [1]
+	// StartTimeout bounds New, except for the time it waits for another
+	// instance's migration lock [no limit but the context]
+	StartTimeout time.Duration
 
 	BatchRows     int           // rows per table buffer before it is queued [50000]
 	FlushInterval time.Duration // longest a row waits in a core buffer [1s]
@@ -112,7 +115,11 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(ctx, conn, cfg.Database, cfg.TTLDays, cfg.KeepTTL); err != nil {
+	m := &migrator{ctx: ctx, conn: conn, db: cfg.Database}
+	if cfg.StartTimeout > 0 {
+		defer m.setTimeout(cfg.StartTimeout)()
+	}
+	if err := m.migrate(cfg.TTLDays, cfg.KeepTTL); err != nil {
 		conn.Close()
 		return nil, err
 	}

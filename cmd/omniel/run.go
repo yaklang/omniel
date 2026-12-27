@@ -102,10 +102,8 @@ func (n *node) open(ctx context.Context) error {
 		return fmt.Errorf("pcap store %s: %w", cfg.PCAP.Dir, err)
 	}
 
-	startCtx, cancel := context.WithTimeout(ctx, startTimeout)
-	defer cancel()
 	ch := cfg.ClickHouse
-	n.ch, err = clickhouse.New(startCtx, clickhouse.Config{
+	n.ch, err = clickhouse.New(ctx, clickhouse.Config{
 		Addr:          ch.Addr,
 		Database:      ch.Database,
 		Username:      ch.Username,
@@ -116,12 +114,15 @@ func (n *node) open(ctx context.Context) error {
 		BatchRows:     ch.BatchRows,
 		FlushInterval: ch.FlushInterval,
 		Writers:       ch.Writers,
+		StartTimeout:  startTimeout,
 
 		ProtocolEventsPerSec: ch.ProtocolEventsPerSec,
 	})
 	if err != nil {
 		return fmt.Errorf("clickhouse %v (clickhouse.addr): %w", ch.Addr, err)
 	}
+	startCtx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
 	n.alerts = n.ch
 	if len(cfg.Notify.Channels) > 0 {
 		n.notifier, err = notify.New(cfg.Notify)
@@ -199,6 +200,8 @@ func captureError(c CaptureConfig, err error) error {
 		return fmt.Errorf("capture %s: %w (needs CAP_NET_RAW, and CAP_NET_ADMIN for promisc)", c.Interface, err)
 	case errors.Is(err, capture.ErrFanout) && errors.Is(err, syscall.EINVAL):
 		return fmt.Errorf("capture %s: %w (fanout_id %d may be in use on another interface or with other settings)", c.Interface, err, c.FanoutID)
+	case errors.Is(err, capture.ErrFanout) && errors.Is(err, syscall.ENOSPC):
+		return fmt.Errorf("capture %s: %w (a fanout group holds at most %d sockets; another capture may share fanout_id %d)", c.Interface, err, capture.MaxCores, c.FanoutID)
 	}
 	return fmt.Errorf("capture %s: %w", c.Interface, err)
 }

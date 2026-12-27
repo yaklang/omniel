@@ -56,15 +56,31 @@ type migrator struct {
 	ctx  context.Context
 	conn driver.Conn
 	db   string
+
+	renew func() // restarts the timeout of ctx; nil if it has none
 }
 
-// migrate brings database db to the current schema with ttlDays retention;
+// setTimeout ends ctx after d, which renew starts anew. Waiting for the
+// migration lock renews it, so only the parent context, limited to the expiry
+// of a lock and a timeout before and after it, bounds that wait. An instance
+// holding the lock has d left and gives up long before the lock expires.
+func (m *migrator) setTimeout(d time.Duration) context.CancelFunc {
+	parent, stop := context.WithTimeout(m.ctx, lockExpiry+2*d)
+	cancel := func() {}
+	m.renew = func() {
+		cancel()
+		m.ctx, cancel = context.WithTimeout(parent, d)
+	}
+	m.renew()
+	return stop
+}
+
+// migrate brings the database to the current schema with ttlDays retention;
 // keepTTL limits that to the tables it creates.
-func migrate(ctx context.Context, conn driver.Conn, db string, ttlDays int, keepTTL bool) error {
-	m := &migrator{ctx, conn, db}
+func (m *migrator) migrate(ttlDays int, keepTTL bool) error {
 	for _, stmt := range []string{
-		"CREATE DATABASE IF NOT EXISTS " + db,
-		"CREATE TABLE IF NOT EXISTS " + db + ".schema_migrations (version UInt32, name String, applied_at DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY version",
+		"CREATE DATABASE IF NOT EXISTS " + m.db,
+		"CREATE TABLE IF NOT EXISTS " + m.db + ".schema_migrations (version UInt32, name String, applied_at DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY version",
 	} {
 		if err := m.exec(stmt); err != nil {
 			return err
@@ -119,10 +135,16 @@ const (
 )
 
 func (m *migrator) lock() error {
-	for {
+	for waiting := false; ; waiting = true {
+		if m.renew != nil {
+			m.renew()
+		}
 		err := m.exec("CREATE TABLE " + m.db + "." + lockTable + " (held UInt8) ENGINE = Memory")
 		if !isCode(err, codeTableExists) {
 			return err
+		}
+		if !waiting {
+			slog.Info("waiting for the clickhouse migration lock", "table", m.db+"."+lockTable, "expiry", lockExpiry)
 		}
 		expired, err := m.pairs("SELECT name, toString(toUnixTimestamp(metadata_modification_time)) FROM system.tables WHERE database = ? AND name = ? AND metadata_modification_time < now() - ?",
 			m.db, lockTable, int(lockExpiry.Seconds()))
@@ -137,7 +159,8 @@ func (m *migrator) lock() error {
 		select {
 		case <-time.After(200 * time.Millisecond):
 		case <-m.ctx.Done():
-			return m.ctx.Err()
+			return fmt.Errorf("clickhouse: %s.%s is held by another instance, or left by a crash and expires %s after its creation: %w",
+				m.db, lockTable, lockExpiry, m.ctx.Err())
 		}
 	}
 }

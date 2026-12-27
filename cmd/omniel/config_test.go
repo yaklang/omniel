@@ -185,6 +185,30 @@ func TestRingConfig(t *testing.T) {
 	}
 }
 
+func TestCoresLimit(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	if _, err := overlay(base, agent.ManagedConfig{YAML: "capture: {cores: 256}"}); err != nil {
+		t.Errorf("256 cores: %v", err)
+	}
+	if _, err := overlay(base, agent.ManagedConfig{YAML: "capture: {cores: 257}"}); err == nil || !strings.Contains(err.Error(), "capture.cores ") {
+		t.Errorf("257 cores: %v, want error about capture.cores", err)
+	}
+}
+
+func TestIdleTimeoutConfig(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	for _, key := range []string{"tcp_idle_timeout", "other_idle_timeout"} {
+		if _, err := overlay(base, agent.ManagedConfig{YAML: "capture: {" + key + ": 0s}"}); err != nil {
+			t.Errorf("%s 0s: %v", key, err)
+		}
+		if _, err := overlay(base, agent.ManagedConfig{YAML: "capture: {" + key + ": -1s}"}); err == nil || !strings.Contains(err.Error(), "capture."+key+" ") {
+			t.Errorf("%s -1s: %v, want error about the key", key, err)
+		}
+	}
+}
+
 func TestCaptureErrorHint(t *testing.T) {
 	c := CaptureConfig{Interface: "eth1", FanoutID: 7}
 	for _, tc := range []struct {
@@ -192,6 +216,7 @@ func TestCaptureErrorHint(t *testing.T) {
 		hint string
 	}{
 		{fmt.Errorf("core 0: %w: %w", capture.ErrFanout, syscall.EINVAL), "fanout_id 7"},
+		{fmt.Errorf("core 0: %w: %w", capture.ErrFanout, syscall.ENOSPC), "at most 256 sockets"},
 		{fmt.Errorf("core 0: PACKET_RX_RING: %w", syscall.EINVAL), ""},
 		{fmt.Errorf("packet socket: %w", syscall.EPERM), "CAP_NET_RAW"},
 	} {

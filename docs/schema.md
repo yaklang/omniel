@@ -110,6 +110,8 @@ The sink upgrades the database on every start
    together on one database wait for the one that migrates. A lock left by a
    crash expires after two minutes; one waiting instance then renames it to
    `schema_migrations_lock_<created>` and the migrating one drops it at the end.
+   Startup outwaits such a lock: the wait does not count towards the 15 seconds
+   ClickHouse has to answer and migrate.
 2. Every table in `schema.Tables` is created if missing; missing columns are
    added with `ADD COLUMN IF NOT EXISTS ... AFTER <previous>` so upgraded and
    fresh tables have the same column order; missing skip indexes are added
