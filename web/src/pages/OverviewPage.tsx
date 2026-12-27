@@ -14,8 +14,9 @@ import type { Overview } from '../types';
 
 interface OverviewPageProps {
   manager: boolean;
-  onOpenFlow: (cid: string, probe?: string) => void;
-  onFilterProtocol: (proto: string) => void;
+  // Absent when the user may not query flows.
+  onOpenFlow?: (cid: string, probe?: string) => void;
+  onFilterProtocol?: (proto: string) => void;
   onGoAlerts: () => void;
 }
 
@@ -157,7 +158,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <section className="panel">
               <div className="panel-head">
                 <h2 className="panel-title">应用协议流量分布</h2>
-                <span className="text-muted">点击协议下钻检索</span>
+                {onFilterProtocol && <span className="text-muted">点击协议下钻检索</span>}
               </div>
               <div className="panel-body">
                 {data.protocols.length === 0 ? (
@@ -173,7 +174,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                           key={p.protocol}
                           type="button"
                           className="proto-row"
-                          onClick={() => onFilterProtocol(p.protocol)}
+                          disabled={!onFilterProtocol}
+                          onClick={() => onFilterProtocol?.(p.protocol)}
                         >
                           <div className="proto-row-top">
                             <span>
@@ -226,8 +228,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       data.recent_alerts.map((al) => (
                         <tr
                           key={al.id}
-                          className="clickable"
-                          onClick={() => onOpenFlow(al.community_id)}
+                          className={onOpenFlow ? 'clickable' : ''}
+                          onClick={() => onOpenFlow?.(al.community_id)}
                         >
                           <td>
                             <span className={`badge badge-${al.severity}`}>
@@ -287,8 +289,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       data.top_flows.map((fl) => (
                         <tr
                           key={`${fl.probe}/${fl.community_id}/${fl.first_seen_ns}`}
-                          className="clickable"
-                          onClick={() => onOpenFlow(fl.community_id, fl.probe)}
+                          className={onOpenFlow ? 'clickable' : ''}
+                          onClick={() => onOpenFlow?.(fl.community_id, fl.probe)}
                         >
                           <td>
                             <span className="badge badge-proto">

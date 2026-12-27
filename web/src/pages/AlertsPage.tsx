@@ -5,7 +5,7 @@ import { formatTimeNs, severityLabel } from '../format';
 import type { AlertPageResult, Severity } from '../types';
 
 interface AlertsPageProps {
-  onOpenFlow: (cid: string) => void;
+  onOpenFlow?: (cid: string) => void; // absent when the user may not query flows
 }
 
 const SEVERITIES: Severity[] = ['high', 'medium', 'low'];
@@ -75,7 +75,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
         <div>
           <h1 className="page-title">威胁告警列表</h1>
           <p className="page-sub">
-            汇总 Suricata 检测与 Omniel 元数据规则告警，点击任意告警直达会话协议字段树与原始 PCAP
+            汇总 Suricata 检测与 Omniel 元数据规则告警{onOpenFlow && '，点击任意告警直达会话协议字段树与原始 PCAP'}
           </p>
         </div>
       </div>
@@ -155,13 +155,13 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                 <th>告警签名 / SID</th>
                 <th>分类 / 引擎</th>
                 <th>源 → 目的</th>
-                <th>操作</th>
+                {onOpenFlow && <th>操作</th>}
               </tr>
             </thead>
             <tbody>
               {!data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="empty-inline">
+                  <td colSpan={onOpenFlow ? 6 : 5} className="empty-inline">
                     {loading ? '正在加载告警…' : '暂无匹配告警'}
                   </td>
                 </tr>
@@ -169,8 +169,8 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                 data.items.map((al) => (
                   <tr
                     key={al.id}
-                    className="clickable"
-                    onClick={() => onOpenFlow(al.community_id)}
+                    className={onOpenFlow ? 'clickable' : ''}
+                    onClick={() => onOpenFlow?.(al.community_id)}
                   >
                     <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(al.ts_ns).replace(' UTC', '')}
@@ -195,28 +195,30 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                     <td className="mono" style={{ whiteSpace: 'nowrap' }}>
                       {al.src_ip}:{al.src_port} → {al.dst_ip}:{al.dst_port}
                     </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn-ghost-xs"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenFlow(al.community_id);
-                          }}
-                        >
-                          关联会话
-                        </button>
-                        <a
-                          href={buildPCAPUrl(al.community_id)}
-                          className="btn-icon"
-                          title="下载 PCAP"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <IconDownload size={14} />
-                        </a>
-                      </div>
-                    </td>
+                    {onOpenFlow && (
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenFlow(al.community_id);
+                            }}
+                          >
+                            关联会话
+                          </button>
+                          <a
+                            href={buildPCAPUrl(al.community_id)}
+                            className="btn-icon"
+                            title="下载 PCAP"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <IconDownload size={14} />
+                          </a>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}

@@ -127,6 +127,9 @@ export const App: React.FC = () => {
     [navigate, route],
   );
 
+  // Viewers have no access to flows; the shared pages render no links to them.
+  const canQuery = atLeast(me.role, 'analyst');
+
   const activeNav =
     route.page === 'flow-detail' ? (route.from ?? 'flows') : route.page;
 
@@ -253,8 +256,8 @@ export const App: React.FC = () => {
         {route.page === 'overview' && (
           <OverviewPage
             manager={health?.backend === 'manager'}
-            onOpenFlow={openFlow}
-            onFilterProtocol={(proto) => navigate({ page: 'flows', protocol: proto })}
+            onOpenFlow={canQuery ? openFlow : undefined}
+            onFilterProtocol={canQuery ? (proto) => navigate({ page: 'flows', protocol: proto }) : undefined}
             onGoAlerts={() => navigate({ page: 'alerts' })}
           />
         )}
@@ -281,7 +284,7 @@ export const App: React.FC = () => {
           />
         )}
         {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
-        {route.page === 'alerts' && <AlertsPage onOpenFlow={openFlow} />}
+        {route.page === 'alerts' && <AlertsPage onOpenFlow={canQuery ? openFlow : undefined} />}
         {route.page === 'users' && <UsersPage />}
         {route.page === 'audit' && <AuditPage />}
         {route.page === 'account' && <AccountPage />}

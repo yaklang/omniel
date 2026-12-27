@@ -22,6 +22,7 @@ after(() => vite.close());
 const { act, createElement } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { AuthGate } = await vite.ssrLoadModule('/src/auth.tsx');
+const { App } = await vite.ssrLoadModule('/src/App.tsx');
 const { AccountPage } = await vite.ssrLoadModule('/src/pages/AccountPage.tsx');
 
 let root;
@@ -84,4 +85,67 @@ test('AccountPage: one token is created while a request is pending', async () =>
   assert.equal(count(create), 2);
   await reply({ id: 'id_a', name: 'export', created_ns: 1, token: 'token_a' });
   assert.equal(document.querySelector('.token-secret code').textContent, 'token_a');
+});
+
+const endpoints = {
+  community_id: 'cid_a', transport: 'tcp', src_ip: '192.0.2.1', src_port: 1024, dst_ip: '192.0.2.2', dst_port: 80,
+};
+const alert = {
+  ...endpoints, id: 'alert_a', ts_ns: 1, source: 'rule', type: 'alert', signature_id: 1, signature: 'signature_a',
+  category: 'category_a', severity: 'low', severity_num: 3,
+};
+const flow = {
+  ...endpoints, probe: '', first_seen_ns: 1, last_seen_ns: 2, total_packets: 1, total_bytes: 1, application_protocol: 'http',
+};
+const pages = (role) => ({
+  'GET /api/v1/auth/me': { user: 'user_a', role, via: 'session' },
+  'GET /api/v1/health': { status: 'ok', backend: 'local' },
+  'GET /api/v1/overview': {
+    window: '1h', generated_at_ns: 1, timeline: [], recent_alerts: [alert], top_flows: [flow],
+    protocols: [{ protocol: 'http', flows: 1, bytes: 1, packets: 1 }],
+    metrics: {
+      bps: 0, pps: 0, active_flows: 0, total_flows: 0, dropped_packets: 0, drop_rate: 0, capture_cores: 1,
+      alerts_total: 1, alerts_by_severity: {},
+    },
+  },
+  'GET /api/v1/alerts': { items: [alert], total: 1, page: 1, page_size: 20, severity_counts: {} },
+});
+const open = async (role, path) => {
+  window.history.replaceState(null, '', path);
+  api = pages(role);
+  await render(App);
+};
+const row = (text) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(text));
+
+// [page, element, the page it leads an analyst to]
+const LINKS = [
+  ['/', 'recent alert', () => row('signature_a'), '/flows/detail'],
+  ['/', 'top flow', () => row('192.0.2.1:1024'), '/flows/detail'],
+  ['/', 'protocol', () => document.querySelector('.proto-row'), '/flows'],
+  ['/alerts', 'alert', () => row('signature_a'), '/flows/detail'],
+  ['/alerts', 'flow button', () => button('关联会话'), '/flows/detail'],
+];
+
+for (const [path, name, find, target] of LINKS) {
+  test(`${path}: ${name} opens ${target} for an analyst`, async () => {
+    await open('analyst', path);
+    await click(find());
+    assert.equal(window.location.pathname, target);
+  });
+
+  test(`${path}: ${name} does not leave the page for a viewer`, async () => {
+    await open('viewer', path);
+    assert.ok(row('signature_a'));
+    const el = find();
+    if (el) await click(el);
+    assert.equal(window.location.pathname, path);
+    assert.equal(sent.some((k) => k.startsWith('GET /api/v1/flows')), false);
+    assert.equal(document.querySelectorAll('tr.clickable').length, 0);
+  });
+}
+
+test('/: a viewer can still open the alerts page', async () => {
+  await open('viewer', '/');
+  await click(button('全部告警 (1)'));
+  assert.equal(window.location.pathname, '/alerts');
 });

@@ -498,7 +498,11 @@ a {
   width: 100%;
 }
 
-.proto-row:hover {
+.proto-row:disabled {
+  cursor: default;
+}
+
+.proto-row:hover:enabled {
   background: var(--surface-2);
 }
 
