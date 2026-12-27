@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,6 +42,8 @@ type eveTail struct {
 	br    *bufio.Reader
 	pos   evePosition
 	saved []byte // checkpoint content
+
+	unsaved bool // the last checkpoint write failed
 }
 
 // Run reads until ctx is done or the sink fails. A malformed line is skipped.
@@ -260,13 +263,20 @@ func (r *EveReader) save(t *eveTail) error {
 		return nil
 	}
 	tmp := r.Checkpoint + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
+	err := os.WriteFile(tmp, b, 0o644)
+	if err == nil {
+		err = os.Rename(tmp, r.Checkpoint)
 	}
-	if err := os.Rename(tmp, r.Checkpoint); err != nil {
-		return err
+	if err != nil {
+		// Reading goes on: the position stays in memory and the next call
+		// tries again.
+		if !t.unsaved {
+			slog.Error("eve checkpoint not saved, reading on", "path", r.Checkpoint, "err", err)
+		}
+		t.unsaved = true
+		return nil
 	}
-	t.saved = b
+	t.saved, t.unsaved = b, false
 	return nil
 }
 
