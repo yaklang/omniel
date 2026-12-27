@@ -53,6 +53,10 @@ export function atLeast(role: Role | undefined, min: Role): boolean {
 /** Fired when a 401 means there is no session; the gate shows the login page. */
 export const UNAUTHORIZED_EVENT = 'omniel-unauthorized';
 
+/** Fired by any API call answered with 403; the gate reloads the user, whose role may have changed. */
+export const FORBIDDEN_EVENT = 'omniel-forbidden';
+
+const ME_URL = '/api/v1/auth/me';
 const PASSWORD_URL = '/api/v1/auth/password';
 
 async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -71,6 +75,9 @@ async function call<T>(method: string, url: string, body?: unknown, signal?: Abo
   } else if (res.status === 401 && !url.endsWith('/login')) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
+  if (res.status === 403 && url !== ME_URL) {
+    window.dispatchEvent(new Event(FORBIDDEN_EVENT));
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -85,7 +92,7 @@ async function call<T>(method: string, url: string, body?: unknown, signal?: Abo
 }
 
 export const authApi = {
-  me: () => call<Me>('GET', '/api/v1/auth/me'),
+  me: () => call<Me>('GET', ME_URL),
   login: (username: string, password: string) =>
     call<Me>('POST', '/api/v1/auth/login', { username, password }),
   logout: () => call<void>('POST', '/api/v1/auth/logout'),
@@ -138,8 +145,14 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
   useEffect(() => {
     authApi.me().then(setMe, () => setMe(null));
     const onUnauthorized = () => setMe(null);
+    // Keeps the login page if the session ended while the request was running.
+    const onForbidden = () => authApi.me().then((next) => setMe((cur) => cur && next), () => {});
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    window.addEventListener(FORBIDDEN_EVENT, onForbidden);
+    return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+      window.removeEventListener(FORBIDDEN_EVENT, onForbidden);
+    };
   }, []);
 
   const logout = useCallback(() => {

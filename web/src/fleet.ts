@@ -77,6 +77,7 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
     body: body ? JSON.stringify(body) : undefined,
   });
   if (res.status === 401) window.dispatchEvent(new Event('omniel-unauthorized'));
+  if (res.status === 403) window.dispatchEvent(new Event('omniel-forbidden'));
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
