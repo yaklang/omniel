@@ -410,6 +410,34 @@ func TestEveReaderStopDuringCatchUp(t *testing.T) {
 	h.stop()
 }
 
+// While the checkpoint cannot be written, reading goes on from the position in
+// memory, across rotation too. The next write that succeeds catches up.
+func TestEveReaderCheckpointNotWritable(t *testing.T) {
+	h := newEveHarness(t)
+	blocked := filepath.Join(h.dir, "eve.pos.tmp") // a directory fails the write, for root too
+	if err := os.Mkdir(blocked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.append(eveLine(2))
+	h.waitSIDs(1, 2)
+	h.rotate(time.Now().Add(-time.Hour))
+	h.append(eveLine(3) + eveLine(4))
+	h.waitSIDs(1, 2, 3, 4)
+
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	h.waitOffset(int64(2 * len(eveLine(3))))
+	h.stop()
+	h.append(eveLine(5))
+	h.start()
+	h.waitSIDs(1, 2, 3, 4, 5)
+	h.stop()
+}
+
 // A checkpoint named like a rotated file is not read as one, which would move
 // the checkpoint off the unfinished file.
 func TestEveReaderCheckpointNextToLog(t *testing.T) {

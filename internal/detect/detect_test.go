@@ -343,3 +343,37 @@ func TestLargeUpload(t *testing.T) {
 		t.Fatalf("got %d alerts: %+v", len(sink.list), sink.list)
 	}
 }
+
+// A capture that begins with server traffic takes the server for the client.
+// The ports and the missing SYN tell, and the internal host's bytes count.
+func TestLargeUploadServerSeenFirst(t *testing.T) {
+	const syn, ack = 0x02, 0x10
+	for _, c := range []struct {
+		name             string
+		transport        string
+		src, dst         string
+		srcPort, dstPort uint16
+		flags            [2]uint8
+		bytes            [2]uint64
+		detail           string
+	}{
+		{"tcp", "tcp", "8.8.8.8", "10.0.0.1", 443, 50000, [2]uint8{syn | ack, ack}, [2]uint64{10, 2 << 30}, "client_bytes=2147483648 server_bytes=10"},
+		{"udp", "udp", "8.8.8.8", "10.0.0.1", 443, 50000, [2]uint8{}, [2]uint64{10, 2 << 30}, "client_bytes=2147483648 server_bytes=10"},
+		{"download", "tcp", "8.8.8.8", "10.0.0.1", 443, 50000, [2]uint8{syn | ack, ack}, [2]uint64{2 << 30, 10}, ""},
+		{"external client", "tcp", "8.8.8.8", "10.0.0.1", 50000, 443, [2]uint8{ack, ack}, [2]uint64{10, 2 << 30}, ""},
+		{"external client with handshake", "tcp", "8.8.8.8", "10.0.0.1", 20000, 40000, [2]uint8{syn | ack, syn | ack}, [2]uint64{10, 2 << 30}, ""},
+		{"internal client on a low port", "tcp", "10.0.0.1", "8.8.8.8", 20000, 40000, [2]uint8{ack, ack}, [2]uint64{2 << 30, 10}, "client_bytes=2147483648 server_bytes=10"},
+		{"both internal", "tcp", "10.0.0.2", "10.0.0.1", 443, 50000, [2]uint8{ack, ack}, [2]uint64{10, 2 << 30}, ""},
+	} {
+		sink := &alerts{}
+		NewEngine(sink, BuiltinRules()).WriteFlow(0, &pipeline.FlowRecord{Transport: c.transport, SrcIP: c.src, DstIP: c.dst,
+			SrcPort: c.srcPort, DstPort: c.dstPort, TCPFlags: c.flags, Bytes: c.bytes})
+		detail := ""
+		if len(sink.list) == 1 {
+			detail = sink.list[0].Detail
+		}
+		if len(sink.list) > 1 || detail != c.detail {
+			t.Errorf("%s: %d alerts, detail %q, want %q", c.name, len(sink.list), detail, c.detail)
+		}
+	}
+}
