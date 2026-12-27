@@ -11,6 +11,7 @@ export const AccountPage: React.FC = () => {
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [tokenDays, setTokenDays] = useState(90);
+  const [creating, setCreating] = useState(false);
   const [secret, setSecret] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -35,6 +36,7 @@ export const AccountPage: React.FC = () => {
   const createToken = (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
+    setCreating(true);
     authApi
       .createToken(tokenName.trim(), tokenDays)
       .then((t) => {
@@ -42,7 +44,8 @@ export const AccountPage: React.FC = () => {
         setTokenName('');
         load();
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: Error) => setErr(e.message))
+      .finally(() => setCreating(false));
   };
 
   const revoke = (id: string) => {
@@ -116,7 +119,7 @@ export const AccountPage: React.FC = () => {
               <option value={365}>1 年</option>
               <option value={0}>永不过期</option>
             </select>
-            <button type="submit" className="btn btn-primary" disabled={!tokenName.trim()}>
+            <button type="submit" className="btn btn-primary" disabled={creating || !tokenName.trim()}>
               创建
             </button>
           </form>
