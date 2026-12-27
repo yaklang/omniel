@@ -133,6 +133,9 @@ func Open(cfg Config) (*Store, error) {
 		}
 		i = max(i-1, 0) // the oldest block, possibly this one, is gone
 	}
+	if err := s.trim(0); err != nil { // restored blocks may exceed BlockBytes
+		return nil, err
+	}
 	return s, nil
 }
 
