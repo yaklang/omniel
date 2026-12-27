@@ -137,10 +137,6 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
 
-  useEffect(() => {
-    document.body.dataset.role = me?.role ?? '';
-  }, [me]);
-
   const logout = useCallback(() => {
     authApi.logout().finally(() => setMe(null));
   }, []);

@@ -275,13 +275,13 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       {manager && <th>探针</th>}
                       <th>会话端点</th>
                       <th>流量</th>
-                      <th>PCAP</th>
+                      {onOpenFlow && <th>PCAP</th>}
                     </tr>
                   </thead>
                   <tbody>
                     {data.top_flows.length === 0 ? (
                       <tr>
-                        <td colSpan={manager ? 5 : 4} className="empty-inline">
+                        <td colSpan={3 + (manager ? 1 : 0) + (onOpenFlow ? 1 : 0)} className="empty-inline">
                           暂无会话
                         </td>
                       </tr>
@@ -307,16 +307,18 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                               {formatNumber(fl.total_packets)} pkts
                             </div>
                           </td>
-                          <td>
-                            <a
-                              href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns, fl.vlan ?? 0, fl.probe)}
-                              className="btn-icon"
-                              title="下载 PCAP"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <IconDownload size={14} />
-                            </a>
-                          </td>
+                          {onOpenFlow && (
+                            <td>
+                              <a
+                                href={buildPCAPUrl(fl.community_id, fl.first_seen_ns, fl.last_seen_ns, fl.vlan ?? 0, fl.probe)}
+                                className="btn-icon"
+                                title="下载 PCAP"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <IconDownload size={14} />
+                              </a>
+                            </td>
+                          )}
                         </tr>
                       ))
                     )}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { authApi, ROLE_LABEL, useAuth, type ApiToken } from '../auth';
 import { formatTimeNs } from '../format';
 
@@ -12,6 +12,8 @@ export const AccountPage: React.FC = () => {
   const [tokenName, setTokenName] = useState('');
   const [tokenDays, setTokenDays] = useState(90);
   const [creating, setCreating] = useState(false);
+  // Set at once, so a second submit before the next render is also ignored.
+  const createPending = useRef(false);
   const [secret, setSecret] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -35,6 +37,8 @@ export const AccountPage: React.FC = () => {
 
   const createToken = (e: React.FormEvent) => {
     e.preventDefault();
+    if (createPending.current || !tokenName.trim()) return;
+    createPending.current = true;
     setErr(null);
     setCreating(true);
     authApi
@@ -45,7 +49,10 @@ export const AccountPage: React.FC = () => {
         load();
       })
       .catch((e: Error) => setErr(e.message))
-      .finally(() => setCreating(false));
+      .finally(() => {
+        createPending.current = false;
+        setCreating(false);
+      });
   };
 
   const revoke = (id: string) => {

@@ -74,8 +74,21 @@ test('AccountPage: one token is created while a request is pending', async () =>
     name.dispatchEvent(new window.Event('input', { bubbles: true }));
   });
 
-  await click(button('创建'));
-  await click(button('创建'));
+  // Two clicks before the page renders again.
+  await act(async () => {
+    button('创建').click();
+    button('创建').click();
+    await settle();
+  });
+  assert.equal(count(create), 1);
+  assert.equal(button('创建').disabled, true);
+
+  // A submit event does not depend on the disabled button.
+  const submit = () => act(async () => {
+    name.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+  });
+  await submit();
   assert.equal(count(create), 1);
 
   // A failed request can be retried.
@@ -85,6 +98,10 @@ test('AccountPage: one token is created while a request is pending', async () =>
   assert.equal(count(create), 2);
   await reply({ id: 'id_a', name: 'export', created_ns: 1, token: 'token_a' });
   assert.equal(document.querySelector('.token-secret code').textContent, 'token_a');
+
+  // The name is empty again.
+  await submit();
+  assert.equal(count(create), 2);
 });
 
 const endpoints = {
@@ -110,9 +127,10 @@ const pages = (role) => ({
   },
   'GET /api/v1/alerts': { items: [alert], total: 1, page: 1, page_size: 20, severity_counts: {} },
 });
-const open = async (role, path) => {
+const open = async (role, path, overview = {}) => {
   window.history.replaceState(null, '', path);
   api = pages(role);
+  Object.assign(api['GET /api/v1/overview'], overview);
   await render(App);
 };
 const row = (text) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(text));
@@ -149,3 +167,29 @@ test('/: a viewer can still open the alerts page', async () => {
   await click(button('全部告警 (1)'));
   assert.equal(window.location.pathname, '/alerts');
 });
+
+const pcapHeads = () => [...document.querySelectorAll('th')].filter((th) => th.textContent === 'PCAP').length;
+const pcapLinks = () => document.querySelectorAll('a[href^="/api/v1/flows/pcap"]').length;
+
+test('/: an analyst can download the PCAP of a top flow', async () => {
+  await open('analyst', '/');
+  assert.equal(pcapHeads(), 1);
+  assert.equal(pcapLinks(), 1);
+});
+
+for (const path of ['/', '/alerts']) {
+  test(`${path}: a viewer gets no PCAP column or link`, async () => {
+    await open('viewer', path);
+    assert.ok(row('signature_a'));
+    assert.equal(pcapHeads(), 0);
+    assert.equal(pcapLinks(), 0);
+  });
+}
+
+for (const role of ['analyst', 'viewer']) {
+  test(`/: the empty top flow row spans the table for the ${role} role`, async () => {
+    await open(role, '/', { top_flows: [] });
+    const cell = row('暂无会话').querySelector('td');
+    assert.equal(cell.colSpan, cell.closest('table').querySelectorAll('th').length);
+  });
+}

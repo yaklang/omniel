@@ -128,6 +128,7 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
   // Only the row opened last may fill the detail view.
   useEffect(() => {
     if (!opened) return;
+    setErr(null);
     const ac = new AbortController();
     getJSON<FileDetail>(`/api/v1/files/detail?sha256=${encodeURIComponent(opened.sha256)}`, ac.signal)
       .then((d) => {

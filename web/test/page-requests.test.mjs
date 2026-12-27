@@ -219,5 +219,6 @@ for (const [component, param, row, detail] of [
     await open(0);
     await requests[2].reply(detail(ids[0]));
     assert.equal(shown(), ids[0]);
+    assert.ok(document.querySelector('.error-banner') === null);
   });
 }

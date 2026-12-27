@@ -57,8 +57,3 @@
   gap: 6px;
   color: var(--text-dim);
 }
-
-/* Viewers cannot download PCAP; hide the links the shared pages render. */
-body[data-role='viewer'] a[href^='/api/v1/flows/pcap'] {
-  display: none;
-}

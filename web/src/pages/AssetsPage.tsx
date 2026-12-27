@@ -155,6 +155,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
   // Only the row opened last may fill the detail view.
   useEffect(() => {
     if (!opened) return;
+    setErr(null);
     const ac = new AbortController();
     const sp = new URLSearchParams({ ip: opened.ip });
     if (opened.probe) sp.set('probe', opened.probe);
