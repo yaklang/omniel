@@ -85,7 +85,7 @@ func (s Source) parse(src io.Reader) (*index, error) {
 	if s.URL != "" {
 		x.limit = maxRemoteIndex
 	}
-	base := Indicator{Type: s.Type, Source: s.Name, Confidence: s.Confidence, Tags: s.Tags, Expires: s.Expires}
+	base := Indicator{Feed: s.Name, Type: s.Type, Source: s.Name, Confidence: s.Confidence, Tags: s.Tags, Expires: s.Expires}
 	switch s.Format {
 	case "csv":
 		return x, x.readCSV(r, base)

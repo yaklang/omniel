@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -231,6 +232,9 @@ func TestRecorderStoresAndAlerts(t *testing.T) {
 	for _, a := range s.alerts {
 		if a.CommunityID != got.CommunityID || a.SrcIP != "203.0.113.80" || a.DstIP != "10.1.2.3" || a.AppProto != "http" {
 			t.Errorf("alert endpoints %+v", a)
+		}
+		if a.SignatureID == IntelFileHash && !strings.Contains(a.Detail, `"feed":"lab"`) {
+			t.Errorf("no feed name in %s", a.Detail)
 		}
 		t.Log(a.Signature, a.Detail)
 	}

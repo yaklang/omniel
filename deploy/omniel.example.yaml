@@ -137,6 +137,12 @@ notify:
 #     type: ja3
 #     tags: [sslbl]
 #     interval: 12h
+#   - name: openxdr
+#     url: https://xdr.example.com/api/integration/v1/intel?format=csv
+#     format: csv
+#     token_file: /etc/omniel/openxdr.token   # sent as Bearer, read for every request
+#     ca_file: /etc/omniel/openxdr-ca.crt     # only for a private CA
+#     interval: 1m
 
 auth:
   # users.json (users, roles, hashed API tokens), audit.log (JSON Lines:

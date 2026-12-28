@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -183,6 +187,206 @@ func TestRedirectResolvesInternal(t *testing.T) {
 	f.URL = s.URL + "/?to=/list"
 	if err := f.fetch(context.Background(), client); err != nil || served != 1 {
 		t.Fatalf("same host: served %d, err %v", served, err)
+	}
+}
+
+// The token follows the file, stays on the configured origin and is only
+// sent over a connection the CA vouches for.
+func TestToken(t *testing.T) {
+	var seen []string
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		if to := r.URL.Query().Get("to"); to != "" {
+			http.Redirect(w, r, to, http.StatusFound)
+			return
+		}
+		io.WriteString(w, "192.0.2.1\n")
+	}
+	s, other := httptest.NewTLSServer(http.HandlerFunc(serve)), httptest.NewTLSServer(http.HandlerFunc(serve))
+	defer s.Close()
+	defer other.Close()
+	s.Config.ErrorLog, other.Config.ErrorLog = log.New(io.Discard, "", 0), log.New(io.Discard, "", 0)
+	dir := t.TempDir()
+	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(ca, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw})))
+	open := func(src Source) *feed {
+		t.Helper()
+		src.Name, src.Type = "test", "ip"
+		g, err := New([]Source{src}, discard{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g.feeds[0]
+	}
+	f := open(Source{URL: s.URL + "/list", TokenFile: token, CAFile: ca})
+	client := f.client()
+	fetch := func(want ...string) error {
+		t.Helper()
+		seen = nil
+		err := f.fetch(context.Background(), client)
+		if !slices.Equal(seen, want) {
+			t.Fatalf("requests with %q, want %q", seen, want)
+		}
+		return err
+	}
+	if err := fetch(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing token: %v", err)
+	}
+	for _, bad := range []string{"", " \n", "one\ntwo", "a b", "a\x00"} {
+		write(token, bad)
+		if err := fetch(); err == nil || strings.Contains(err.Error(), "one") {
+			t.Fatalf("token %q: %v", bad, err)
+		}
+	}
+	for _, next := range []string{"first", "second"} {
+		write(token, next+"\n")
+		if err := fetch("Bearer " + next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.URL = s.URL + "/?to=/list"
+	if err := fetch("Bearer second", "Bearer second"); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []string{other.URL, strings.Replace(s.URL, "127.0.0.1", "localhost", 1), strings.Replace(s.URL, "https", "http", 1)} {
+		f.URL = s.URL + "/?to=" + to + "/list"
+		if err := fetch("Bearer second"); !errors.Is(err, errTokenRedirect) {
+			t.Fatalf("%s: %v", to, err)
+		}
+	}
+	// net/http keeps the header for a subdomain and does not look at the port.
+	f = open(Source{URL: "https://feed.example/list", TokenFile: token})
+	for to, ok := range map[string]bool{
+		"https://feed.example/v2": true, "https://FEED.example:443/v2": true,
+		"https://cdn.feed.example/v2": false, "https://feed.example:8443/v2": false, "http://feed.example/v2": false,
+	} {
+		n := 0
+		c := f.client()
+		c.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			n++
+			res := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("192.0.2.1\n")), Request: r}
+			if n == 1 {
+				res.StatusCode = 302
+				res.Header.Set("Location", to)
+			}
+			return res, nil
+		})
+		if err := f.fetch(context.Background(), c); (err == nil) != ok || (n == 2) != ok {
+			t.Errorf("%s: %d requests, err %v", to, n, err)
+		}
+	}
+	// Without the CA the handshake fails before the token is sent.
+	f = open(Source{URL: s.URL, TokenFile: token})
+	client = f.client()
+	if err := fetch(); err == nil {
+		t.Fatal("unknown certificate accepted")
+	}
+}
+
+func TestTokenConfig(t *testing.T) {
+	dir := t.TempDir()
+	junk := filepath.Join(dir, "junk")
+	if err := os.WriteFile(junk, []byte("no certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		Source
+		ok bool
+	}{
+		{Source{URL: "https://feed.example/", TokenFile: "t"}, true},
+		{Source{URL: "http://127.0.0.1:8080/", TokenFile: "t"}, true},
+		{Source{URL: "http://[::1]/", TokenFile: "t"}, true},
+		{Source{URL: "http://localhost/", TokenFile: "t"}, true},
+		{Source{URL: "http://feed.example/", TokenFile: "t"}, false},
+		{Source{URL: "http://10.0.0.5/", TokenFile: "t"}, false},
+		{Source{URL: "http://localhost.example/", TokenFile: "t"}, false},
+		{Source{Path: junk, TokenFile: "t"}, false},
+		{Source{Path: junk, CAFile: junk}, false},
+		{Source{URL: "http://localhost/", CAFile: junk}, false},
+		{Source{URL: "https://feed.example/", CAFile: junk}, false},
+		{Source{URL: "https://feed.example/", CAFile: filepath.Join(dir, "none")}, false},
+	} {
+		tc.Name = "test"
+		if _, err := New([]Source{tc.Source}, discard{}); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc.Source, err)
+		}
+	}
+}
+
+// testdata/openxdr.csv is what OpenXDR answers in its own test of
+// GET /api/integration/v1/intel?format=csv, byte for byte.
+func TestOpenXDRExport(t *testing.T) {
+	r := new(recorder)
+	g, err := New([]Source{{Name: "openxdr", Path: "testdata/openxdr.csv", Format: "csv"}}, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := g.feeds[0].current.Load().count; n != 8 {
+		t.Fatalf("%d indicators, want 8", n)
+	}
+	if err := g.WriteFlow(0, &pipeline.FlowRecord{SrcIP: "203.0.113.7", DstIP: "198.51.100.77"}); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string)
+	for _, a := range r.alerts {
+		var d Indicator
+		if err := json.Unmarshal([]byte(a.Detail), &d); err != nil {
+			t.Fatal(err)
+		}
+		got[d.Value+" "+d.Source] = strings.Join(d.Tags, "|") + " " + d.Expires.Format(time.RFC3339)
+	}
+	want := map[string]string{
+		"203.0.113.7 openxdr:manual":      "severity:4 0001-01-01T00:00:00Z",
+		"203.0.113.7 openxdr:blocked":     " 2099-01-02T03:04:05Z",
+		"198.51.100.0/24 openxdr:blocked": " 2099-01-02T03:04:05Z",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("alerts %v, want %v", got, want)
+	}
+	if hits := g.LookupFileHash("sha256", strings.Repeat("b", 64)); len(hits) != 1 || hits[0].Source != "openxdr:confirmed" {
+		t.Fatalf("file hash %+v", hits)
+	}
+}
+
+// Rows choose their source. The feed is always the configured name.
+func TestFeedName(t *testing.T) {
+	dir := t.TempDir()
+	r := new(recorder)
+	var sources []Source
+	for name, feed := range map[string][2]string{
+		"text": {"text", "ip 192.0.2.1\n"},
+		"csv":  {"csv", "type,value,source,confidence,tags,expires\nip,192.0.2.1,openxdr:manual,,severity:5,\n"},
+		"stix": {"stix", `{"type":"indicator","pattern_type":"stix","pattern":"[ipv4-addr:value = '192.0.2.1']","feed":"openxdr","labels":["feed"]}`},
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(feed[1]), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sources = append(sources, Source{Name: name, Path: path, Format: feed[0]})
+	}
+	g, err := New(sources, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.WriteFlow(0, &pipeline.FlowRecord{SrcIP: "192.0.2.1", DstIP: "192.0.2.2"}); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string)
+	for _, a := range r.alerts {
+		var d map[string]any
+		if err := json.Unmarshal([]byte(a.Detail), &d); err != nil {
+			t.Fatal(err)
+		}
+		got[d["feed"].(string)] = d["source"].(string)
+	}
+	if want := map[string]string{"text": "text", "csv": "openxdr:manual", "stix": "stix"}; !maps.Equal(got, want) {
+		t.Fatalf("source by feed %v, want %v", got, want)
 	}
 }
 
