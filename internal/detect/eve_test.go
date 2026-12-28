@@ -83,6 +83,21 @@ func TestParseEve(t *testing.T) {
 	}
 }
 
+// An alert without a severity is high like in the API; others keep theirs.
+func TestParseEveAlertWithoutSeverity(t *testing.T) {
+	for fields, want := range map[string]uint8{
+		`"alert":{}`:               SeverityHigh,
+		`"alert":{"severity":0}`:   SeverityHigh,
+		`"alert":{"severity":2}`:   SeverityMedium,
+		`"alert":{"severity":255}`: 255,
+	} {
+		a, err := ParseEve([]byte(`{"event_type":"alert","timestamp":"2023-07-10T22:39:50.753113+0000",` + fields + `}`))
+		if err != nil || a.Severity != want {
+			t.Errorf("%s: %+v %v, want severity %d", fields, a, err, want)
+		}
+	}
+}
+
 func eveLine(sid int) string {
 	return fmt.Sprintf(`{"timestamp":"2023-07-10T22:39:50.753113+0000","event_type":"alert","src_ip":"10.0.0.1","src_port":1,"dest_ip":"10.0.0.2","dest_port":2,"proto":"TCP","alert":{"signature_id":%d,"signature":"s","severity":1}}`+"\n", sid)
 }
