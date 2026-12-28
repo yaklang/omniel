@@ -51,7 +51,9 @@ counter; the probe's effective configuration is global with the probe
 scope merged over it (nested mappings merge, other values replace), plus
 `clickhouse.database: <probe_prefix><name>` assigned by the manager. Its
 version is the larger of the two revisions, so any change that reaches a
-probe raises it. Rolling back is saving an old revision again (the UI loads
+probe raises it. Starting the manager with another `probe_prefix` takes a
+number from the same counter and raises every version, so running probes
+fetch the new database and report it as pending a restart. Rolling back is saving an old revision again (the UI loads
 it into the editor). The last 50 revisions per scope are kept.
 
 The heartbeat response carries the effective version; a probe that runs
