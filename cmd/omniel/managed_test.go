@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yaklang/omniel/internal/agent"
+	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/manager"
 	"github.com/yaklang/omniel/internal/pcapstore"
 )
@@ -66,6 +67,30 @@ func TestListenAddresses(t *testing.T) {
 		if _, err := overlay(c, agent.ManagedConfig{YAML: fmt.Sprintf("api:\n  listen: %q\n", addr)}); err == nil || !strings.Contains(err.Error(), "api.listen") {
 			t.Errorf("%q: overlay returned %v", addr, err)
 		}
+	}
+}
+
+func TestDebugListenAddresses(t *testing.T) {
+	c := defaultConfig()
+	c.Capture.Interface = "eth1"
+	for _, addr := range []string{"", "127.0.0.1:6060", "[::1]:6060", "localhost:6060", "localhost:http"} {
+		c.API.DebugListen = addr
+		if err := c.validate(); err != nil {
+			t.Errorf("%q: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:65536", "[::1]:-1", "localhost:no-such-port", "127.0.0.1", "0.0.0.0:6060"} {
+		if _, err := overlay(c, agent.ManagedConfig{YAML: fmt.Sprintf("api:\n  debug_listen: %q\n", addr)}); err == nil || !strings.Contains(err.Error(), "api.debug_listen") {
+			t.Errorf("%q: overlay returned %v", addr, err)
+		}
+	}
+}
+
+func TestHeartbeatCoreStats(t *testing.T) {
+	got := coreStats(capture.CoreStats{Core: 1, Packets: 2, Bytes: 3, Drops: 4, Events: 5, Flows: 6, Active: 7, FeedErrors: 8, SinkErrors: 9})
+	want := agent.CoreStats{Core: 1, Packets: 2, Bytes: 3, Drops: 4, Events: 5, Flows: 6, Active: 7, FeedErrors: 8, SinkErrors: 9}
+	if got != want {
+		t.Fatalf("coreStats = %+v, want %+v", got, want)
 	}
 }
 

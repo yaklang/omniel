@@ -73,6 +73,7 @@ type CoreStats struct {
 	Drops      uint64  `json:"drops"`
 	Events     uint64  `json:"events"`
 	Flows      uint64  `json:"flows"`
+	Active     uint64  `json:"active"` // flows still open (a gauge)
 	FeedErrors uint64  `json:"feed_errors"`
 	SinkErrors uint64  `json:"sink_errors"`
 	PPS        float64 `json:"pps"`

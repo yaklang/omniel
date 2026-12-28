@@ -38,8 +38,8 @@ ClickHouse database and PCAPs stay. To enroll it again, delete
 ## Heartbeats
 
 Every `manager.heartbeat` the probe reports its build, interface, per-core
-counters with pps and load since the last heartbeat, drop rate, the PCAP
-volume (free/total, `pcap.max_size`), the ClickHouse writer (database,
+counters with open flows, pps and load since the last heartbeat, drop rate,
+the PCAP volume (free/total, `pcap.max_size`), the ClickHouse writer (database,
 rows, dropped and failed rows, HTTP health) and the managed config it runs.
 A probe is offline after `offline_after` without one.
 
