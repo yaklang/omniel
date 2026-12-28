@@ -30,6 +30,12 @@ func ValidName(name string) bool { return nameRe.MatchString(name) }
 // defaultName derives a probe name from the host name.
 func defaultName() string {
 	h, _ := os.Hostname()
+	return nameFromHost(h)
+}
+
+// nameFromHost shortens a name over 32 characters to its start and a hash of
+// all of it, so hosts that differ only at the end keep distinct names.
+func nameFromHost(h string) string {
 	h, _, _ = strings.Cut(strings.ToLower(h), ".")
 	b := []byte(h)
 	for i, c := range b {
@@ -37,7 +43,12 @@ func defaultName() string {
 			b[i] = '_'
 		}
 	}
-	return strings.Trim(string(b), "_")
+	name := strings.Trim(string(b), "_")
+	if len(name) > 32 {
+		sum := sha256.Sum256([]byte(h))
+		name = name[:23] + "_" + hex.EncodeToString(sum[:4])
+	}
+	return name
 }
 
 // Fingerprint is the hex SHA-256 of a DER certificate, the form of ca_sha256.

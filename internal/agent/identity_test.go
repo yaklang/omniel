@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,5 +52,23 @@ func TestIdentityInterruptedStore(t *testing.T) {
 				t.Fatalf("want the %s certificate on disk and in use", want)
 			}
 		})
+	}
+}
+
+func TestNameFromHost(t *testing.T) {
+	long := strings.Repeat("a", 40)
+	for host, want := range map[string]string{
+		"Sensor-A.example.com":  "sensor_a",
+		strings.Repeat("a", 32): strings.Repeat("a", 32),
+		long + "-1":             "",
+		long + "-2":             "",
+	} {
+		got := nameFromHost(host)
+		if !ValidName(got) || want != "" && got != want {
+			t.Errorf("nameFromHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+	if a, b := nameFromHost(long+"-1"), nameFromHost(long+"-2"); a == b {
+		t.Errorf("two long host names share the probe name %q", a)
 	}
 }

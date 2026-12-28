@@ -315,3 +315,60 @@ test('AccountPage: changing the password in an ended session leads to the login 
   assert.equal(title(), undefined);
   assert.ok(document.querySelector('input[autocomplete="username"]'));
 });
+
+const ME = 'GET /api/v1/auth/me';
+const USERS = 'GET /api/v1/auth/users';
+const forbidden = () => Response.json({ error: 'requires role admin' }, { status: 403 });
+const openAsAdmin = async (path, extra) => {
+  window.history.replaceState(null, '', path);
+  api = { ...pages('admin'), ...extra };
+  await render(App);
+  assert.ok(button('审计日志'));
+};
+const assertAnalystMenu = () => {
+  assert.ok(button('user_a · 分析师'));
+  assert.ok(button('会话检索'));
+  for (const name of ['用户与权限', '审计日志', '探针管理']) assert.equal(button(name), undefined);
+};
+
+test('/users: changing the own role updates the menu', async () => {
+  const user = { name: 'user_a', role: 'admin', disabled: false, created_ns: 1, tokens: [] };
+  await openAsAdmin('/users', {
+    [USERS]: [user],
+    'PATCH /api/v1/auth/users/user_a': () => {
+      api[ME] = { ...api[ME], role: 'analyst' };
+      api[USERS] = forbidden;
+      return Response.json({ ...user, role: 'analyst' });
+    },
+  });
+  const select = row('user_a').querySelector('select');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(select, 'analyst');
+    select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await settle();
+  });
+  assertAnalystMenu();
+});
+
+// Each page requests its data through a different API helper.
+for (const [name, key] of [
+  ['用户与权限', USERS],
+  ['探针管理', 'GET /api/v1/fleet/probes'],
+  ['会话检索', 'GET /api/v1/flows'],
+]) {
+  test(`${name}: a refused request updates the menu after another admin changed the role`, async () => {
+    await openAsAdmin('/', { [HEALTH]: { status: 'ok', backend: 'manager' } });
+    api[ME] = { ...api[ME], role: 'analyst' };
+    api[key] = forbidden;
+    await click(button(name));
+    assertAnalystMenu();
+  });
+}
+
+test('a refused request for the current user is not repeated', async () => {
+  await openAsAdmin('/', {});
+  api[ME] = forbidden;
+  await click(button('用户与权限'));
+  assert.equal(count(ME), 2);
+  assert.ok(button('user_a · 管理员'));
+});

@@ -170,7 +170,9 @@ auth:
 # stays local.
 # manager:
 #   url: https://manager.example.com:8443
-#   name: sensor_a               # [a-z0-9_], default: host name
+#   # 1-32 of [a-z0-9_]. Default: host name; one over 32 characters is cut
+#   # and ends in a hash of the full name.
+#   name: sensor_a
 #   # Needed only for the first start, which enrolls: the token, or
 #   # OMNIEL_ENROLL_TOKEN, and the CA fingerprint omniel-manager prints.
 #   token: ""
