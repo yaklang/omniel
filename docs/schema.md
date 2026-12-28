@@ -134,15 +134,15 @@ left behind, including nothing on a fresh database, so it checks columns
 
 - **Remove a column** (or replace it with one of different meaning): drop it,
   `m.dropColumn(table, column, oldType)`; step 2 adds the replacement.
-  Version 1 does this for `tls.alpn` (offered list, `Array(String)`) and
-  `dnp3.func`.
+  Version 1 does this for `dnp3.func`.
 
 Version 40 changes nothing itself: reconciliation adds the quic, dhcp,
 local_names, dcerpc, arp and protocol_events tables and the new postgresql
 columns. Its `applied_at` marks when postgresql switched from one row per
 message to one row per query.
 - **Rename a column**: `ALTER TABLE t RENAME COLUMN old TO new`, if `old`
-  exists and `new` does not.
+  exists and `new` does not. Version 1 does this for the first release's
+  `tls.alpn` (offered list, `Array(String)`), now `alpn_offered`.
 - **Change a type** ClickHouse can cast (wider integer, `String` ↔
   `LowCardinality(String)`): `ALTER TABLE t MODIFY COLUMN c NewType CODEC(...)`.
   It rewrites the column in every part as a background mutation; check
@@ -169,7 +169,7 @@ differ per parser; every number goes through one conversion (`num`).
 | --- | --- |
 | http | method/uri/version ← `F.Message.HTTP Request.FirstLine`; host, user_agent, referrer, *_content_type, server, location ← `Headers` lines; *_body_len ← len(`Body.Octets`), chunked: sum over `Body.DataChunks[].Octets`; status ← `HTTP Response.FirstLine`; paired by `TransactionID`/`ResponseTo` |
 | dns | `F.` (over TCP `S.DNS`) `ID/Flags/Opcode/RCODE/Truncated/Questions[0]/Answers[]` (value: Address, Target, ..., TXT `Text` strings joined, CAA `Value`); paired by `TransactionID`/`ResponseTo` |
-| tls | sni, version, cipher, negotiated alpn, certificate (leaf of `Handshake Messages[].Certificates`), `JA3/JA4/JA3S` ← `S.`; client_version ← first field of `S.JA3 String` |
+| tls | sni, version, cipher, alpn (negotiated; empty for TLS 1.3, where it is encrypted), alpn_offered ← `S.Offered ALPN` of the ClientHello, certificate (leaf of `Handshake Messages[].Certificates`), `JA3/JA4/JA3S` ← `S.`; client_version ← first field of `S.JA3 String` |
 | ssh | `S.Identification` by direction, `S.Kex Algorithm/Host Key Algorithm/Encryption */MAC */Host Key Fingerprint`; closes on `S.Encrypted` |
 | smb | `S.Packet Name/Operation/Response/Status Name/Message ID/Session ID/Tree ID/Resource/File Name/FileId`, compound → `Command Names`/`Compound Operations` |
 | ntlm | `S.Authentication(.Mechanism)`: Message Name, Domain, User Name, Workstation, Target Name, Server Challenge, Negotiate Flags |
@@ -196,12 +196,9 @@ hand.
 
 ## Gaps in shark output
 
-1. The ClientHello ALPN offer list is not exposed for TLS (only DTLS has
-   `Offered ALPN`); the alpn column is the negotiated protocol, empty for
-   TLS 1.3 where it is encrypted.
-2. SMB1 security blobs stay opaque and LDAP SASL credentials are redacted,
+1. SMB1 security blobs stay opaque and LDAP SASL credentials are redacted,
    so those carriers yield no ntlm rows.
-3. Kerberos, LDAP, SMB, Modbus and ICS events carry no
+2. Kerberos, LDAP, SMB, Modbus and ICS events carry no
    `TransactionID`/`ResponseTo`; Omniel pairs them by connection or protocol
    ids.
 

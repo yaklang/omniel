@@ -46,12 +46,13 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 	if versions := strs(t, conn, "SELECT toString(version) FROM "+old+".schema_migrations"); len(versions) != len(migrations) {
 		t.Fatalf("recorded migrations %v", versions)
 	}
-	var sni string
+	var sni, alpn string
+	var offered []string
 	var src uint16
-	must(t, conn.QueryRow(ctx, "SELECT sni FROM "+old+".tls").Scan(&sni))
+	must(t, conn.QueryRow(ctx, "SELECT sni, alpn, alpn_offered FROM "+old+".tls").Scan(&sni, &alpn, &offered))
 	must(t, conn.QueryRow(ctx, "SELECT src_addr FROM "+old+".dnp3").Scan(&src))
-	if sni != "old.test" || src != 7 {
-		t.Fatalf("old rows: %q %d", sni, src)
+	if sni != "old.test" || alpn != "" || !reflect.DeepEqual(offered, []string{"h2"}) || src != 7 {
+		t.Fatalf("old rows: %q %q %q %d", sni, alpn, offered, src)
 	}
 
 	// TTL follows the configuration both ways.

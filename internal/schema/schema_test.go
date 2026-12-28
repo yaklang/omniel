@@ -36,7 +36,8 @@ func TestTLSHandshakeFromCapture(t *testing.T) {
 	r := (*rows)[0].(*TLS)
 	want := TLS{
 		Meta: r.Meta, ClientVersion: 0x0303, Version: 0x0304, Cipher: 0x1302, SNI: "omniel.test",
-		JA3: "0149f47eabf9a20d0893e2a44e5a6323", JA3S: "15af977ce25de452b96affa2addb1036",
+		ALPNOffered: []string{"h2", "http/1.1"},
+		JA3:         "0149f47eabf9a20d0893e2a44e5a6323", JA3S: "15af977ce25de452b96affa2addb1036",
 		JA4: "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", Established: true,
 	}
 	if !reflect.DeepEqual(*r, want) {
