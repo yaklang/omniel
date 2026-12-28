@@ -11,8 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+
 	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/pcapstore"
 )
 
 func TestParseArgsFlagsOverrideFile(t *testing.T) {
@@ -181,6 +185,40 @@ func TestRingConfig(t *testing.T) {
 		_, err := overlay(base, agent.ManagedConfig{YAML: doc})
 		if tc.bad == "" && err != nil || tc.bad != "" && (err == nil || !strings.Contains(err.Error(), tc.bad+" ")) {
 			t.Errorf("%q: %v, want error about %q", doc, err, tc.bad)
+		}
+	}
+}
+
+func TestBlockSizeConfig(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	base.Capture.Cores = 1
+	for size, ok := range map[string]bool{"0": false, "1": false, "1KiB": false, "262207": false, "262208": true, "1MiB": true} {
+		c, err := overlay(base, agent.ManagedConfig{YAML: "pcap: {block_size: " + size + "}"})
+		if !ok {
+			if err == nil || !strings.Contains(err.Error(), "pcap.block_size ") {
+				t.Errorf("%s: %v, want error about pcap.block_size", size, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", size, err)
+			continue
+		}
+		// An accepted size stores the largest frame.
+		s, err := pcapstore.Open(pcapstore.Config{Dir: t.TempDir(), Cores: 1, BlockDuration: c.PCAP.BlockDuration,
+			BlockBytes: int64(c.PCAP.BlockSize), MaxBytes: int64(c.PCAP.MaxSize)})
+		if err != nil {
+			t.Errorf("%s: %v", size, err)
+			continue
+		}
+		frame := make([]byte, 256<<10)
+		ci := gopacket.CaptureInfo{Timestamp: time.Unix(1, 0), CaptureLength: len(frame), Length: len(frame)}
+		if err := s.WritePacket(0, ci, layers.LinkTypeEthernet, frame); err != nil {
+			t.Errorf("%s: %v", size, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Error(err)
 		}
 	}
 }

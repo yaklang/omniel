@@ -20,6 +20,7 @@ import (
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/notify"
+	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
@@ -193,7 +194,8 @@ func (c *Config) validate() error {
 	check(c.Capture.TCPIdle >= 0, "capture.tcp_idle_timeout must not be negative")
 	check(c.Capture.FlowIdle >= 0, "capture.other_idle_timeout must not be negative")
 	check(c.PCAP.Dir != "", "pcap.dir is required")
-	check(c.PCAP.BlockSize > 0 && c.PCAP.MaxSize >= c.PCAP.BlockSize*ByteSize(c.Capture.Cores),
+	check(c.PCAP.BlockSize >= pcapstore.MinFrameBlockBytes, "pcap.block_size must be at least %d bytes to hold a frame of any size", pcapstore.MinFrameBlockBytes)
+	check(c.PCAP.MaxSize >= c.PCAP.BlockSize*ByteSize(c.Capture.Cores),
 		"pcap.max_size (%s) must hold one pcap.block_size (%s) per core (%d)", c.PCAP.MaxSize, c.PCAP.BlockSize, c.Capture.Cores)
 	check(c.PCAP.BlockSize < 4<<30, "pcap.block_size must be below 4GiB")
 	check(c.PCAP.BlockDuration > 0, "pcap.block_duration must be positive")

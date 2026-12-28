@@ -27,6 +27,10 @@ const (
 	batchSize    = 128 << 10
 )
 
+// MinFrameBlockBytes is the smallest Config.BlockBytes with room for a frame
+// of any size WritePacket accepts. A smaller block refuses larger frames.
+const MinFrameBlockBytes = fileHeader + indexHeader + recordHeader + snaplen + entrySize
+
 var le = binary.LittleEndian
 
 type Config struct {
