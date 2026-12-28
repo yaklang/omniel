@@ -70,6 +70,7 @@ const STORAGE_LABEL: Record<string, string> = {
   incomplete: '不完整',
   empty: '空文件',
   too_large: '超出大小',
+  no_buffer: '缓冲不足',
   busy: '队列满',
   error: '写入失败',
 };

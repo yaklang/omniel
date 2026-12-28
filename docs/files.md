@@ -31,7 +31,7 @@ start sets the window on a table without one and keeps a value set by hand.
 | `declared_size`, `size` | announced size (-1 unknown) and bytes hashed |
 | `complete`, `incomplete` | completeness and shark's reason otherwise |
 | `md5`, `sha1`, `sha256` | hashes of the decoded content, empty for zero bytes |
-| `storage` | `off`, `stored`, `duplicate`, `policy`, `incomplete`, `empty`, `too_large`, `busy` or `error` |
+| `storage` | `off`, `stored`, `duplicate`, `policy`, `incomplete`, `empty`, `too_large`, `no_buffer`, `busy` or `error` |
 
 ```sql
 SELECT ts, protocol, filename, mime, size, sha256, storage
@@ -61,7 +61,12 @@ to these sizes. SMB2 has no such bound.
 The bounds follow `max_file_size` between 16 MiB and 64 MiB: an FTP file
 above both 16 MiB and `max_file_size` has no row. Each capture core buffers
 up to 128 MiB of protocol data, and up to 256 MiB as `max_file_size` grows
-beyond 31 MiB.
+beyond 31 MiB. File content collected from SMB2 has its own buffer of twice
+`max_file_size`, at least 64 MiB, per core. When concurrent transfers on one
+core fill these buffers, HTTP and SMB2 files within the size limits are
+recorded as `no_buffer`: size and hashes are kept, the content is not. A
+chunked HTTP body is `incomplete` without hashes instead. A `no_buffer` file
+was not too large, so raising `max_file_size` may not help.
 
 At startup the vault directory is indexed by modification time and leftovers
 of interrupted writes are removed.
