@@ -257,6 +257,7 @@ func TestRecorderMaxFileSize(t *testing.T) {
 		{"http at the default limit", 16 * mib, 16 * mib, (*replay).http, StorageStored},
 		{"http above the default limit", 16 * mib, 16*mib + 1, (*replay).http, StorageTooLarge},
 		{"http below a raised limit", 32 * mib, 17 * mib, (*replay).http, StorageStored},
+		{"http above the largest message", 128 * mib, 64 * mib, (*replay).http, StorageTooLarge},
 		{"http at the largest message", 128 * mib, 63 * mib, (*replay).http, StorageStored},
 		{"ftp above a low limit", mib, 2 * mib, (*replay).ftp, StorageTooLarge},
 		{"ftp below a raised limit", 32 * mib, 17 * mib, (*replay).ftp, StorageStored},
@@ -287,6 +288,47 @@ func TestRecorderMaxFileSize(t *testing.T) {
 				t.Fatalf("content stored: %v", v.Has(sha))
 			}
 		})
+	}
+}
+
+// Downloads that together exceed the core's buffer lose content although each
+// is below MaxFileSize; their rows say so and keep the hashes.
+func TestRecorderBufferFull(t *testing.T) {
+	const mib = 1 << 20
+	s := &sinks{}
+	v, err := OpenVault(t.TempDir(), 256*mib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewRecorder(Options{Rows: s, Vault: v, Policy: Policy{MaxFileSize: 16 * mib}})
+	p := newReplay(t, r)
+	body := make([]byte, 10*mib)
+	_, sha := hashes(body)
+	var sends []func(bool, string, []byte)
+	for i := range 14 {
+		send := p.connect(lan, internet, layers.TCPPort(41000+i), 80)
+		send(true, "PA", []byte("GET /dl/tool.exe HTTP/1.1\r\nHost: files.example\r\n\r\n"))
+		send(false, "PA", fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", len(body)))
+		send(false, "PA", body[1:])
+		sends = append(sends, send)
+	}
+	for _, send := range sends {
+		send(false, "PA", body[:1])
+	}
+	p.close()
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, row := range s.rows {
+		got[row.Storage]++
+		if !row.Complete || row.Size != int64(len(body)) || row.SHA256 != sha {
+			t.Errorf("row %+v", *row)
+		}
+	}
+	if kept := got[StorageStored] + got[StorageDuplicate]; len(s.rows) != len(sends) || got[StorageStored] != 1 ||
+		got[StorageNoBuffer] == 0 || kept+got[StorageNoBuffer] != len(sends) {
+		t.Fatalf("storage states %v", got)
 	}
 }
 
@@ -326,7 +368,7 @@ func TestPolicy(t *testing.T) {
 		{func(f *pcaputil.File) { f.Complete = false }, StorageIncomplete},
 		{func(f *pcaputil.File) { f.Size, f.Content = 0, nil }, StorageEmpty},
 		{func(f *pcaputil.File) { f.Size = 101 }, StorageTooLarge},
-		{func(f *pcaputil.File) { f.Content, f.ContentTruncated = nil, true }, StorageTooLarge},
+		{func(f *pcaputil.File) { f.Content, f.ContentTruncated = nil, true }, StorageNoBuffer},
 	}
 	for i, c := range cases {
 		f := ok

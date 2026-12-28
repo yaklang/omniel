@@ -28,7 +28,8 @@ const (
 	StoragePolicy     = "policy"     // protocol or MIME type not selected
 	StorageIncomplete = "incomplete" // only complete files are stored
 	StorageEmpty      = "empty"      // no bytes
-	StorageTooLarge   = "too_large"  // above max_file_size
+	StorageTooLarge   = "too_large"  // above max_file_size or the largest HTTP message
+	StorageNoBuffer   = "no_buffer"  // the capture core's buffers were full
 	StorageBusy       = "busy"       // the storage queue was full
 	StorageError      = "error"      // the write failed
 )
@@ -52,8 +53,10 @@ func (p *Policy) reason(f *pcaputil.File) string {
 		return StorageIncomplete
 	case f.Size == 0:
 		return StorageEmpty
-	case f.Size > p.MaxFileSize || f.ContentTruncated || f.Content == nil:
+	case f.Size > p.MaxFileSize || f.Content == nil && f.Protocol == "http" && f.Size > maxMessage-httpMaxHeader:
 		return StorageTooLarge
+	case f.ContentTruncated || f.Content == nil:
+		return StorageNoBuffer
 	case len(p.MIME) > 0 && !slices.ContainsFunc(p.MIME, func(m string) bool {
 		return m == f.MIME || strings.HasSuffix(m, "/") && strings.HasPrefix(f.MIME, m)
 	}):
@@ -130,6 +133,7 @@ const (
 	defaultBuffered  = 128 << 20
 	maxMessage       = 64 << 20
 	httpMessageExtra = 1 << 20 // header and chunk framing around a body
+	httpMaxHeader    = 32 << 10
 )
 
 // CaptureOptions turn on shark's file extraction with this recorder. With a
