@@ -544,3 +544,21 @@ func (f *closeFailure) Close() error {
 	}
 	return err
 }
+
+// A copy cut off inside a packet is an error, one that ends after it is not.
+func TestCopyVLANTruncated(t *testing.T) {
+	s := openStore(t, Config{Dir: t.TempDir(), Cores: 1, BlockDuration: time.Hour, BlockBytes: 1 << 20, MaxBytes: 1 << 20})
+	d := frame(60, false)
+	must(t, s.WritePacket(0, info(1, len(d)), eth, d))
+	var src bytes.Buffer
+	must(t, s.Export(context.Background(), &src, Query{CommunityID: flowID}))
+	for n := range src.Len() + 1 {
+		var dst bytes.Buffer
+		err := CopyVLAN(&dst, bytes.NewReader(src.Bytes()[:n]), 0)
+		if whole := n == fileHeader || n == src.Len(); whole != (err == nil) {
+			t.Errorf("%d of %d bytes: %v", n, src.Len(), err)
+		} else if whole && !bytes.Equal(dst.Bytes(), src.Bytes()[:n]) {
+			t.Errorf("%d of %d bytes: the copy differs", n, src.Len())
+		}
+	}
+}

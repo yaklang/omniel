@@ -1,10 +1,12 @@
 package pcapstore
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -105,6 +107,48 @@ func (x *export) match(link layers.LinkType, frame []byte) bool {
 	}
 	_, vlan, _ := network(link, frame)
 	return vlan == *x.VLAN
+}
+
+// CopyVLAN copies src, a capture written by Export, to dst without the packets
+// that Query.VLAN = &vlan leaves out.
+func CopyVLAN(dst io.Writer, src io.Reader, vlan uint16) error {
+	src = bufio.NewReaderSize(src, 64<<10)
+	buf := make([]byte, fileHeader, 4<<10)
+	if _, err := io.ReadFull(src, buf); err != nil {
+		return fmt.Errorf("pcapstore: reading the capture header: %w", err)
+	}
+	if le.Uint32(buf) != magicNanos {
+		return errors.New("pcapstore: not a nanosecond capture")
+	}
+	link := layers.LinkType(le.Uint32(buf[20:]))
+	if _, err := dst.Write(buf); err != nil {
+		return err
+	}
+	for {
+		buf = buf[:recordHeader]
+		if _, err := io.ReadFull(src, buf); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		size := le.Uint32(buf[8:])
+		if size > snaplen {
+			return errors.New("pcapstore: invalid record size")
+		}
+		buf = slices.Grow(buf, int(size))[:recordHeader+size]
+		if _, err := io.ReadFull(src, buf[recordHeader:]); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		if _, id, _ := network(link, buf[recordHeader:]); id != vlan {
+			continue
+		}
+		if _, err := dst.Write(buf); err != nil {
+			return err
+		}
+	}
 }
 
 type record struct {

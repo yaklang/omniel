@@ -23,6 +23,7 @@ import (
 const (
 	fileHeader   = 24
 	recordHeader = 16
+	magicNanos   = 0xa1b23c4d
 	snaplen      = 256 << 10
 	batchSize    = 128 << 10
 )

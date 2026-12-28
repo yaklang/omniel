@@ -130,7 +130,8 @@ request goes to that probe as a task on its long poll; the probe streams
 `pcapstore` export as the upload, which the manager passes through. Errors
 keep their meaning (400 invalid, 410 evicted, 404 nothing matched). An
 error after the first packet aborts the connection, so a truncated capture
-never looks like a complete download. The
+never looks like a complete download. The manager applies `vlan` to the
+upload as well, since probes of earlier releases ignore it. The
 probe's own API and its authentication are not involved: it needs no
 inbound port.
 

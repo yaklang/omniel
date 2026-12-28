@@ -105,7 +105,14 @@ func (m *Manager) ExportFrom(ctx context.Context, probe string, dst io.Writer, q
 		}
 		return classError(res.class, string(msg))
 	}
-	_, err := io.Copy(dst, res.body)
+	var err error
+	if q.VLAN != nil {
+		// A probe of an earlier release ignores the VLAN and sends the
+		// flow's packets from all of them.
+		err = pcapstore.CopyVLAN(dst, res.body, *q.VLAN)
+	} else {
+		_, err = io.Copy(dst, res.body)
+	}
 	complete = err == nil
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()

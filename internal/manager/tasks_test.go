@@ -1,17 +1,23 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcapgo"
 
 	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/pcapstore"
@@ -219,6 +225,85 @@ func TestExportCompleteKeepsConnection(t *testing.T) {
 		if u := <-uploads; u.deadlines != 0 {
 			t.Fatalf("export %d: complete upload aborted", i)
 		}
+	}
+}
+
+// storeNode exports from a real store like a probe of a release whose queries
+// had no VLAN yet.
+type storeNode struct {
+	fakeNode
+	store *pcapstore.Store
+}
+
+func (n *storeNode) ExportPCAP(ctx context.Context, dst io.Writer, q pcapstore.Query) error {
+	q.VLAN = nil
+	return n.store.Export(ctx, dst, q)
+}
+
+// The VLAN filter holds even if the probe does not know it.
+func TestExportVLANFromEarlierProbe(t *testing.T) {
+	store, err := pcapstore.Open(pcapstore.Config{Dir: t.TempDir(), Cores: 1, BlockDuration: time.Minute, BlockBytes: 1 << 20, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	flow := pcapstore.Tuple{SrcIP: netip.MustParseAddr("192.0.2.1"), DstIP: netip.MustParseAddr("192.0.2.2"), SrcPort: 5000, DstPort: 53, Protocol: 17}
+	frames := map[uint16][]byte{}
+	for i, vlan := range []uint16{0, 10, 20} {
+		ls := []gopacket.SerializableLayer{&layers.Ethernet{SrcMAC: make([]byte, 6), DstMAC: make([]byte, 6), EthernetType: layers.EthernetTypeIPv4}}
+		if vlan != 0 {
+			ls[0].(*layers.Ethernet).EthernetType = layers.EthernetTypeDot1Q
+			ls = append(ls, &layers.Dot1Q{VLANIdentifier: vlan, Type: layers.EthernetTypeIPv4})
+		}
+		ls = append(ls, &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: flow.SrcIP.AsSlice(), DstIP: flow.DstIP.AsSlice()},
+			&layers.UDP{SrcPort: 5000, DstPort: 53})
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true}, ls...); err != nil {
+			t.Fatal(err)
+		}
+		d := buf.Bytes()
+		frames[vlan] = d
+		if err := store.WritePacket(0, gopacket.CaptureInfo{Timestamp: time.Unix(1700000000+int64(i), 5), CaptureLength: len(d), Length: len(d)}, layers.LinkTypeEthernet, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, uploads := startUploads(t, false, &storeNode{store: store})
+	export := func(vlan *uint16) [][]byte {
+		t.Helper()
+		var out bytes.Buffer
+		if err := m.ExportFrom(context.Background(), "p1", &out, pcapstore.Query{CommunityID: flow.CommunityID(), VLAN: vlan}); err != nil {
+			t.Fatal(err)
+		}
+		if u := <-uploads; u.deadlines != 0 {
+			t.Error("complete upload aborted")
+		}
+		r, err := pcapgo.NewReader(&out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got [][]byte
+		for {
+			d, _, err := r.ReadPacketData()
+			if err == io.EOF {
+				return got
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, d)
+		}
+	}
+	if got := export(nil); len(got) != len(frames) {
+		t.Errorf("without a VLAN: %d packets, want %d", len(got), len(frames))
+	}
+	for vlan, want := range frames {
+		if got := export(&vlan); len(got) != 1 || !bytes.Equal(got[0], want) {
+			t.Errorf("VLAN %d: got packets % x, want % x", vlan, got, want)
+		}
+	}
+	other := uint16(30)
+	if got := export(&other); len(got) != 0 {
+		t.Errorf("VLAN %d: %d packets", other, len(got))
 	}
 }
 
