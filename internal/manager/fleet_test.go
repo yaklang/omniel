@@ -21,11 +21,11 @@ import (
 // A fleet table whose replacement cannot be created keeps answering queries
 // with its old columns.
 func TestFleetReplaceFailure(t *testing.T) {
-	exists := true
+	exists, replaced := true, false
 	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		switch sql := strings.TrimSpace(string(body)); {
-		case strings.HasPrefix(sql, "CREATE DATABASE"):
+		case strings.HasPrefix(sql, "CREATE DATABASE"), strings.HasPrefix(sql, "SELECT name FROM system.tables"):
 		case strings.HasPrefix(sql, "SELECT table, database"):
 			fmt.Fprintln(w, `{"table":"conn","database":"omniel_fleet","cols":[["ts","DateTime"]]}`)
 			fmt.Fprintln(w, `{"table":"conn","database":"omniel_probe_east","cols":[["ts","DateTime"],["vlan","UInt16"]]}`)
@@ -34,6 +34,7 @@ func TestFleetReplaceFailure(t *testing.T) {
 		case strings.HasPrefix(sql, "SELECT _database") && exists:
 			fmt.Fprintln(w, "omniel_probe_east")
 		default:
+			replaced = replaced || strings.HasPrefix(sql, "CREATE OR REPLACE TABLE")
 			http.Error(w, "failed", http.StatusInternalServerError)
 		}
 	}))
@@ -43,6 +44,9 @@ func TestFleetReplaceFailure(t *testing.T) {
 	f := newFleet(cfg)
 	if err := f.sync(context.Background()); err == nil {
 		t.Fatal("sync succeeded")
+	}
+	if !replaced {
+		t.Fatal("sync failed before the replacement")
 	}
 	if probes, err := f.locate(context.Background(), "id", pcapstore.Query{}); err != nil || fmt.Sprint(probes) != "[east]" {
 		t.Fatalf("probes %v, %v", probes, err)
