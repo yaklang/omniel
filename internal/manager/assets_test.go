@@ -78,3 +78,59 @@ func TestFleetAssets(t *testing.T) {
 	check(get("page_size=1&page=2", 200, 1), "west")
 	check(get("net=10.1.0.0/24&q=wes&service=http&probe=west", 1, 1), "west")
 }
+
+// While a probe has an assets table from before the identity column, the
+// fleet table lacks it: assets have no claims, and q matches the other fields.
+func TestFleetAssetsWithoutIdentity(t *testing.T) {
+	endpoint := os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	db := fmt.Sprintf("omniel_test_identity_%d", time.Now().UnixNano())
+	cfg := ClickHouseConfig{HTTP: endpoint, Database: db, ProbePrefix: db + "_probe_"}
+	cfg.defaults()
+	f := newFleet(cfg)
+	ctx := context.Background()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := f.query(ctx, sql, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer exec("DROP DATABASE IF EXISTS " + db)
+	for i, probe := range []string{"new", "old"} {
+		name := f.database(probe)
+		defer exec("DROP DATABASE IF EXISTS " + name)
+		for _, sql := range asset.DDL(name, 0) {
+			exec(sql)
+		}
+		exec(fmt.Sprintf("INSERT INTO %s.assets (ip, hostnames, macs, identity) VALUES ('10.1.0.%d', ['host-%s'], ['02:00:00:00:00:0%d'], ['modbus Vendor Name: Acme'])", name, i+1, probe, i+1))
+	}
+	store, err := cfg.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(api.ServerConfig{Store: store, Assets: store.AssetHandler(), BackendName: "manager"})
+	check := func(totals map[string]int, claims int) {
+		t.Helper()
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for query, want := range totals {
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/assets?"+query, nil))
+			var p api.PageResult[asset.AssetJSON]
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Total != want {
+				t.Errorf("%q: %d %.500s, want %d assets", query, w.Code, w.Body.String(), want)
+			}
+			for _, a := range p.Items {
+				if len(a.Claims) != claims {
+					t.Errorf("%q: %s has claims %v, want %d", query, a.IP, a.Claims, claims)
+				}
+			}
+		}
+	}
+	check(map[string]int{"": 2, "q=host-old": 1, "q=00:01": 1, "q=10.1.0.": 2, "q=acme": 2, "q=missing": 0}, 1)
+	exec("ALTER TABLE " + f.database("old") + ".assets DROP COLUMN identity")
+	check(map[string]int{"": 2, "q=host-old": 1, "q=00:01": 1, "q=10.1.0.": 2, "q=acme": 0, "q=missing": 0}, 0)
+}
