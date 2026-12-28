@@ -74,6 +74,9 @@ func ParseEve(line []byte) (*Alert, error) {
 		a.Signature = r.Alert.Signature
 		a.Category = r.Alert.Category
 		a.Severity = r.Alert.Severity
+		if a.Severity == 0 {
+			a.Severity = SeverityHigh // missing; the API also names 0 high
+		}
 		a.Action = r.Alert.Action
 		if ip, err := netip.ParseAddr(r.Alert.XFF); err == nil {
 			a.XFF = ip.Unmap().String()

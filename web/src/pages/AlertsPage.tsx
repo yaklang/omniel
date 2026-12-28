@@ -75,7 +75,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
         <div>
           <h1 className="page-title">威胁告警列表</h1>
           <p className="page-sub">
-            汇总 Suricata 检测与 Omniel 元数据规则告警{onOpenFlow && '，点击任意告警直达会话协议字段树与原始 PCAP'}
+            汇总 Suricata 检测、Omniel 元数据规则与威胁情报告警{onOpenFlow && '，点击任意告警直达会话协议字段树与原始 PCAP'}
           </p>
         </div>
       </div>
@@ -111,6 +111,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
           <option value="">全部检测引擎</option>
           <option value="suricata">Suricata</option>
           <option value="rule">Omniel 元数据规则</option>
+          <option value="intel">威胁情报</option>
         </select>
         <input
           className="input input-md mono"

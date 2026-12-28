@@ -275,3 +275,39 @@ func TestRetriedInsertStoresRowsOnce(t *testing.T) {
 		})
 	}
 }
+
+// Every start sets the retention of an existing table, unless KeepTTL.
+func TestOpenStoreSetsTTL(t *testing.T) {
+	addr := os.Getenv("OMNIEL_CLICKHOUSE")
+	if addr == "" {
+		t.Skip("OMNIEL_CLICKHOUSE not set")
+	}
+	ctx := context.Background()
+	const db = "omniel_test_files_ttl"
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	drop := func() { conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db) }
+	drop()
+	defer drop()
+	for _, c := range []struct {
+		days int
+		keep bool
+		want string // empty: no TTL
+	}{{30, false, "(30)"}, {7, false, "(7)"}, {90, true, "(7)"}, {0, false, ""}, {90, true, ""}, {90, false, "(90)"}} {
+		s, err := OpenStore(ctx, StoreConfig{Addr: []string{addr}, Database: db, TTLDays: c.days, KeepTTL: c.keep})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		var engine string
+		if err := conn.QueryRow(ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = 'files'", db).Scan(&engine); err != nil {
+			t.Fatal(err)
+		}
+		if c.want == "" && strings.Contains(engine, " TTL ") || !strings.Contains(engine, c.want) {
+			t.Errorf("ttl_days %d, keep %v: %s", c.days, c.keep, engine)
+		}
+	}
+}

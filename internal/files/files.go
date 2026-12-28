@@ -288,7 +288,7 @@ func (r *Recorder) matchIntel(f *pcaputil.File) {
 			if err != nil {
 				continue
 			}
-			r.alert(f, &detect.Alert{Source: "intel", Type: detect.TypeAlert, SignatureID: IntelFileHash,
+			r.alert(f, &detect.Alert{Source: detect.SourceIntel, Type: detect.TypeAlert, SignatureID: IntelFileHash,
 				Signature: "OMNIEL intel " + h.alg + " match", Category: "Threat intelligence",
 				Severity: detect.SeverityMedium, Detail: detail})
 		}

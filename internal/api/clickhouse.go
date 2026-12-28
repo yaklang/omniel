@@ -594,7 +594,7 @@ func buildAlertWhere(f AlertFilter) (string, map[string]string, error) {
 		if n == 0 {
 			return "", nil, fmt.Errorf("%w: severity %q", ErrInvalidQuery, f.Severity)
 		}
-		w.add("least(severity, 3) = {severity:UInt8}", "severity", strconv.Itoa(int(n)))
+		w.add("least(greatest(severity, 1), 3) = {severity:UInt8}", "severity", strconv.Itoa(int(n)))
 	}
 	if f.CommunityID != "" {
 		w.add("community_id = {cid:String}", "cid", f.CommunityID)

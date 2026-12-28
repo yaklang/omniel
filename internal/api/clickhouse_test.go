@@ -143,6 +143,46 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 	}
 }
 
+// The severity filter selects the alerts the breakdown counts under that
+// name. Set OMNIEL_CLICKHOUSE and OMNIEL_CLICKHOUSE_HTTP to run.
+func TestAlertSeverityFilterMatchesCounts(t *testing.T) {
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_api_severity"
+	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if conn, err := ch.Open(&ch.Options{Addr: []string{native}}); err == nil {
+			conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+			conn.Close()
+		}
+	})
+	for _, severity := range []uint8{0, 1, 2, 3, 4, 255} {
+		must(t, sink.WriteAlert(&detect.Alert{TsNs: time.Now().UnixNano(), Source: detect.SourceSuricata, Type: detect.TypeAlert, Severity: severity}))
+	}
+	must(t, sink.Close())
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: endpoint, Schema: ClickHouseSchema{Database: db}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{SeverityHigh: 2, SeverityMedium: 1, SeverityLow: 3} {
+		got, err := store.QueryAlerts(ctx, AlertFilter{Severity: name, Page: 1, PageSize: 10})
+		if err != nil || got.Total != want || got.SeverityCounts[name] != want {
+			t.Errorf("%s: total %d, counts %v, %v; want %d", name, got.Total, got.SeverityCounts, err, want)
+		}
+		for _, a := range got.Items {
+			if a.Severity != name {
+				t.Errorf("%s: got a %s alert", name, a.Severity)
+			}
+		}
+	}
+}
+
 // Flows with the same Community ID in different VLANs only show their own
 // protocol logs and alerts. Rows without a recorded encapsulation, such as
 // those of earlier releases, belong to either.

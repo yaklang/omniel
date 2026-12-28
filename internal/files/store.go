@@ -18,6 +18,8 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/ext"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/yaklang/shark/pcaputil"
+
+	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
 // Row is one rebuilt file. src sends the bytes, dst receives them; the
@@ -122,7 +124,8 @@ type StoreConfig struct {
 	Database      string   // [omniel]
 	Username      string   // [default]
 	Password      string
-	TTLDays       int
+	TTLDays       int           // retention of the table; 0 keeps rows forever
+	KeepTTL       bool          // TTLDays only applies to a table OpenStore creates
 	FlushInterval time.Duration // [1s]
 	MaxBuffered   int           // rows held while inserts fail [100000]
 }
@@ -162,7 +165,7 @@ type Store struct {
 	inserted atomic.Uint64
 }
 
-// OpenStore connects, creates the table and starts flushing.
+// OpenStore connects, creates the table or sets its TTL and starts flushing.
 func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 	if len(cfg.Addr) == 0 {
 		cfg.Addr = []string{"127.0.0.1:9000"}
@@ -195,6 +198,12 @@ func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 	if err := setDedupWindow(ctx, conn, cfg.Database); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("files table: %w", err)
+	}
+	if !cfg.KeepTTL {
+		if err := clickhouse.SetTTL(ctx, conn, cfg.Database, "files", "ts", cfg.TTLDays); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("files table: %w", err)
+		}
 	}
 	return startStore(cfg, conn), nil
 }

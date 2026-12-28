@@ -13,6 +13,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/yaklang/omniel/internal/pipeline"
+	"github.com/yaklang/omniel/internal/sink/clickhouse"
 )
 
 // SinkConfig configures the ClickHouse-backed inventory. Zero values take
@@ -24,6 +25,7 @@ type SinkConfig struct {
 	Username      string   // [default]
 	Password      string
 	TTLDays       int           // forget assets not seen for this long; 0 keeps them
+	KeepTTL       bool          // TTLDays only applies to tables New creates
 	FlushInterval time.Duration // [10s]
 	CloseTimeout  time.Duration // longest Close keeps inserting [10s]
 }
@@ -50,7 +52,7 @@ var (
 	_ pipeline.PacketSink = (*Sink)(nil)
 )
 
-// New connects, creates missing tables and starts flushing.
+// New connects, creates missing tables, sets their TTL and starts flushing.
 func New(ctx context.Context, cfg SinkConfig) (*Sink, error) {
 	if len(cfg.Addr) == 0 {
 		cfg.Addr = []string{"127.0.0.1:9000"}
@@ -78,6 +80,14 @@ func New(ctx context.Context, cfg SinkConfig) (*Sink, error) {
 		if err := conn.Exec(ctx, stmt); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("asset tables: %w", err)
+		}
+	}
+	if !cfg.KeepTTL {
+		for _, t := range Tables {
+			if err := clickhouse.SetTTL(ctx, conn, cfg.Database, t.Name, "last_seen", cfg.TTLDays); err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("asset tables: %w", err)
+			}
 		}
 	}
 	return start(cfg, conn), nil

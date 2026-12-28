@@ -14,6 +14,7 @@ const (
 const (
 	SourceSuricata = "suricata"
 	SourceRule     = "rule"
+	SourceIntel    = "intel" // threat intelligence, see internal/intel
 )
 
 // Alert types. Metadata rules always produce TypeAlert.

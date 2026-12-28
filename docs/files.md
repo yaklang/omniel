@@ -11,8 +11,9 @@ by default and keeps hashes only.
 `<database>.files` is created at startup next to the log tables, with the
 same layout: `PARTITION BY toDate(ts)`, `ORDER BY (toStartOfHour(ts), mime,
 ts)`, `ttl_days` retention, bloom filters on `community_id`, `src_ip`,
-`dst_ip`, `md5`, `sha1` and `sha256`. A later change of `ttl_days` does not
-alter the table.
+`dst_ip`, `md5`, `sha1` and `sha256`. Every start sets the TTL of an existing
+table to `ttl_days` like that of the log tables (see
+[schema.md](schema.md#storage-layout)).
 
 A failed insert is retried with the same rows and the same
 `insert_deduplication_token` before newer rows are written, so a batch the

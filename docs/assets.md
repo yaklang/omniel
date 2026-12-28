@@ -75,7 +75,8 @@ columns (min/max times, summed counters, sets capped at 16 values), so each
 insert is a delta that ClickHouse merges with what it holds; reads use
 `FINAL`. Memory is bounded by one flush interval of activity and by
 `assets.max_hosts_per_core`; further keys are dropped until the next flush.
-`clickhouse.ttl_days` expires assets not seen for that long. The package
+`clickhouse.ttl_days` expires assets not seen for that long; like on the log
+tables, every start applies it to existing tables. The package
 creates its tables itself; they are not part of `schema.Tables` or the
 versioned migrations. Columns added later are added to existing tables by
 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` at startup (`identity`, from

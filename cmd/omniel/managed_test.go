@@ -299,7 +299,7 @@ func TestOpenKeepsTTL(t *testing.T) {
 		t.Errorf("%s of %s tables kept their TTL", got, all)
 	}
 	open(90, false)
-	if tables("toIntervalDay(90)") == "0" {
-		t.Error("the TTL no longer follows ttl_days")
+	if got := tables("toIntervalDay(90)"); got != all {
+		t.Errorf("the TTL of %s of %s tables follows ttl_days", got, all)
 	}
 }
