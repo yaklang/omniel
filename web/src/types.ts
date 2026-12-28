@@ -27,6 +27,8 @@ export interface Flow {
 
 export interface ProtocolLog {
   id: string;
+  probe?: string;
+  vlan?: number; // 0 when untagged, absent when not known
   ts_ns: number;
   community_id: string;
   protocol: string;
@@ -41,6 +43,8 @@ export interface ProtocolLog {
 
 export interface Alert {
   id: string;
+  probe?: string;
+  vlan?: number; // 0 when untagged, absent when not known
   ts_ns: number;
   community_id: string;
   source: string;

@@ -222,7 +222,7 @@ func (s *ClickHouseStore) QueryProtocols(ctx context.Context, f ProtocolFilter) 
 	var raw []chProtocolRow
 	err = s.queryRows(ctx, `SELECT hex(cityHash64(protocol, ts, community_id, fields)) AS id, protocol,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, transport,
-	toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, fields
+	toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, fields`+s.probeColumn()+`
 FROM (`+union+`)
 ORDER BY ts DESC
 LIMIT {limit:UInt32} OFFSET {offset:UInt64}
@@ -232,7 +232,7 @@ FORMAT JSONEachRow`, params, &raw)
 	}
 	items := make([]ProtocolLog, len(raw))
 	for i, r := range raw {
-		items[i] = r.toProtocolLog()
+		items[i] = r.toProtocolLog(s.schema.ProbePrefix)
 	}
 	return PageResult[ProtocolLog]{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
 }
@@ -264,8 +264,8 @@ func (s *ClickHouseStore) protocolUnion(f ProtocolFilter) (string, map[string]st
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("SELECT %s AS protocol, ts, community_id, transport, src_ip, src_port, dst_ip, dst_port, "+
-			"formatRowNoNewline('JSONEachRow', * EXCEPT (ts, community_id, transport, src_ip, src_port, dst_ip, dst_port%s)) AS fields FROM %s %s",
-			label, except, s.schema.table(t), cond))
+			"formatRowNoNewline('JSONEachRow', * EXCEPT (ts, community_id, transport, src_ip, src_port, dst_ip, dst_port%s)) AS fields%s FROM %s %s",
+			label, except, s.probeColumn(), s.schema.table(t), cond))
 	}
 	return strings.Join(parts, "\nUNION ALL\n"), params, nil
 }
@@ -304,7 +304,8 @@ func (s *ClickHouseStore) QueryAlerts(ctx context.Context, f AlertFilter) (Alert
 	var raw []chAlertRow
 	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail)) AS id,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, source, type, signature_id, signature, category, severity,
-	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail, forwarded_for
+	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail,
+	JSONExtractString(`+alertJSON+`, 'forwarded_for') AS xff, JSONExtractString(`+alertJSON+`, 'encapsulation') AS encap`+s.probeColumn()+`
 FROM `+alerts+` `+where+`
 ORDER BY ts DESC
 LIMIT {limit:UInt32} OFFSET {offset:UInt64}
@@ -314,7 +315,7 @@ FORMAT JSONEachRow`, params, &raw)
 	}
 	items := make([]Alert, len(raw))
 	for i, r := range raw {
-		items[i] = r.toAlert()
+		items[i] = r.toAlert(s.schema.ProbePrefix)
 	}
 	return AlertPageResult{
 		PageResult:     PageResult[Alert]{Items: items, Total: total, Page: page, PageSize: pageSize},
@@ -423,10 +424,34 @@ const (
 )
 
 func (s *ClickHouseStore) connColumns() string {
+	return connColumns + s.probeColumn()
+}
+
+// probeColumn selects the database of a fleet row, which names its probe.
+func (s *ClickHouseStore) probeColumn() string {
 	if s.schema.ProbePrefix == "" {
-		return connColumns
+		return ""
 	}
-	return connColumns + ", _database"
+	return ", _database"
+}
+
+// alertJSON is an alerts row as JSON, for columns that a fleet table may
+// lack, see where.vlan.
+const alertJSON = "formatRowNoNewline('JSONEachRow', *)"
+
+// outermostVLAN is the condition of where.vlan in Go: the outermost VLAN ID
+// of an encapsulation, 0 when untagged, nil when none is recorded.
+func outermostVLAN(encap string) *uint16 {
+	if encap == "" {
+		return nil
+	}
+	var id uint16
+	if rest, ok := strings.CutPrefix(encap, "/vlan:"); ok {
+		rest, _, _ = strings.Cut(rest, "/")
+		v, _ := strconv.ParseUint(rest, 10, 16)
+		id = uint16(v)
+	}
+	return &id
 }
 
 // where collects AND-ed conditions with their parameters.
@@ -563,7 +588,7 @@ func buildAlertWhere(f AlertFilter) (string, map[string]string, error) {
 	var w where
 	w.time(f.StartNs, f.EndNs)
 	w.probe(f.probeDB)
-	w.vlan("formatRowNoNewline('JSONEachRow', *)", f.flowVLAN)
+	w.vlan(alertJSON, f.flowVLAN)
 	if f.Severity != "" {
 		n := severityNum(f.Severity)
 		if n == 0 {
@@ -781,6 +806,7 @@ func (r chFlowRow) toFlow(prefix string) Flow {
 }
 
 type chProtocolRow struct {
+	ProbeDB     string          `json:"_database"`
 	ID          string          `json:"id"`
 	Protocol    string          `json:"protocol"`
 	TimestampNs flexInt64       `json:"ts_ns"`
@@ -793,10 +819,13 @@ type chProtocolRow struct {
 	FieldsJSON  json.RawMessage `json:"fields"`
 }
 
-func (r chProtocolRow) toProtocolLog() ProtocolLog {
+func (r chProtocolRow) toProtocolLog(prefix string) ProtocolLog {
 	fields := parseJSONMap(r.FieldsJSON)
+	encap, _ := fields["encapsulation"].(string)
 	return ProtocolLog{
 		ID:          r.ID,
+		Probe:       strings.TrimPrefix(r.ProbeDB, prefix),
+		VLAN:        outermostVLAN(encap),
 		TimestampNs: int64(r.TimestampNs),
 		CommunityID: r.CommunityID,
 		Protocol:    r.Protocol,
@@ -811,6 +840,8 @@ func (r chProtocolRow) toProtocolLog() ProtocolLog {
 }
 
 type chAlertRow struct {
+	ProbeDB     string     `json:"_database"`
+	Encap       string     `json:"encap"`
 	ID          string     `json:"id"`
 	TimestampNs flexInt64  `json:"ts_ns"`
 	CommunityID string     `json:"community_id"`
@@ -828,12 +859,14 @@ type chAlertRow struct {
 	AppProto    string     `json:"app_proto"`
 	Action      string     `json:"action"`
 	Detail      string     `json:"detail"`
-	XFF         string     `json:"forwarded_for"`
+	XFF         string     `json:"xff"`
 }
 
-func (r chAlertRow) toAlert() Alert {
+func (r chAlertRow) toAlert(prefix string) Alert {
 	return Alert{
 		ID:          r.ID,
+		Probe:       strings.TrimPrefix(r.ProbeDB, prefix),
+		VLAN:        outermostVLAN(r.Encap),
 		TimestampNs: int64(r.TimestampNs),
 		CommunityID: r.CommunityID,
 		Source:      r.Source,

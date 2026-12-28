@@ -214,7 +214,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                             关联会话
                           </button>
                           <a
-                            href={buildPCAPUrl(al.community_id)}
+                            href={buildPCAPUrl(al.community_id, undefined, undefined, al.vlan, al.probe)}
                             className="btn-icon"
                             title="下载 PCAP"
                             onClick={(e) => e.stopPropagation()}

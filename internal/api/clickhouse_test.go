@@ -178,6 +178,13 @@ func TestFlowDetailKeepsVLANsApart(t *testing.T) {
 		if d.Flow.VLAN != c.vlan || len(d.Protocols) != 2 || d.Protocols[0].Fields["query"] != c.encap || d.Protocols[1].Fields["query"] != "" ||
 			d.Flow.AlertCount != 2 || len(d.Alerts) != 2 || d.Alerts[0].Detail != c.encap || d.Alerts[1].Detail != "" {
 			t.Errorf("vlan %d: %+v", c.vlan, d)
+			continue
+		}
+		if v := d.Protocols[0].VLAN; v == nil || *v != c.vlan || d.Protocols[1].VLAN != nil {
+			t.Errorf("vlan %d: protocol logs %+v", c.vlan, d.Protocols)
+		}
+		if v := d.Alerts[0].VLAN; v == nil || *v != c.vlan || d.Alerts[1].VLAN != nil {
+			t.Errorf("vlan %d: alerts %+v", c.vlan, d.Alerts)
 		}
 	}
 	if all, err := store.QueryProtocols(ctx, ProtocolFilter{CommunityID: "1:x", Page: 1, PageSize: 10}); err != nil || all.Total != 5 {

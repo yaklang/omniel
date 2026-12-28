@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -582,6 +583,45 @@ func pcapErrExporter(err error) PCAPExporter {
 }
 
 // A sensor has no probes to choose from, as for the flow detail.
+// Protocol logs and alerts name the probe and outermost VLAN of their flow, as
+// the PCAP route takes them.
+func TestLogsAndAlertsNameProbeAndVLAN(t *testing.T) {
+	encaps := []string{"", "/", "/vlan:10", "/vlan:20/vlan:10", "/vxlan:192.0.2.1~192.0.2.2:100"}
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch sql := string(body); {
+		case strings.Contains(sql, "AS total"):
+			fmt.Fprintf(w, `{"total":"%d"}`, len(encaps))
+		case strings.Contains(sql, "AS sev"):
+		case !strings.Contains(sql, "_database"):
+			http.Error(w, "the query does not select the probe", http.StatusBadRequest)
+		default:
+			for _, e := range encaps {
+				fmt.Fprintf(w, `{"_database":"probe_east","community_id":"1:x","encap":%q,"fields":"{\"encapsulation\":\"%s\"}"}`+"\n", e, e)
+			}
+		}
+	}))
+	defer ch.Close()
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: ch.URL, Schema: ClickHouseSchema{ProbePrefix: "probe_"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(ServerConfig{Store: store})
+	for _, path := range []string{"/api/v1/protocols", "/api/v1/alerts"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var res PageResult[map[string]any]
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Items) != len(encaps) {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		for i, want := range []any{nil, 0., 10., 20., 0.} {
+			if got := res.Items[i]; got["probe"] != "east" || got["vlan"] != want {
+				t.Errorf("%s, encapsulation %q: probe %v, vlan %v, want east, %v", path, encaps[i], got["probe"], got["vlan"], want)
+			}
+		}
+	}
+}
+
 func TestAPIPCAPProbeOnSensor(t *testing.T) {
 	srv := NewServer(ServerConfig{PCAP: pcapErrExporter(nil)})
 	rec := httptest.NewRecorder()

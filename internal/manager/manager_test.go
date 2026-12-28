@@ -16,6 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcapgo"
+
 	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/pcapstore"
@@ -103,6 +107,19 @@ func adminDo(t *testing.T, mux *http.ServeMux, method, path, body string) *httpt
 	return rec
 }
 
+// vlanCapture is a capture of one frame tagged with vlan.
+func vlanCapture(t *testing.T, vlan byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := pcapgo.NewWriterNanos(&buf)
+	d := append(make([]byte, 12), 0x81, 0, 0, vlan, 8, 0)
+	if err := errors.Join(w.WriteFileHeader(1<<18, layers.LinkTypeEthernet),
+		w.WritePacket(gopacket.CaptureInfo{Timestamp: time.Unix(1700000000, 0), CaptureLength: len(d), Length: len(d)}, d)); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
 	m, url, mux := startManager(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -121,7 +138,7 @@ func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
 	}
 	ag.Applied(mc, nil, nil)
 
-	node := &fakeNode{pcap: []byte("pcap-bytes")}
+	node := &fakeNode{pcap: vlanCapture(t, 10)}
 	done := make(chan struct{})
 	go func() { ag.Run(ctx, node); close(done) }()
 	defer func() { cancel(); <-done }()
@@ -165,7 +182,7 @@ func TestEnrollHeartbeatConfigAndPCAP(t *testing.T) {
 	// PCAP retrieval goes through the long poll.
 	var buf bytes.Buffer
 	var vlan uint16 = 10
-	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x", VLAN: &vlan}); err != nil || buf.String() != "pcap-bytes" {
+	if err := m.ExportFrom(ctx, "p1", &buf, pcapstore.Query{CommunityID: "1:x", VLAN: &vlan}); err != nil || !bytes.Equal(buf.Bytes(), node.pcap) {
 		t.Fatalf("export = %q, %v", buf.String(), err)
 	}
 	node.mu.Lock()

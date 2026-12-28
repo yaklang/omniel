@@ -81,8 +81,11 @@ manager is unreachable uses the last configuration it fetched (cached in
 Every probe writes the sink's unchanged schema to its own database on the
 shared ClickHouse. omniel-manager keeps `omniel_fleet` in step: once a
 minute it creates one `Merge(REGEXP('^omniel_probe_'), '^<table>$')` table
-per probe table, with the columns of the newest probe schema, and
-replaces it atomically when they change. After a `probe_prefix` change the
+per probe table, with the columns that every probe database has, and
+replaces it atomically when they change. While one of them has an older
+schema (a probe not upgraded yet, or the kept database of a deleted one),
+the fleet does without the newer columns: alerts and protocol logs, for
+example, then have no VLAN. After a `probe_prefix` change the
 tables cover the databases with the new prefix; logs in databases with the
 old one stay there but no longer appear in `omniel_fleet`. A log or asset table no probe has
 yet is created with the manager's own columns, so queries find it empty. The `_database` virtual column tells the
@@ -102,7 +105,8 @@ A flow seen by two probes (overlapping SPAN ports) appears once per probe.
 Each flow has a `probe` name (empty on a standalone sensor). Pass `probe`
 alongside `community_id` to `/api/v1/flows/detail` to select a probe, or
 omit it for the latest observation. Protocol logs and alerts in the detail
-come from the same probe as the flow.
+come from the same probe as the flow. Each protocol log and alert also has
+the `probe` it comes from.
 
 For a multi-node ClickHouse cluster point `clickhouse.http` at a node that
 holds every probe database, or put Distributed tables there.
@@ -136,7 +140,8 @@ request goes to that probe as a task on its long poll; the probe streams
 `pcapstore` export as the upload, which the manager passes through. Errors
 keep their meaning (400 invalid, 410 evicted, 404 nothing matched). An
 error after the first packet aborts the connection, so a truncated capture
-never looks like a complete download. The
+never looks like a complete download. The manager applies `vlan` to the
+upload as well, since probes of earlier releases ignore it. The
 probe's own API and its authentication are not involved: it needs no
 inbound port.
 

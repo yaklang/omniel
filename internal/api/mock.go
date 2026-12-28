@@ -949,6 +949,7 @@ func (s *MockStore) seed() {
 			protoSeq++
 			pl.TimestampNs = first.Add(time.Duration(idx+1) * 20 * time.Millisecond).UnixNano()
 			pl.CommunityID = cid
+			pl.VLAN = &sd.vlan
 			pl.Transport = sd.trans
 			pl.SrcIP = sd.srcIP
 			pl.SrcPort = sd.srcPort
@@ -962,6 +963,7 @@ func (s *MockStore) seed() {
 			alertSeq++
 			al.TimestampNs = last.Add(-time.Duration(idx) * 150 * time.Millisecond).UnixNano()
 			al.CommunityID = cid
+			al.VLAN = &sd.vlan
 			al.SrcIP = sd.srcIP
 			al.SrcPort = sd.srcPort
 			al.DstIP = sd.dstIP
