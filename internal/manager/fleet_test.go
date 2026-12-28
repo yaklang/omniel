@@ -100,6 +100,39 @@ func TestFleetMissingTables(t *testing.T) {
 	}
 }
 
+// A fleet table over another prefix is replaced although its columns match.
+func TestFleetStalePrefix(t *testing.T) {
+	var created []string
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch sql := strings.TrimSpace(string(body)); {
+		case strings.HasPrefix(sql, "CREATE OR REPLACE TABLE "):
+			created = append(created, sql)
+		case strings.HasPrefix(sql, "SELECT name FROM system.tables"):
+			fmt.Fprintln(w, "conn")
+		case strings.HasPrefix(sql, "SELECT table, database"):
+			for _, table := range []string{"conn", "dns"} {
+				for _, db := range []string{"omniel_fleet", "new_east"} {
+					fmt.Fprintf(w, `{"table":%q,"database":%q,"cols":[["ts","DateTime"]]}`+"\n", table, db)
+				}
+			}
+		}
+	}))
+	defer ch.Close()
+	cfg := ClickHouseConfig{HTTP: ch.URL, ProbePrefix: "new_"}
+	cfg.defaults()
+	if err := newFleet(cfg).sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ddl := strings.Join(created, "\n")
+	if !strings.Contains(ddl, "omniel_fleet.conn (`ts` DateTime) ENGINE = Merge(REGEXP('^new_'), '^conn$')") {
+		t.Errorf("conn not replaced:\n%s", ddl)
+	}
+	if strings.Contains(ddl, "omniel_fleet.dns ") {
+		t.Errorf("dns replaced without a change:\n%s", ddl)
+	}
+}
+
 // Every query answers before any probe has written, and while the probes
 // have only some of the tables.
 func TestFleetQueriesWithoutProbeTables(t *testing.T) {
@@ -166,6 +199,65 @@ func TestFleetQueriesWithoutProbeTables(t *testing.T) {
 	query("INSERT INTO " + probe + ".conn (ts, community_id) VALUES (1700000000, 'same')")
 	paths["flows/detail?community_id=same"] = 200
 	check(paths)
+}
+
+// After a prefix change the fleet tables cover the databases with the new
+// prefix, although the columns are the same.
+func TestFleetProbePrefixChange(t *testing.T) {
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	db := fmt.Sprintf("omniel_test_prefix_%d", time.Now().UnixNano())
+	// The second prefix is the start of the first one, the third is unrelated.
+	for _, prefix := range []string{db + "_old_", db + "_o", db + "_new_"} {
+		cfg := ClickHouseConfig{HTTP: endpoint, Database: db, ProbePrefix: prefix}
+		cfg.defaults()
+		f := newFleet(cfg)
+		query := func(sql string) string {
+			t.Helper()
+			out, err := f.query(ctx, sql, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(out)
+		}
+		probe := f.database("east")
+		defer query("DROP DATABASE IF EXISTS " + db)
+		defer query("DROP DATABASE IF EXISTS " + probe)
+		// The manager restarts before the probe creates its new database.
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: probe})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sink.Close(); err != nil {
+			t.Fatal(err)
+		}
+		query("INSERT INTO " + probe + ".conn (ts, community_id) VALUES (1700000000, '" + prefix + "')")
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if probes, err := f.locate(ctx, prefix, pcapstore.Query{}); err != nil || fmt.Sprint(probes) != "[east]" {
+			t.Errorf("prefix %s: probes %v, %v", prefix, probes, err)
+		}
+		stale := query("SELECT name, engine_full FROM system.tables WHERE database = '" + db +
+			"' AND position(engine_full, '^" + prefix + "\\'') = 0")
+		if stale != "" {
+			t.Errorf("prefix %s: tables over other databases:\n%s", prefix, stale)
+		}
+		uuids := "SELECT name, uuid FROM system.tables WHERE database = '" + db + "' ORDER BY name"
+		before := query(uuids)
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if after := query(uuids); after != before {
+			t.Errorf("prefix %s: tables replaced without a change", prefix)
+		}
+	}
 }
 
 // Queries keep working while fleet tables are replaced.

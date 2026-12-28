@@ -118,7 +118,8 @@ func (f *fleet) run(ctx context.Context) {
 // sync gives the federated database one Merge table per probe table, with
 // the columns of the probe database that has the most (the newest schema).
 // Tables the API reads but no probe has get the manager's own columns.
-// Merge tables hold no data, so a stale one is simply replaced.
+// Merge tables hold no data, so a stale one, also one over the databases of
+// an earlier probe prefix, is simply replaced.
 func (f *fleet) sync(ctx context.Context) error {
 	c := f.cfg
 	if _, err := f.query(ctx, "CREATE DATABASE IF NOT EXISTS "+c.Database, nil); err != nil {
@@ -135,6 +136,18 @@ FORMAT JSONEachRow`, map[string]string{"prefix": c.ProbePrefix, "fleet": c.Datab
 	if err != nil {
 		return err
 	}
+	// Tables over another probe prefix are replaced even with the same columns.
+	names, err := f.query(ctx, `
+SELECT name FROM system.tables
+WHERE database = {fleet:String} AND position(engine_full, {prefix:String}) = 0
+FORMAT TabSeparated`, map[string]string{"prefix": "'^" + c.ProbePrefix + "'", "fleet": c.Database})
+	if err != nil {
+		return err
+	}
+	stale := map[string]bool{}
+	for _, table := range strings.Fields(string(names)) {
+		stale[table] = true
+	}
 	type row struct {
 		Table, Database string
 		Cols            [][2]string
@@ -146,7 +159,7 @@ FORMAT JSONEachRow`, map[string]string{"prefix": c.ProbePrefix, "fleet": c.Datab
 			return nil // narrower probe schema
 		}
 		synced[table] = true
-		if sameCols(fleetCols[table], cols) {
+		if !stale[table] && sameCols(fleetCols[table], cols) {
 			return nil
 		}
 		return f.createMerge(ctx, table, cols)
