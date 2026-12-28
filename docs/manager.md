@@ -94,6 +94,8 @@ first configuration; one that ran standalone before keeps its old data in
 The admin listener serves the sensor API (`/api/v1/flows`, `protocols`,
 `alerts`, `overview`, `assets`) over `omniel_fleet`, so the web UI searches every
 probe. Overview live rates are the sum of the online probes' heartbeats.
+Rebuilt files are only served by each probe's own API, so the manager has no
+`/api/v1/files` and its web UI no 文件还原 page.
 A flow seen by two probes (overlapping SPAN ports) appears once per probe.
 Each flow has a `probe` name (empty on a standalone sensor). Pass `probe`
 alongside `community_id` to `/api/v1/flows/detail` to select a probe, or

@@ -204,7 +204,7 @@ export const App: React.FC = () => {
               <span>资产清单</span>
             </button>
           )}
-          {atLeast(me.role, 'analyst') && (
+          {health?.backend !== 'manager' && atLeast(me.role, 'analyst') && (
             <button
               type="button"
               className={`nav-item ${activeNav === 'files' ? 'active' : ''}`}
@@ -303,7 +303,14 @@ export const App: React.FC = () => {
         {route.page === 'account' && <AccountPage />}
         {route.page === 'fleet' && <FleetPage />}
         {route.page === 'assets' && <AssetsPage manager={health?.backend === 'manager'} />}
-        {route.page === 'files' && <FilesPage onOpenFlow={openFlow} />}
+        {/* Only sensors serve files; wait until the backend is known. */}
+        {route.page === 'files' && health && (
+          health.backend === 'manager' ? (
+            <div className="empty-inline">管理端不提供文件还原，请在探针的控制台查看。</div>
+          ) : (
+            <FilesPage onOpenFlow={openFlow} />
+          )
+        )}
       </main>
     </div>
   );
