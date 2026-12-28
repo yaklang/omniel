@@ -204,7 +204,7 @@ export const App: React.FC = () => {
               <span>资产清单</span>
             </button>
           )}
-          {health?.backend !== 'manager' && atLeast(me.role, 'analyst') && (
+          {health && health.backend !== 'manager' && atLeast(me.role, 'analyst') && (
             <button
               type="button"
               className={`nav-item ${activeNav === 'files' ? 'active' : ''}`}

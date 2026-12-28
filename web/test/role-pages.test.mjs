@@ -247,27 +247,40 @@ test('App: the backend status follows later health checks', async (t) => {
 });
 
 const FILES = 'GET /api/v1/files';
-const openFiles = async (backend) => {
+const openFiles = async (health) => {
   window.history.replaceState(null, '', '/files');
   api = {
     ...pages('analyst'),
-    [HEALTH]: { status: 'ok', backend },
+    [HEALTH]: () => health,
     [FILES]: { items: [], total: 0, page: 1, page_size: 20 },
   };
   await render(App);
 };
 
 test('App: a sensor lists its files', async () => {
-  await openFiles('local');
+  await openFiles(Response.json({ status: 'ok', backend: 'local' }));
   assert.ok(button('文件还原'));
   assert.ok(count(FILES) > 0);
 });
 
 test('App: a manager has no files entry and requests no files', async () => {
-  await openFiles('manager');
+  await openFiles(Response.json({ status: 'ok', backend: 'manager' }));
   assert.ok(!button('文件还原'));
   assert.equal(count(FILES), 0);
   assert.match(document.querySelector('main').textContent, /管理端不提供文件还原/);
+});
+
+test('App: the files entry waits for the backend', async () => {
+  let reply;
+  await openFiles(new Promise((r) => { reply = r; }));
+  assert.ok(!button('文件还原'));
+  assert.equal(count(FILES), 0);
+  await act(async () => {
+    reply(Response.json({ status: 'ok', backend: 'local' }));
+    await settle();
+  });
+  assert.ok(button('文件还原'));
+  assert.ok(count(FILES) > 0);
 });
 
 const changePassword = async (sessionAlive) => {
