@@ -3,7 +3,8 @@
 `internal/schema` turns shark events and `pipeline.FlowRecord` into typed
 rows; `internal/sink/clickhouse` buffers them per core and inserts them. The
 row structs in `internal/schema/schema.go` are the schema: `ch` tags name the
-columns, DDL is generated from them (`clickhouse.DDL`).
+columns, and `createTable` in `internal/sink/clickhouse/ddl.go` generates the
+DDL from them.
 
 ## Common columns
 
@@ -53,7 +54,9 @@ top-level scalar values of the session view (strings up to 256 bytes,
 numbers, booleans, string lists joined by commas, short binary values as
 hex; at most 32, the alphabetically first). Ethernet-only protocols get
 `::` endpoints and their MAC addresses in `attrs['src']`/`attrs['dst']`;
-ICMP rows carry the ICMP Community ID (type/code as ports).
+ICMP rows carry the ICMP Community ID (type/code as ports); IGMP, RSVP,
+OSPF, PIM, VRRP and L2TPv3 directly over IP that of their IP protocol
+number, the same as the `conn` row.
 
 `clickhouse.protocol_events_per_sec` (default 10) caps the rows per
 protocol, capture core and second of event time; 0 disables the table.
@@ -186,9 +189,10 @@ differ per parser; every number goes through one conversion (`num`).
 | arp | `S.Operation/Sender MAC`; src/dst ← sender/target IP |
 | ldap | also cldap events (CLDAP netlogon pings); their responses usually need context shark lacks, so requests are written after `PairTimeout` |
 
-Columns added since the first release (`alpn` became the negotiated
-String, `dnp3.func` became `function`) need the tables recreated or
-altered; `CREATE TABLE IF NOT EXISTS` does not migrate.
+Databases from the first release (`tls.alpn` was a list, `dnp3.function` was
+`func`) are upgraded at startup like any other, see
+[Schema changes](#schema-changes); no table has to be recreated or altered by
+hand.
 
 ## Gaps in shark output
 

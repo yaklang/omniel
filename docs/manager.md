@@ -90,7 +90,7 @@ tables cover the databases with the new prefix; logs in databases with the
 old one stay there but no longer appear in `omniel_fleet`. A log or asset table no probe has
 yet is created with the manager's own columns, so queries find it empty. The `_database` virtual column tells the
 probe apart. This was chosen over a `probe` column because it needs no
-schema change in the 15 log tables and the alerts table, works with the
+schema change in the log tables and the alerts table, works with the
 sink's migrations as they are, and costs nothing at write time. A probe
 starting for the first time under a manager gets its database with the
 first configuration; one that ran standalone before keeps its old data in
