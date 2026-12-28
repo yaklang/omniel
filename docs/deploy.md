@@ -25,8 +25,9 @@ api.Server ◄── api.ClickHouseStore (HTTP) + pcapstore (PCAP) + live captur
 ```
 
 Flow table limits (`capture.max_tcp_flows`, `capture.max_other_flows`) are
-totals split evenly across cores. Alerts currently go to the log
-(`level=WARN msg=alert`) until a ClickHouse `AlertSink` lands.
+totals split evenly across cores. Alerts go to the ClickHouse
+`alerts` table and are served by `/api/v1/alerts`. With `notify.channels`
+set, those that pass the `notify` filters and limits are also sent there.
 
 ## Lifecycle
 
