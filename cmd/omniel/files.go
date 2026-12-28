@@ -32,7 +32,8 @@ func (n *node) openFiles(ctx context.Context) error {
 		}
 	}
 	fn.store, err = files.OpenStore(ctx, files.StoreConfig{
-		Addr: ch.Addr, Database: ch.Database, Username: ch.Username, Password: ch.Password, TTLDays: ch.TTLDays,
+		Addr: ch.Addr, Database: ch.Database, Username: ch.Username, Password: ch.Password,
+		TTLDays: ch.TTLDays, KeepTTL: ch.KeepTTL,
 	})
 	if err != nil {
 		return fmt.Errorf("files: clickhouse %v: %w", ch.Addr, err)

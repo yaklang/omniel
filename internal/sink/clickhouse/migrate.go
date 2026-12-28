@@ -350,7 +350,7 @@ func (m *migrator) reconcile(t schema.Table, ttlDays int, keepTTL bool) error {
 	}
 	errs = append(errs, m.setDedupWindow(t.Name))
 	if !keepTTL {
-		errs = append(errs, m.setTTL(t.Name, ttlDays))
+		errs = append(errs, m.setTTL(t.Name, "ts", ttlDays))
 	}
 	return errors.Join(errs...)
 }
@@ -372,9 +372,15 @@ func (m *migrator) setDedupWindow(table string) error {
 	return m.alter(table, fmt.Sprintf("MODIFY SETTING non_replicated_deduplication_window = %d", dedupWindow))
 }
 
-var ttlDaysRe = regexp.MustCompile(`TTL toDateTime\(ts\) \+ toIntervalDay\((\d+)\)`)
+// SetTTL makes the rows of the existing table db.table expire ttlDays after
+// column; 0 removes the TTL. A table that already has this TTL is left alone.
+func SetTTL(ctx context.Context, conn driver.Conn, db, table, column string, ttlDays int) error {
+	return (&migrator{ctx: ctx, conn: conn, db: db}).setTTL(table, column, ttlDays)
+}
 
-func (m *migrator) setTTL(table string, ttlDays int) error {
+var ttlDaysRe = regexp.MustCompile(`TTL toDateTime\((\w+)\) \+ toIntervalDay\((\d+)\)`)
+
+func (m *migrator) setTTL(table, column string, ttlDays int) error {
 	engine, err := m.engine(table)
 	if err != nil {
 		return err
@@ -385,7 +391,7 @@ func (m *migrator) setTTL(table string, ttlDays int) error {
 		return nil
 	case ttlDays == 0:
 		return m.alter(table, "REMOVE TTL")
-	case cur != nil && cur[1] == strconv.Itoa(ttlDays):
+	case cur != nil && cur[1] == column && cur[2] == strconv.Itoa(ttlDays):
 		return nil
 	}
 	// Existing parts only get their TTL recalculated, not rewritten;
@@ -393,5 +399,5 @@ func (m *migrator) setTTL(table string, ttlDays int) error {
 	if err := m.alter(table, "MODIFY SETTING materialize_ttl_recalculate_only = 1"); err != nil {
 		return err
 	}
-	return m.alter(table, fmt.Sprintf("MODIFY TTL toDateTime(ts) + INTERVAL %d DAY", ttlDays))
+	return m.alter(table, fmt.Sprintf("MODIFY TTL toDateTime(%s) + INTERVAL %d DAY", column, ttlDays))
 }
