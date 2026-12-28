@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -116,7 +117,9 @@ func (f *fleet) run(ctx context.Context) {
 }
 
 // sync gives the federated database one Merge table per probe table, with
-// the columns of the probe database that has the most (the newest schema).
+// the columns every probe database with that table has: reading a column that
+// one of them lacks (a probe of an earlier release, or a removed one whose
+// data is kept) fails the whole query.
 // Tables the API reads but no probe has get the manager's own columns.
 // Merge tables hold no data, so a stale one is simply replaced.
 func (f *fleet) sync(ctx context.Context) error {
@@ -140,17 +143,7 @@ FORMAT JSONEachRow`, map[string]string{"prefix": c.ProbePrefix, "fleet": c.Datab
 		Cols            [][2]string
 	}
 	// Rows per table: the fleet's own first (if any), then probes by width.
-	fleetCols, synced := map[string][][2]string{}, map[string]bool{}
-	ensure := func(table string, cols [][2]string) error {
-		if synced[table] {
-			return nil // narrower probe schema
-		}
-		synced[table] = true
-		if sameCols(fleetCols[table], cols) {
-			return nil
-		}
-		return f.createMerge(ctx, table, cols)
-	}
+	fleetCols, probeCols := map[string][][2]string{}, map[string][][2]string{}
 	for _, line := range bytes.Split(bytes.TrimSpace(out), []byte("\n")) {
 		var r row
 		if len(line) == 0 || json.Unmarshal(line, &r) != nil {
@@ -158,22 +151,39 @@ FORMAT JSONEachRow`, map[string]string{"prefix": c.ProbePrefix, "fleet": c.Datab
 		}
 		if r.Database == c.Database {
 			fleetCols[r.Table] = r.Cols
-		} else if err := ensure(r.Table, r.Cols); err != nil {
-			return err
+		} else if cols, ok := probeCols[r.Table]; ok {
+			probeCols[r.Table] = commonCols(cols, r.Cols)
+		} else {
+			probeCols[r.Table] = r.Cols
 		}
 	}
 	// The API reads these whether or not a probe has them yet.
 	for _, t := range schema.Tables {
-		if err := ensure(t.Name, clickhouse.Columns(t)); err != nil {
-			return err
+		if probeCols[t.Name] == nil {
+			probeCols[t.Name] = clickhouse.Columns(t)
 		}
 	}
 	for _, t := range asset.Tables {
-		if err := ensure(t.Name, t.Columns); err != nil {
+		if probeCols[t.Name] == nil {
+			probeCols[t.Name] = t.Columns
+		}
+	}
+	for table, cols := range probeCols {
+		if sameCols(fleetCols[table], cols) {
+			continue
+		}
+		if err := f.createMerge(ctx, table, cols); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// commonCols returns the columns of a whose name b has too.
+func commonCols(a, b [][2]string) [][2]string {
+	return slices.DeleteFunc(slices.Clone(a), func(col [2]string) bool {
+		return !slices.ContainsFunc(b, func(c [2]string) bool { return c[0] == col[0] })
+	})
 }
 
 func sameCols(a, b [][2]string) bool {

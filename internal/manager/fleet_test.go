@@ -100,6 +100,32 @@ func TestFleetMissingTables(t *testing.T) {
 	}
 }
 
+// A fleet table has the columns that every probe has: a Merge table cannot
+// read a column that one of its tables lacks.
+func TestFleetCommonColumns(t *testing.T) {
+	var ddl string
+	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch sql := strings.TrimSpace(string(body)); {
+		case strings.HasPrefix(sql, "CREATE OR REPLACE TABLE omniel_fleet.alerts "):
+			ddl = sql
+		case strings.HasPrefix(sql, "SELECT table, database"):
+			fmt.Fprintln(w, `{"table":"alerts","database":"omniel_fleet","cols":[["ts","DateTime"],["encapsulation","String"],["detail","String"]]}`)
+			fmt.Fprintln(w, `{"table":"alerts","database":"omniel_probe_east","cols":[["ts","DateTime"],["encapsulation","String"],["detail","String"]]}`)
+			fmt.Fprintln(w, `{"table":"alerts","database":"omniel_probe_west","cols":[["ts","DateTime"],["detail","String"]]}`)
+		}
+	}))
+	defer ch.Close()
+	cfg := ClickHouseConfig{HTTP: ch.URL}
+	cfg.defaults()
+	if err := newFleet(cfg).sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if want := "(`ts` DateTime, `detail` String)"; !strings.Contains(ddl, want) {
+		t.Errorf("fleet table %q, want columns %s", ddl, want)
+	}
+}
+
 // Every query answers before any probe has written, and while the probes
 // have only some of the tables.
 func TestFleetQueriesWithoutProbeTables(t *testing.T) {
@@ -297,14 +323,33 @@ func TestFleetFlowProbe(t *testing.T) {
 	}
 	details()
 
-	// Probes of a release without the encapsulation column.
-	for _, probe := range []string{"east", "west"} {
+	// Probes of a release without the encapsulation and forwarded_for
+	// columns, first next to an upgraded one, then alone.
+	for _, probe := range []string{"west", "east"} {
 		for _, table := range []string{"dns", "alerts"} {
 			exec("ALTER TABLE " + f.database(probe) + "." + table + " DROP COLUMN encapsulation")
 		}
+		exec("ALTER TABLE " + f.database(probe) + ".alerts DROP COLUMN forwarded_for")
+		if err := f.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"alerts", "protocols", "overview"} {
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/"+path, nil))
+			var page struct{ Total int }
+			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 || path != "overview" && page.Total != 2 {
+				t.Errorf("%s without the columns on %s: %d %s", path, probe, w.Code, w.Body)
+			}
+		}
+		details()
+	}
+
+	// Once every probe has the column, so does the fleet.
+	for _, probe := range []string{"east", "west"} {
+		exec("ALTER TABLE " + f.database(probe) + ".alerts ADD COLUMN encapsulation LowCardinality(String)")
 	}
 	if err := f.sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	details()
+	exec("SELECT encapsulation FROM " + db + ".alerts")
 }
