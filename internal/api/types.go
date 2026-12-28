@@ -99,7 +99,7 @@ type Alert struct {
 	VLAN        *uint16 `json:"vlan,omitempty"` // outermost VLAN ID, 0 when untagged, nil when not known
 	TimestampNs int64   `json:"ts_ns"`
 	CommunityID string  `json:"community_id"`
-	Source      string  `json:"source"` // "suricata" or "rule"
+	Source      string  `json:"source"` // "suricata", "rule" or "intel"
 	Type        string  `json:"type"`   // "alert" or "anomaly"
 	SignatureID uint64  `json:"signature_id"`
 	Signature   string  `json:"signature"`

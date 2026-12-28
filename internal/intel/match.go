@@ -258,7 +258,7 @@ func (m *match) emit(head *entry, field, observed string) {
 			m.err = err
 			return
 		}
-		a := &detect.Alert{Source: "intel", Type: detect.TypeAlert, SignatureID: signatureIDs[e.Type],
+		a := &detect.Alert{Source: detect.SourceIntel, Type: detect.TypeAlert, SignatureID: signatureIDs[e.Type],
 			Signature: "OMNIEL intel " + e.Type + " match", Category: "Threat intelligence", Severity: detect.SeverityMedium, Detail: string(detail)}
 		if f := m.flow; f != nil {
 			a.TsNs, a.CommunityID = f.LastSeenNs, f.CommunityID

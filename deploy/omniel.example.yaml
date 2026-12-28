@@ -91,7 +91,7 @@ notify:
   timeout: 5s                  # per-attempt delivery timeout
   filter:
     min_severity: ""           # high, medium, low, or empty for all
-    sources: []                # e.g. [rule, suricata]; empty allows all
+    sources: []                # any of rule, suricata, intel; empty allows all
     signatures: []             # regex allowlist; empty allows all
     exclude_signatures: []     # regex denylist
     signature_ids: []          # exact SID allowlist; empty allows all

@@ -126,6 +126,14 @@ for (const component of [ProtocolsPage, AlertsPage]) {
   });
 }
 
+test('AlertsPage: every alert source can be selected', async () => {
+  await render(AlertsPage);
+  for (const source of ['suricata', 'rule', 'intel']) {
+    await select(source);
+    assert.equal(requests.at(-1).query.get('source'), source);
+  }
+});
+
 test('OverviewPage: a refresh superseded by another window is ignored', async () => {
   const failure = (error) => [{ error }, 500];
   await render(OverviewPage);
