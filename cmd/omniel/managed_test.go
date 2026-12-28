@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yaklang/omniel/internal/agent"
+	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/manager"
 	"github.com/yaklang/omniel/internal/pcapstore"
 )
@@ -66,6 +67,14 @@ func TestListenAddresses(t *testing.T) {
 		if _, err := overlay(c, agent.ManagedConfig{YAML: fmt.Sprintf("api:\n  listen: %q\n", addr)}); err == nil || !strings.Contains(err.Error(), "api.listen") {
 			t.Errorf("%q: overlay returned %v", addr, err)
 		}
+	}
+}
+
+func TestHeartbeatCoreStats(t *testing.T) {
+	got := coreStats(capture.CoreStats{Core: 1, Packets: 2, Bytes: 3, Drops: 4, Events: 5, Flows: 6, Active: 7, FeedErrors: 8, SinkErrors: 9})
+	want := agent.CoreStats{Core: 1, Packets: 2, Bytes: 3, Drops: 4, Events: 5, Flows: 6, Active: 7, FeedErrors: 8, SinkErrors: 9}
+	if got != want {
+		t.Fatalf("coreStats = %+v, want %+v", got, want)
 	}
 }
 
