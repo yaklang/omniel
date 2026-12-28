@@ -136,6 +136,15 @@ inbound port.
 
 ## Admin API
 
+The admin listener (`listen`, default `127.0.0.1:8090`) serves HTTPS with a
+self-signed certificate unless `auth.tls` says otherwise. The web UI needs a
+login, the API a session or an API token. On first start the manager creates
+the user `admin` with `auth.initial_admin_password` / `OMNIEL_ADMIN_PASSWORD`,
+or with a random password logged once
+(`level=WARN msg="created initial admin user"`). Roles, sessions and tokens
+work as on a probe, see [Access control](deploy.md#access-control); the
+endpoints below need the `admin` role.
+
 | method | path | |
 | --- | --- | --- |
 | GET | `/api/v1/fleet/info` | CA fingerprint, TLS names, databases |
@@ -154,6 +163,7 @@ Two probes on the two ends of a veth pair, one ClickHouse:
 docker run -d --name ch -p 127.0.0.1:9000:9000 -p 127.0.0.1:8123:8123 clickhouse/clickhouse-server:24.8
 ip link add omA type veth peer name omB; ip link set omA up; ip link set omB up
 omniel-manager -config manager.yaml          # tls_names: [127.0.0.1]
+# web UI: https://127.0.0.1:8090, user admin, password from the manager's log
 # probe configs: capture.interface omA / omB, different fanout_id and
 # api.listen, manager.url https://127.0.0.1:8443, token, ca_sha256
 omniel -config a.yaml & omniel -config b.yaml &
