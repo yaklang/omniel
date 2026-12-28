@@ -85,6 +85,52 @@ func TestFlowHashVLANAndFragments(t *testing.T) {
 	}
 }
 
+func TestFlowHashIPv6ExtensionHeaders(t *testing.T) {
+	const src, dst = "2001:db8::1", "2001:db8::2"
+	// with inserts extension headers between the IPv6 header and UDP, whose
+	// next header field is the first byte of the last one.
+	with := func(raw []byte, first byte, ext ...byte) []byte {
+		out := append(append(append([]byte{}, raw[:54]...), ext...), raw[54:]...)
+		out[14+6] = first
+		return out
+	}
+	hash := func(raw []byte) uint32 { return FlowHash(raw, layers.LinkTypeEthernet) }
+	fwd := udpFrame(t, src, dst, 40000, 53, nil)
+	rev := udpFrame(t, dst, src, 53, 40000, nil)
+	other := udpFrame(t, src, dst, 40001, 53, nil)
+	for _, c := range []struct {
+		name  string
+		first byte
+		ext   []byte
+	}{
+		{"hop-by-hop", 0, []byte{17, 0, 1, 4, 0, 0, 0, 0}},
+		{"routing", 43, []byte{17, 0, 0, 0, 0, 0, 0, 0}},
+		{"destination options", 60, []byte{17, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+		{"authentication", 51, []byte{17, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0}},
+		{"chain", 0, []byte{60, 0, 1, 4, 0, 0, 0, 0, 17, 0, 1, 4, 0, 0, 0, 0}},
+	} {
+		if h := hash(with(fwd, c.first, c.ext...)); h != hash(fwd) || h != hash(rev) {
+			t.Errorf("%s: the header changed the hash", c.name)
+		}
+		if hash(with(fwd, c.first, c.ext...)) == hash(with(other, c.first, c.ext...)) {
+			t.Errorf("%s: ports ignored", c.name)
+		}
+	}
+
+	// Fragments hash by address only, also behind another header.
+	frag := with(fwd, 44, 17, 0, 0, 1, 0, 0, 0, 1)
+	later := with(other, 44, 17, 0, 0, 8, 0, 0, 0, 1)
+	behind := with(other, 0, 44, 0, 1, 4, 0, 0, 0, 0, 17, 0, 0, 8, 0, 0, 0, 1)
+	if hash(frag) != hash(later) || hash(frag) != hash(behind) {
+		t.Error("fragments of one address pair split")
+	}
+
+	// A header cut off by the snap length has no ports to read.
+	for n := 54; n < 54+16; n++ {
+		hash(with(fwd, 60, 17, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)[:n])
+	}
+}
+
 // recorder is a PacketSink and EventSink that remembers which core saw what.
 type recorder struct {
 	mu       sync.Mutex

@@ -77,6 +77,7 @@ func New(cfg Config) (*Manager, error) {
 	if m.st, err = loadState(m.path); err != nil {
 		return nil, err
 	}
+	m.st.setProbePrefix(cfg.ClickHouse.ProbePrefix)
 	if err := m.st.save(m.path); err != nil {
 		return nil, err
 	}

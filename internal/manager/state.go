@@ -47,12 +47,15 @@ type Revision struct {
 
 // state is persisted as JSON in the state directory after every change.
 // Revisions come from one counter, so a probe's effective version — the
-// larger of its own and the global revision — grows with every change
-// that reaches it.
+// largest of its own, the global and the prefix revision — grows with every
+// change that reaches it.
 type state struct {
 	Probes  map[string]*probeRecord `json:"probes"`
 	Config  map[string][]Revision   `json:"config"` // scope → revisions, oldest first
 	LastRev uint64                  `json:"last_revision"`
+
+	ProbePrefix string `json:"probe_prefix,omitempty"` // the prefix the probes' databases were last assigned with
+	PrefixRev   uint64 `json:"prefix_revision,omitempty"`
 }
 
 func loadState(path string) (*state, error) {
@@ -100,6 +103,19 @@ func (s *state) put(scope, doc, note string) Revision {
 	return r
 }
 
+// setProbePrefix records the prefix of the probe databases. Another one than
+// before renames the database of every enrolled probe, so it takes a revision.
+func (s *state) setProbePrefix(prefix string) {
+	if s.ProbePrefix == prefix {
+		return
+	}
+	s.ProbePrefix = prefix
+	if len(s.Probes) > 0 {
+		s.LastRev++
+		s.PrefixRev = s.LastRev
+	}
+}
+
 // checkDoc accepts a YAML mapping in omniel.yaml syntax. The probe checks
 // the keys themselves; the manager owns the manager section and the
 // ClickHouse database.
@@ -142,7 +158,7 @@ func (s *state) effective(name, database string) agent.ManagedConfig {
 	merge(merged, over)
 	merge(merged, map[string]any{"clickhouse": map[string]any{"database": database}})
 	out, _ := yaml.Marshal(merged)
-	return agent.ManagedConfig{Version: max(g.Revision, p.Revision), YAML: string(out)}
+	return agent.ManagedConfig{Version: max(g.Revision, p.Revision, s.PrefixRev), YAML: string(out)}
 }
 
 // merge copies src into dst; nested mappings merge, anything else replaces.
