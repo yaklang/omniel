@@ -20,7 +20,8 @@ the group and takes a share of the flows.
 
 `Worker` is the per-core unit shared by live capture and offline replay.
 Offline callers partition frames with `FlowHash`, which follows the kernel's
-semantics (5-tuple, fragments by address only).
+semantics (5-tuple, fragments by address only). IPv6 extension headers are
+skipped to find the ports.
 
 With an `EventSink`, every core also enables shark's flow records
 (`pcaputil.WithOnFlowRecord`) and passes each closed flow to `WriteFlow`.

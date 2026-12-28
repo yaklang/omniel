@@ -221,6 +221,7 @@ func (m *Manager) LiveSnapshot(context.Context) (*api.LiveMetrics, error) {
 		for _, c := range hb.Cores {
 			out.DroppedPackets += c.Drops
 			out.TotalFlows += c.Flows
+			out.ActiveFlows += c.Active
 		}
 	}
 	if received > 0 {

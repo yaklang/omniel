@@ -38,8 +38,8 @@ ClickHouse database and PCAPs stay. To enroll it again, delete
 ## Heartbeats
 
 Every `manager.heartbeat` the probe reports its build, interface, per-core
-counters with pps and load since the last heartbeat, drop rate, the PCAP
-volume (free/total, `pcap.max_size`), the ClickHouse writer (database,
+counters with open flows, pps and load since the last heartbeat, drop rate,
+the PCAP volume (free/total, `pcap.max_size`), the ClickHouse writer (database,
 rows, dropped and failed rows, HTTP health) and the managed config it runs.
 A probe is offline after `offline_after` without one.
 
@@ -51,7 +51,9 @@ counter; the probe's effective configuration is global with the probe
 scope merged over it (nested mappings merge, other values replace), plus
 `clickhouse.database: <probe_prefix><name>` assigned by the manager. Its
 version is the larger of the two revisions, so any change that reaches a
-probe raises it. Rolling back is saving an old revision again (the UI loads
+probe raises it. Starting the manager with another `probe_prefix` takes a
+number from the same counter and raises every version, so running probes
+fetch the new database and report it as pending a restart. Rolling back is saving an old revision again (the UI loads
 it into the editor). The last 50 revisions per scope are kept.
 
 The heartbeat response carries the effective version; a probe that runs
@@ -83,7 +85,9 @@ per probe table, with the columns that every probe database has, and
 replaces it atomically when they change. While one of them has an older
 schema (a probe not upgraded yet, or the kept database of a deleted one),
 the fleet does without the newer columns: alerts and protocol logs, for
-example, then have no VLAN. A log or asset table no probe has
+example, then have no VLAN. After a `probe_prefix` change the
+tables cover the databases with the new prefix; logs in databases with the
+old one stay there but no longer appear in `omniel_fleet`. A log or asset table no probe has
 yet is created with the manager's own columns, so queries find it empty. The `_database` virtual column tells the
 probe apart. This was chosen over a `probe` column because it needs no
 schema change in the 15 log tables and the alerts table, works with the
@@ -95,6 +99,8 @@ first configuration; one that ran standalone before keeps its old data in
 The admin listener serves the sensor API (`/api/v1/flows`, `protocols`,
 `alerts`, `overview`, `assets`) over `omniel_fleet`, so the web UI searches every
 probe. Overview live rates are the sum of the online probes' heartbeats.
+Rebuilt files are only served by each probe's own API, so the manager has no
+`/api/v1/files` and its web UI no 文件还原 page.
 A flow seen by two probes (overlapping SPAN ports) appears once per probe.
 Each flow has a `probe` name (empty on a standalone sensor). Pass `probe`
 alongside `community_id` to `/api/v1/flows/detail` to select a probe, or

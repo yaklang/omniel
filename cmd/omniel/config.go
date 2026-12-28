@@ -213,7 +213,12 @@ func (c *Config) validate() error {
 	if err := checkListen(c.API.Listen); c.API.Listen != "" && err != nil {
 		errs = append(errs, fmt.Errorf("api.listen: %w", err))
 	}
-	check(c.API.DebugListen == "" || isLoopback(c.API.DebugListen), "api.debug_listen must be a loopback address")
+	if a := c.API.DebugListen; a != "" {
+		check(isLoopback(a), "api.debug_listen must be a loopback address")
+		if err := checkListen(a); err != nil {
+			errs = append(errs, fmt.Errorf("api.debug_listen: %w", err))
+		}
+	}
 	if f := c.Files; f.Enabled && f.Store {
 		check(f.Dir != "", "files.dir is required with files.store")
 		check(f.MaxFileSize > 0 && f.MaxFileSize <= f.MaxSize, "files.max_file_size must be positive and at most files.max_size")

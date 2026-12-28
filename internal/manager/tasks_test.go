@@ -3,6 +3,7 @@ package manager
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -331,5 +332,28 @@ func TestTaskResultAfterExporterReturned(t *testing.T) {
 		if set.Load() != 0 {
 			t.Fatal("complete upload aborted")
 		}
+	}
+}
+
+func TestLiveSnapshotSumsActiveFlows(t *testing.T) {
+	probe := func(seen time.Time, heartbeat string) *liveProbe {
+		hb := new(agent.Heartbeat)
+		if err := json.Unmarshal([]byte(heartbeat), hb); err != nil {
+			t.Fatal(err)
+		}
+		return &liveProbe{hb: hb, lastSeen: seen}
+	}
+	now := time.Now()
+	m := &Manager{cfg: Config{OfflineAfter: time.Minute}, live: map[string]*liveProbe{
+		"east":    probe(now, `{"cores":[{"core":0,"flows":10,"active":3},{"core":1,"flows":20,"active":4}]}`),
+		"west":    probe(now, `{"cores":[{"core":0,"flows":30,"active":5}]}`),
+		"offline": probe(now.Add(-time.Hour), `{"cores":[{"core":0,"flows":40,"active":6}]}`),
+	}}
+	got, err := m.LiveSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ActiveFlows != 12 || got.TotalFlows != 60 {
+		t.Fatalf("active flows %d, total flows %d, want 12 and 60", got.ActiveFlows, got.TotalFlows)
 	}
 }

@@ -212,8 +212,7 @@ func (m *managed) Status(ctx context.Context) agent.Heartbeat {
 	dt := now.Sub(m.prevAt).Seconds()
 	var tot, last capture.CoreStats
 	for i, s := range cur {
-		c := agent.CoreStats{Core: s.Core, Packets: s.Packets, Bytes: s.Bytes, Drops: s.Drops, Events: s.Events,
-			Flows: s.Flows, FeedErrors: s.FeedErrors, SinkErrors: s.SinkErrors}
+		c := coreStats(s)
 		tot.Add(s)
 		if i < len(m.prev) && dt > 0 {
 			p := m.prev[i]
@@ -248,6 +247,12 @@ func (m *managed) Status(ctx context.Context) agent.Heartbeat {
 		hb.ClickHouse.OK, hb.ClickHouse.Error = false, err.Error()
 	}
 	return hb
+}
+
+// coreStats converts the totals of one core for the heartbeat.
+func coreStats(s capture.CoreStats) agent.CoreStats {
+	return agent.CoreStats{Core: s.Core, Packets: s.Packets, Bytes: s.Bytes, Drops: s.Drops, Events: s.Events,
+		Flows: s.Flows, Active: s.Active, FeedErrors: s.FeedErrors, SinkErrors: s.SinkErrors}
 }
 
 func buildVersion() string {

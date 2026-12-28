@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -352,5 +353,77 @@ func TestEffectiveEmptyDocument(t *testing.T) {
 				t.Errorf("%s = %q: version %d\n%s", scope, doc, mc.Version, mc.YAML)
 			}
 		}
+	}
+}
+
+// A running probe fetches its configuration again after the manager restarts
+// with another probe prefix, and only then.
+func TestProbePrefixChangeReachesRunningProbe(t *testing.T) {
+	dir := t.TempDir()
+	var handler atomic.Value
+	start := func(prefix string) *Manager {
+		t.Helper()
+		m, err := New(Config{StateDir: dir, EnrollToken: testToken, TLSNames: []string{"127.0.0.1"},
+			ClickHouse: ClickHouseConfig{ProbePrefix: prefix}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler.Store(m.AgentHandler())
+		return m
+	}
+	version := func(m *Manager) uint64 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.st.effective("p1", m.fleet.database("p1")).Version
+	}
+	m := start("old_")
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.Load().(http.Handler).ServeHTTP(w, r)
+	}))
+	var err error
+	if srv.TLS, err = m.AgentTLS(); err != nil {
+		t.Fatal(err)
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ag, err := newAgent(t, srv.URL, "p1", testToken, m.CAFingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := ag.Bootstrap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.Applied(mc, nil, nil)
+	if m = start("old_"); version(m) != mc.Version {
+		t.Fatalf("restart with the same prefix: version %d, want %d", version(m), mc.Version)
+	}
+
+	m = start("new_")
+	node := &fakeNode{}
+	done := make(chan struct{})
+	go func() { ag.Run(ctx, node); close(done) }()
+	defer func() { cancel(); <-done }()
+	eventually(t, "the new database", func() bool { return strings.Contains(node.lastApplied().YAML, "database: new_p1") })
+	want := node.lastApplied().Version
+	if want <= mc.Version {
+		t.Errorf("version %d did not grow from %d", want, mc.Version)
+	}
+	if m = start("new_"); version(m) != want {
+		t.Errorf("restart with the same prefix: version %d, want %d", version(m), want)
+	}
+}
+
+// A state file written before the prefix was recorded does not tell which
+// one its probes run with.
+func TestProbePrefixUnknownInOldState(t *testing.T) {
+	s, _ := loadState("/nonexistent")
+	s.Probes["p1"] = &probeRecord{Name: "p1"}
+	s.setProbePrefix("omniel_probe_")
+	if v := s.effective("p1", "db_p1").Version; v != 2 {
+		t.Errorf("version = %d, want 2", v)
 	}
 }
