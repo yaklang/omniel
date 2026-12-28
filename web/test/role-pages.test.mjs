@@ -283,6 +283,43 @@ test('App: the files entry waits for the backend', async () => {
   assert.ok(count(FILES) > 0);
 });
 
+const ASSETS = 'GET /api/v1/assets';
+const openAssets = async (health) => {
+  window.history.replaceState(null, '', '/assets');
+  api = {
+    ...pages('analyst'),
+    [HEALTH]: () => health,
+    [ASSETS]: { items: [], total: 0, page: 1, page_size: 25 },
+  };
+  await render(App);
+};
+
+test('App: a backend with an asset inventory lists its assets', async () => {
+  await openAssets(Response.json({ status: 'ok', backend: 'local', assets_enabled: true }));
+  assert.ok(button('资产清单'));
+  assert.ok(count(ASSETS) > 0);
+});
+
+test('App: without an asset inventory there is no entry and no request', async () => {
+  await openAssets(Response.json({ status: 'ok', backend: 'local', assets_enabled: false }));
+  assert.ok(!button('资产清单'));
+  assert.equal(count(ASSETS), 0);
+  assert.match(document.querySelector('main').textContent, /资产采集未启用/);
+});
+
+test('App: the assets entry waits for the backend', async () => {
+  let reply;
+  await openAssets(new Promise((r) => { reply = r; }));
+  assert.ok(!button('资产清单'));
+  assert.equal(count(ASSETS), 0);
+  await act(async () => {
+    reply(Response.json({ status: 'ok', backend: 'local', assets_enabled: true }));
+    await settle();
+  });
+  assert.ok(button('资产清单'));
+  assert.ok(count(ASSETS) > 0);
+});
+
 const changePassword = async (sessionAlive) => {
   const me = 'GET /api/v1/auth/me';
   const unauthorized = (error) => () => Response.json({ error }, { status: 401 });

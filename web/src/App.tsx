@@ -194,7 +194,7 @@ export const App: React.FC = () => {
             <IconAlert />
             <span>威胁告警</span>
           </button>
-          {atLeast(me.role, 'analyst') && (
+          {health && health.assets_enabled !== false && atLeast(me.role, 'analyst') && (
             <button
               type="button"
               className={`nav-item ${activeNav === 'assets' ? 'active' : ''}`}
@@ -302,7 +302,14 @@ export const App: React.FC = () => {
         {route.page === 'audit' && <AuditPage />}
         {route.page === 'account' && <AccountPage />}
         {route.page === 'fleet' && <FleetPage />}
-        {route.page === 'assets' && <AssetsPage manager={health?.backend === 'manager'} />}
+        {/* Wait until it is known whether the backend has an inventory. */}
+        {route.page === 'assets' && health && (
+          health.assets_enabled === false ? (
+            <div className="empty-inline">资产采集未启用（assets.enabled），没有资产清单。</div>
+          ) : (
+            <AssetsPage manager={health.backend === 'manager'} />
+          )
+        )}
         {/* Only sensors serve files; wait until the backend is known. */}
         {route.page === 'files' && health && (
           health.backend === 'manager' ? (
