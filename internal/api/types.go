@@ -78,6 +78,8 @@ func FromPipelineFlow(r *pipeline.FlowRecord) Flow {
 // Fields holds the protocol field tree emitted by shark.
 type ProtocolLog struct {
 	ID          string         `json:"id"`
+	Probe       string         `json:"probe,omitempty"`
+	VLAN        *uint16        `json:"vlan,omitempty"` // outermost VLAN ID, 0 when untagged, nil when not known
 	TimestampNs int64          `json:"ts_ns"`
 	CommunityID string         `json:"community_id"`
 	Protocol    string         `json:"protocol"`
@@ -92,25 +94,27 @@ type ProtocolLog struct {
 
 // Alert is a stored detect.Alert. ID is derived from its content.
 type Alert struct {
-	ID          string `json:"id"`
-	TimestampNs int64  `json:"ts_ns"`
-	CommunityID string `json:"community_id"`
-	Source      string `json:"source"` // "suricata" or "rule"
-	Type        string `json:"type"`   // "alert" or "anomaly"
-	SignatureID uint64 `json:"signature_id"`
-	Signature   string `json:"signature"`
-	Category    string `json:"category"`
-	Severity    string `json:"severity"`     // high, medium, low
-	SeverityNum uint8  `json:"severity_num"` // detect.Alert.Severity, 1 is most severe
-	Transport   string `json:"transport"`
-	SrcIP       string `json:"src_ip"`
-	SrcPort     uint16 `json:"src_port"`
-	DstIP       string `json:"dst_ip"`
-	DstPort     uint16 `json:"dst_port"`
-	AppProto    string `json:"app_proto,omitempty"`
-	Action      string `json:"action,omitempty"`
-	Detail      string `json:"detail,omitempty"`
-	XFF         string `json:"forwarded_for,omitempty"` // detect.Alert.XFF
+	ID          string  `json:"id"`
+	Probe       string  `json:"probe,omitempty"`
+	VLAN        *uint16 `json:"vlan,omitempty"` // outermost VLAN ID, 0 when untagged, nil when not known
+	TimestampNs int64   `json:"ts_ns"`
+	CommunityID string  `json:"community_id"`
+	Source      string  `json:"source"` // "suricata" or "rule"
+	Type        string  `json:"type"`   // "alert" or "anomaly"
+	SignatureID uint64  `json:"signature_id"`
+	Signature   string  `json:"signature"`
+	Category    string  `json:"category"`
+	Severity    string  `json:"severity"`     // high, medium, low
+	SeverityNum uint8   `json:"severity_num"` // detect.Alert.Severity, 1 is most severe
+	Transport   string  `json:"transport"`
+	SrcIP       string  `json:"src_ip"`
+	SrcPort     uint16  `json:"src_port"`
+	DstIP       string  `json:"dst_ip"`
+	DstPort     uint16  `json:"dst_port"`
+	AppProto    string  `json:"app_proto,omitempty"`
+	Action      string  `json:"action,omitempty"`
+	Detail      string  `json:"detail,omitempty"`
+	XFF         string  `json:"forwarded_for,omitempty"` // detect.Alert.XFF
 }
 
 // FlowDetail joins a session summary with its protocol logs and alerts. The

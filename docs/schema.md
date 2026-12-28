@@ -20,7 +20,9 @@ where it is not known: `conn` rows (they have the outermost VLAN in `vlan`),
 Suricata alerts without a `vlan` field, alerts on files and rows written
 before the column existed. Alerts on flows know the outermost VLAN only.
 The flow detail API returns the protocol logs and alerts whose outermost
-VLAN is the flow's or whose encapsulation is empty.
+VLAN is the flow's or whose encapsulation is empty. Protocol logs and
+alerts in API responses have that VLAN as `vlan` (0: untagged), or no `vlan`
+when the encapsulation is empty.
 `/api/v1/flows/pcap` takes the outermost VLAN as `vlan` (0: untagged);
 without it the packets of every VLAN are exported.
 

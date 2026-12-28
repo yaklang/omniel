@@ -289,8 +289,8 @@ func TestFleetFlowProbe(t *testing.T) {
 		for path, want := range map[string]string{"/detail?community_id=same&probe=east": "east", "/same": "west"} {
 			var detail api.FlowDetail
 			get(path, &detail)
-			if detail.Flow.Probe != want || len(detail.Alerts) != 1 || detail.Alerts[0].Detail != want ||
-				len(detail.Protocols) != 1 || detail.Protocols[0].Fields["query"] != want {
+			if detail.Flow.Probe != want || len(detail.Alerts) != 1 || detail.Alerts[0].Detail != want || detail.Alerts[0].Probe != want ||
+				len(detail.Protocols) != 1 || detail.Protocols[0].Fields["query"] != want || detail.Protocols[0].Probe != want {
 				t.Fatalf("%s: %+v", path, detail)
 			}
 		}

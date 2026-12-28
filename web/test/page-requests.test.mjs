@@ -112,6 +112,20 @@ for (const [component, submit, filter, param] of [
   });
 }
 
+for (const component of [ProtocolsPage, AlertsPage]) {
+  test(`${component.name}: PCAP links keep the VLAN and probe of their row`, async () => {
+    const row = { ts_ns: 1, community_id: '1:x', severity: 'low', type: 'alert', protocol: 'dns' };
+    await act(async () => root.render(createElement(component, { onOpenFlow() {} })));
+    await requests[0].reply({
+      ...result(3),
+      items: [{ id: 'a', vlan: 10, probe: 'east', ...row }, { id: 'b', vlan: 0, ...row }, { id: 'c', ...row }],
+    });
+    const links = [...document.querySelectorAll('a[href*="/flows/pcap"]')].map((a) => new URL(a.href).searchParams);
+    assert.deepEqual(links.map((q) => [q.get('community_id'), q.get('vlan'), q.get('probe')]),
+      [['1:x', '10', 'east'], ['1:x', '0', null], ['1:x', null, null]]);
+  });
+}
+
 test('OverviewPage: a refresh superseded by another window is ignored', async () => {
   const failure = (error) => [{ error }, 500];
   await render(OverviewPage);

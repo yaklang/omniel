@@ -175,7 +175,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
                               所属会话
                             </button>
                             <a
-                              href={buildPCAPUrl(pl.community_id)}
+                              href={buildPCAPUrl(pl.community_id, undefined, undefined, pl.vlan, pl.probe)}
                               className="btn-icon"
                               title="下载 PCAP"
                               onClick={(e) => e.stopPropagation()}

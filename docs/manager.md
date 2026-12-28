@@ -96,7 +96,8 @@ A flow seen by two probes (overlapping SPAN ports) appears once per probe.
 Each flow has a `probe` name (empty on a standalone sensor). Pass `probe`
 alongside `community_id` to `/api/v1/flows/detail` to select a probe, or
 omit it for the latest observation. Protocol logs and alerts in the detail
-come from the same probe as the flow.
+come from the same probe as the flow. Each protocol log and alert also has
+the `probe` it comes from.
 
 For a multi-node ClickHouse cluster point `clickhouse.http` at a node that
 holds every probe database, or put Distributed tables there.
