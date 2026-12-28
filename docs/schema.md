@@ -54,7 +54,9 @@ top-level scalar values of the session view (strings up to 256 bytes,
 numbers, booleans, string lists joined by commas, short binary values as
 hex; at most 32, the alphabetically first). Ethernet-only protocols get
 `::` endpoints and their MAC addresses in `attrs['src']`/`attrs['dst']`;
-ICMP rows carry the ICMP Community ID (type/code as ports).
+ICMP rows carry the ICMP Community ID (type/code as ports); IGMP, RSVP,
+OSPF, PIM, VRRP and L2TPv3 directly over IP that of their IP protocol
+number, the same as the `conn` row.
 
 `clickhouse.protocol_events_per_sec` (default 10) caps the rows per
 protocol, capture core and second of event time; 0 disables the table.

@@ -11,6 +11,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gopacket/gopacket/layers"
+	"github.com/yaklang/shark/pcaputil"
+
 	"github.com/yaklang/omniel/internal/pipeline"
 )
 
@@ -257,6 +260,18 @@ const (
 	eventValueLen = 256
 )
 
+// networkProtocols are the IP protocol numbers of the protocols without ports
+// that shark reports with the transport "network". ICMP is not among them: its
+// Community ID needs the type and code.
+var networkProtocols = map[string]layers.IPProtocol{
+	"igmp": layers.IPProtocolIGMP,
+	"rsvp": 46,
+	"ospf": layers.IPProtocolOSPF,
+	"pim":  103,
+	"vrrp": layers.IPProtocolVRRP,
+	"l2tp": 115,
+}
+
 func mapProtocolEvent(c *msg) {
 	s := c.e.Session
 	r := &ProtocolEvent{Meta: c.meta, Protocol: c.e.Protocol, Summary: c.e.Summary}
@@ -273,6 +288,8 @@ func mapProtocolEvent(c *msg) {
 	if p := c.e.Protocol; p == "icmp" || p == "icmpv6" { // type and code stand in for ports
 		r.Transport = p
 		r.CommunityID = pipeline.CommunityID(p, r.SrcIP, r.DstIP, uint16(num(s["Type"])), uint16(num(s["Code"])))
+	} else if n := networkProtocols[p]; n != 0 && c.ip && c.e.Transport == "network" {
+		r.CommunityID = pcaputil.CommunityID(n, r.SrcIP.Unmap(), r.DstIP.Unmap(), 0, 0)
 	}
 	c.emit(r)
 }
