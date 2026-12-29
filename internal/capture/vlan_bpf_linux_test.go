@@ -16,120 +16,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// runBPF interprets a classic BPF program the way the kernel does, for a frame
-// whose offloaded tag, if any, is tci. It reports whether the frame passes.
-func runBPF(t *testing.T, prog []unix.SockFilter, pkt []byte, tagged bool, tci uint16) bool {
-	t.Helper()
-	var a, x uint32
-	var m [16]uint32
-	for pc := 0; pc < len(prog); pc++ {
-		in := prog[pc]
-		load := func(off uint32) (uint32, bool) {
-			switch off {
-			case skfADVlanTagPresent:
-				if tagged {
-					return 1, true
-				}
-				return 0, true
-			case skfADVlanTag:
-				return uint32(tci), true
-			}
-			size := map[uint16]uint32{unix.BPF_W: 4, unix.BPF_H: 2, unix.BPF_B: 1}[in.Code&0x18]
-			if uint64(off)+uint64(size) > uint64(len(pkt)) {
-				return 0, false
-			}
-			var v uint32
-			for _, b := range pkt[off : off+size] {
-				v = v<<8 | uint32(b)
-			}
-			return v, true
-		}
-		src := in.K
-		if in.Code&0x08 != 0 {
-			src = x
-		}
-		switch in.Code & 0x07 {
-		case unix.BPF_LD, unix.BPF_LDX:
-			var v uint32
-			ok := true
-			switch in.Code & 0xe0 {
-			case unix.BPF_IMM:
-				v = in.K
-			case unix.BPF_ABS:
-				v, ok = load(in.K)
-			case unix.BPF_IND:
-				v, ok = load(x + in.K)
-			case unix.BPF_MEM:
-				v = m[in.K]
-			case unix.BPF_LEN:
-				v = uint32(len(pkt))
-			case unix.BPF_MSH:
-				v, ok = load(in.K)
-				v = v & 0xf * 4
-			}
-			if !ok {
-				return false
-			}
-			if in.Code&0x07 == unix.BPF_LD {
-				a = v
-			} else {
-				x = v
-			}
-		case unix.BPF_ST:
-			m[in.K] = a
-		case unix.BPF_STX:
-			m[in.K] = x
-		case unix.BPF_ALU:
-			switch in.Code & 0xf0 {
-			case unix.BPF_ADD:
-				a += src
-			case unix.BPF_SUB:
-				a -= src
-			case unix.BPF_MUL:
-				a *= src
-			case unix.BPF_AND:
-				a &= src
-			case unix.BPF_OR:
-				a |= src
-			case unix.BPF_LSH:
-				a <<= src
-			case unix.BPF_RSH:
-				a >>= src
-			default:
-				t.Fatalf("ALU op %#x", in.Code)
-			}
-		case unix.BPF_JMP:
-			var ok bool
-			switch in.Code & 0xf0 {
-			case unix.BPF_JA:
-				pc += int(in.K)
-				continue
-			case unix.BPF_JEQ:
-				ok = a == src
-			case unix.BPF_JGT:
-				ok = a > src
-			case unix.BPF_JGE:
-				ok = a >= src
-			case unix.BPF_JSET:
-				ok = a&src != 0
-			}
-			if ok {
-				pc += int(in.Jt)
-			} else {
-				pc += int(in.Jf)
-			}
-		case unix.BPF_RET:
-			return in.K != 0
-		case unix.BPF_MISC:
-			if in.Code&0xf8 == unix.BPF_TXA {
-				a = x
-			} else {
-				x = a
-			}
-		}
-	}
-	t.Fatal("ran off the end of the program")
-	return false
+// scratchSocket returns a socket for trying filters on.
+func scratchSocket() (int, error) {
+	return unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 }
 
 func kernelAccepts(f []unix.SockFilter) bool {
@@ -256,7 +145,7 @@ func TestMergeVLANFilterEquivalent(t *testing.T) {
 			if !kernelAccepts(merged) {
 				t.Errorf("kernel rejects the merged program")
 			}
-			step := acceptOffloaded(inline)
+			loose := acceptOffloaded(inline)
 			var passed int
 			for i := 0; i < 20000; i++ {
 				pkt, tagged := frame(), rng.Intn(2) == 0
@@ -265,12 +154,12 @@ func TestMergeVLANFilterEquivalent(t *testing.T) {
 				if tagged {
 					ref = offloaded
 				}
-				want := runBPF(t, ref, pkt, tagged, tci)
-				if got := runBPF(t, merged, pkt, tagged, tci); got != want {
+				want := runBPF(ref, pkt, uint32(len(pkt)), tagged, tci)
+				if got := runBPF(merged, pkt, uint32(len(pkt)), tagged, tci); got != want {
 					t.Fatalf("tagged %v tci %#x frame %x: merged %v, want %v", tagged, tci, pkt, got, want)
 				}
-				if got := runBPF(t, step, pkt, tagged, tci); got != (want || tagged) {
-					t.Fatalf("tagged %v tci %#x frame %x: step %v, merged %v", tagged, tci, pkt, got, want)
+				if got := runBPF(loose, pkt, uint32(len(pkt)), tagged, tci); got != (want || tagged) {
+					t.Fatalf("tagged %v tci %#x frame %x: loose %v, merged %v", tagged, tci, pkt, got, want)
 				}
 				if want {
 					passed++
@@ -305,7 +194,7 @@ func TestMergeVLANFilterNoScratch(t *testing.T) {
 	}
 	for _, tagged := range []bool{false, true} {
 		for _, pkt := range [][]byte{{1, 0, 0, 0, 0}, {0, 0, 0, 0, 1}} {
-			if got := runBPF(t, merged, pkt, tagged, 0); got != (tagged == (pkt[0] == 1)) {
+			if got := runBPF(merged, pkt, uint32(len(pkt)), tagged, 0); got != (tagged == (pkt[0] == 1)) {
 				t.Errorf("tagged %v frame %v: %v", tagged, pkt, got)
 			}
 		}
@@ -324,38 +213,9 @@ func TestAssembleBPFLongBranches(t *testing.T) {
 		}
 		p = append(p, bpfNode{ins: unix.SockFilter{Code: unix.BPF_RET, K: 1}}, bpfNode{ins: unix.SockFilter{Code: unix.BPF_RET}})
 		prog := assembleBPF(p)
-		if !runBPF(t, prog, []byte{1}, false, 0) || runBPF(t, prog, []byte{0}, false, 0) {
+		if !runBPF(prog, []byte{1}, uint32(len([]byte{1})), false, 0) || runBPF(prog, []byte{0}, uint32(len([]byte{0})), false, 0) {
 			t.Errorf("pad %d: wrong branch taken", pad)
 		}
-	}
-}
-
-// A filter that loads offline but is too long once merged keeps loading, with
-// its vlan terms limited to inline tags; one too long by itself is refused.
-func TestVLANFilterFallsBackToInline(t *testing.T) {
-	dev := needLive(t)
-	const link = layers.LinkTypeEthernet
-	var terms []string
-	for i := 0; i < 320; i++ {
-		terms = append(terms, fmt.Sprintf("(src host 10.0.%d.%d and udp dst port %d)", i%7, i%250, 1000+i))
-	}
-	expr := "vlan 10 and (" + strings.Join(terms, " or ") + ")"
-	want, err := pcap.CompileBPFFilter(link, bpfSnapLen, expr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := compileBPFForInterface(dev, link, expr, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !f.inlineOnly || len(f.prog) != len(want) {
-		t.Fatalf("inlineOnly %v with %d instructions, want the offline program of %d", f.inlineOnly, len(f.prog), len(want))
-	}
-	if err := CheckBPF(dev, expr); err != nil {
-		t.Fatal(err)
-	}
-	if f, err := compileBPFForInterface(dev, link, "vlan 10", true); err != nil || f.inlineOnly || len(f.prog) == 0 {
-		t.Fatalf("vlan 10: %d instructions, inlineOnly %v, %v", len(f.prog), f.inlineOnly, err)
 	}
 }
 
@@ -392,16 +252,17 @@ func vlanPairs(vid, n int) string {
 }
 
 // The kernel counts the old filter's memory until the new one is attached.
-// Merged programs must not make a start or a replacement fail that works with
-// the offline ones, and a failure on a later core restores the earlier ones.
+// Whatever can start or be replaced with the offline programs must work with
+// the merged ones, and a failure on a later core restores the earlier ones.
 func TestVLANFilterReplaceWithinSocketMemory(t *testing.T) {
 	dev := needLive(t)
 	const link = layers.LinkTypeEthernet
 	exprs := []string{
 		"", "udp port 53", "vlan 10", longVLANHostExpr(20), longVLANHostExpr(300), longVLANHostExpr(600),
 		longHostExpr(600) + " or (vlan 10 and udp port 53)", vlanPairs(10, 28) + " and not ether host 00:11:22:33:44:55",
+		vlanPairs(10, 37) + " and not ether broadcast", vlanPairs(10, 320),
 	}
-	for _, n := range []int{5, 10, 15, 17, 18, 20, 24, 27, 28} {
+	for _, n := range []int{2, 5, 10, 15, 17, 18, 20, 24, 27, 28} {
 		exprs = append(exprs, vlanPairs(10, n))
 	}
 	newRing := func() *ring {
@@ -416,79 +277,149 @@ func TestVLANFilterReplaceWithinSocketMemory(t *testing.T) {
 		}
 		return r
 	}
-	offline, filters := make([]bpfFilter, len(exprs)), make([]bpfFilter, len(exprs))
-	var merged, stepped, inlineOnly, replaced int
-	for i, expr := range exprs {
-		if expr == "" {
-			continue
+	// Without a judge the kernel has to hold the whole filter.
+	check := func(r *ring, want bpfFilter) {
+		t.Helper()
+		if !slices.Equal(r.filter.prog, want.prog) {
+			t.Error("wrong filter in effect")
 		}
+		j := r.judge.Load()
+		if j == nil {
+			if !r.exact || !slices.Equal(r.kernel, want.prog) {
+				t.Error("inexact kernel filter without a judge")
+			}
+			return
+		}
+		if last := j.epochs[len(j.epochs)-1]; j.exact != r.exact || last.until != 0 || !slices.Equal(last.prog, want.prog) {
+			t.Error("the judge does not apply the filter in effect")
+		}
+	}
+	filters := make([]bpfFilter, len(exprs))
+	for i, expr := range exprs {
 		f, err := compileBPFForInterface(dev, link, expr, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		switch {
-		case f.inlineOnly:
-			inlineOnly++
-		case f.step != nil:
-			stepped++
-		case usesVLANKeyword(expr):
-			merged++
-		}
 		filters[i] = f
-		ins, err := pcap.CompileBPFFilter(link, bpfSnapLen, expr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		offline[i].prog = toSockFilters(ins)
 	}
+	var direct, judged, inexact int
 	for i, from := range filters {
-		base := newRing()
-		if err := base.setFilter(offline[i]); err != nil {
-			continue // did not start before either
-		}
-		if err := newRing().setFilter(from); err != nil {
-			t.Errorf("start with filter %d: %v", i, err)
-			continue
-		}
 		for j, to := range filters {
-			if err := base.setFilter(offline[i]); err != nil {
-				base = newRing()
-				if err := base.setFilter(offline[i]); err != nil {
-					t.Fatal(err)
-				}
-			}
-			works := base.setFilter(offline[j]) == nil
 			first, second := newRing(), newRing()
 			e := &Engine{rings: []*ring{first, second}}
-			for _, r := range e.rings {
-				if err := r.setFilter(from); err != nil {
-					t.Fatal(err)
-				}
+			if err := e.setFilters(from); err != nil {
+				t.Fatalf("start with filter %d: %v", i, err)
 			}
+			check(first, from)
 			if err := e.setFilters(to); err != nil {
-				if works {
-					t.Errorf("replace filter %d with %d: %v", i, j, err)
-				}
-				if !slices.Equal(first.filter.prog, from.prog) {
-					t.Errorf("filter %d is gone after failing to set %d", i, j)
-				}
+				t.Errorf("replace filter %d with %d: %v", i, j, err)
 				continue
 			}
-			replaced++
+			check(first, to)
+			check(second, to)
+			switch {
+			case !first.exact:
+				inexact++
+			case first.judge.Load() != nil:
+				judged++
+			default:
+				direct++
+			}
 			// Undo on the first ring when the second one fails.
 			first, second = newRing(), &ring{fd: -1, link: link}
 			if err := first.setFilter(from); err != nil {
 				t.Fatal(err)
 			}
 			e.rings = []*ring{first, second}
-			err := e.setFilters(to)
-			if err == nil || strings.Contains(err.Error(), "restore") || !slices.Equal(first.filter.prog, from.prog) {
-				t.Errorf("filter %d not restored after failing to set %d on every core: %v", i, j, err)
+			if err := e.setFilters(to); err == nil || strings.Contains(err.Error(), "restore") {
+				t.Errorf("filter %d with %d on a closed core: %v", i, j, err)
 			}
+			check(first, from)
 		}
 	}
-	t.Logf("%d merged, %d merged with a step, %d inline only; %d replacements", merged, stepped, inlineOnly, replaced)
-	if stepped == 0 {
-		t.Error("no filter needed a step")
+	t.Logf("%d replaced directly, %d with a judge, %d left inexact", direct, judged, inexact)
+	if direct == 0 || judged == 0 {
+		t.Error("not every way of replacing was tested")
+	}
+}
+
+// A filter that cannot be attached at all leaves the previous one in place.
+func TestSetFilterRestoresAfterDetaching(t *testing.T) {
+	fd, err := scratchSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	r := &ring{fd: fd}
+	if err := r.setFilter(dropAll); err != nil {
+		t.Fatal(err)
+	}
+	tooLong := bpfFilter{prog: make([]unix.SockFilter, unix.BPF_MAXINSNS+1)}
+	if err := r.setFilter(tooLong); err == nil {
+		t.Fatal("over-limit program accepted")
+	}
+	j := r.judge.Load()
+	if j == nil || len(j.epochs) != 1 || !j.exact || !slices.Equal(j.epochs[0].prog, dropAll.prog) || !slices.Equal(r.kernel, dropAll.prog) {
+		t.Fatalf("judge %+v, kernel %v", j, r.kernel)
+	}
+}
+
+func TestJudge(t *testing.T) {
+	ret := func(k byte) []unix.SockFilter { // accepts frames starting with k
+		return []unix.SockFilter{
+			{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS},
+			{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: uint32(k), Jf: 1},
+			{Code: unix.BPF_RET, K: 1},
+			{Code: unix.BPF_RET},
+		}
+	}
+	is := func(j *judge, ts int64, k byte, want bool) {
+		t.Helper()
+		if got := j.accepts(ts, []byte{k}, 1, false, 0); got != want {
+			t.Errorf("frame %d at %d: %v, want %v", k, ts, got, want)
+		}
+	}
+	base := &judge{epochs: []epoch{{prog: ret(1)}}, exact: true}
+	during := base.start(ret(2))
+	after := during.finish(true)
+	from, until := after.epochs[1].from, after.epochs[0].until
+	if from == 0 || until < from {
+		t.Fatalf("epochs %d to %d", from, until)
+	}
+	for k := byte(1); k <= 3; k++ {
+		is(during, from-1, k, k == 1)
+		is(during, until+1, k, k != 3)
+		is(after, from-1, k, k == 1)
+		is(after, from, k, k != 3)
+		is(after, until, k, k != 3)
+		is(after, until+1, k, k == 2)
+		is(during.resume(), until+1, k, k != 3)
+		is(base.resume(), until+1, k, k == 1)
+	}
+	// The wall clock was set back in between, so no epoch covers ts 150.
+	is(&judge{epochs: []epoch{{prog: ret(1), from: 200, until: 100}, {prog: ret(2), from: 160}}}, 150, 2, true)
+
+	if _, ok := after.settle(); ok {
+		t.Error("settled at once")
+	}
+	old := func(j *judge) *judge { c := *j; c.at = c.at.Add(-judgeHistory); return &c }
+	if s, ok := old(after).settle(); !ok || s != nil {
+		t.Errorf("exact: settled to %v, %v", s, ok)
+	}
+	s, ok := old(during.finish(false)).settle()
+	if !ok || s == nil {
+		t.Fatalf("inexact: settled to %v, %v", s, ok)
+	}
+	is(s, 0, 2, true)
+	is(s, 0, 1, false)
+	if _, ok := s.settle(); ok {
+		t.Error("settled twice")
+	}
+	j := base
+	for i := 0; i < 2*judgeEpochs; i++ {
+		j = j.start(ret(2)).finish(true)
+	}
+	if len(j.epochs) != judgeEpochs {
+		t.Errorf("%d epochs kept", len(j.epochs))
 	}
 }

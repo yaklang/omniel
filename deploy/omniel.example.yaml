@@ -29,8 +29,8 @@ capture:
   tcp_idle_timeout: 30s        # TCP flow closed after this much silence
   other_idle_timeout: 1m
   # tcpdump filter applied in the kernel to every core's socket; empty
-  # captures everything. vlan matches offloaded and inline tags; if a very
-  # long filter leaves no room for both, a warning says only inline ones do.
+  # captures everything. vlan matches offloaded and inline tags; a vlan
+  # filter too long for the kernel runs in user space, with a warning.
   # Can be changed by omniel-manager without a restart.
   bpf: ""
 

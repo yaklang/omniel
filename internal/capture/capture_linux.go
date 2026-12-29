@@ -85,9 +85,7 @@ func Open(cfg Config) (*Engine, error) {
 			return nil, fmt.Errorf("core %d: BPF filter: %w", core, err)
 		}
 	}
-	if filter.inlineOnly {
-		warnInlineOnly()
-	}
+	e.warnUserSpaceFilter()
 	return e, nil
 }
 

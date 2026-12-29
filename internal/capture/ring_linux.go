@@ -26,9 +26,12 @@ type ring struct {
 	blockSize int
 	blocks    int
 	next      int
-	scratch   []byte     // frame with its offloaded VLAN tag restored
-	fdMu      sync.Mutex // close against SetBPF from another goroutine
-	filter    bpfFilter  // in effect, only touched by setFilter
+	scratch   []byte                // frame with its offloaded VLAN tag restored
+	fdMu      sync.Mutex            // close against SetBPF from another goroutine
+	filter    bpfFilter             // in effect, only touched by setFilter
+	kernel    []unix.SockFilter     // attached for filter, only touched by setFilter
+	exact     bool                  // kernel is all of filter, only touched by setFilter
+	judge     atomic.Pointer[judge] // nil while the kernel filters exactly
 }
 
 type ringConfig struct {
@@ -154,10 +157,22 @@ func (r *ring) walk(visit func([]byte, gopacket.CaptureInfo, layers.LinkType)) {
 	h := r.header()
 	block := r.mem[r.next*r.blockSize : (r.next+1)*r.blockSize]
 	off := int(h.Offset_to_first_pkt)
+	if j := r.judge.Load(); j != nil {
+		if settled, ok := j.settle(); ok {
+			r.judge.CompareAndSwap(j, settled)
+		}
+	}
 	for i := uint32(0); i < h.Num_pkts; i++ {
 		p := (*unix.Tpacket3Hdr)(unsafe.Pointer(&block[off]))
 		start := off + int(p.Mac)
 		data := block[start : start+int(p.Snaplen)]
+		off += int(p.Next_offset)
+		if j := r.judge.Load(); j != nil {
+			tagged := p.Status&unix.TP_STATUS_VLAN_VALID != 0
+			if !j.accepts(int64(p.Sec)*1e9+int64(p.Nsec), data, p.Len, tagged, uint16(p.Hv1.Vlan_tci)) {
+				continue
+			}
+		}
 		ci := gopacket.CaptureInfo{
 			Timestamp:      time.Unix(int64(p.Sec), int64(p.Nsec)),
 			CaptureLength:  len(data),
@@ -169,7 +184,6 @@ func (r *ring) walk(visit func([]byte, gopacket.CaptureInfo, layers.LinkType)) {
 			ci.CaptureLength, ci.Length = len(data), ci.Length+4
 		}
 		visit(data, ci, r.link)
-		off += int(p.Next_offset)
 	}
 	atomic.StoreUint32(&h.Block_status, unix.TP_STATUS_KERNEL)
 	r.next = (r.next + 1) % r.blocks

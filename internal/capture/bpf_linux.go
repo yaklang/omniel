@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net"
 	"strings"
-	"unsafe"
 
 	"github.com/gopacket/gopacket/layers"
 	"github.com/yaklang/pcap"
@@ -23,13 +22,9 @@ var dropAll = bpfFilter{prog: []unix.SockFilter{{Code: unix.BPF_RET | unix.BPF_K
 // bpfFilter is a compiled filter; a nil prog accepts everything.
 type bpfFilter struct {
 	prog []unix.SockFilter
-	// step is set when prog is a merged VLAN program that takes more kernel
-	// memory than the offline one: a smaller program that accepts everything
-	// prog does, see acceptOffloaded. Either can replace the other on a
-	// socket, see ring.setFilter.
-	step []unix.SockFilter
-	// inlineOnly means prog could not cover offloaded VLAN tags as well.
-	inlineOnly bool
+	// loose is set for merged VLAN programs: a shorter program that accepts
+	// everything prog does, see acceptOffloaded.
+	loose []unix.SockFilter
 }
 
 // compileLiveBPFOnFn is overridden in tests to simulate live handle errors.
@@ -48,10 +43,8 @@ func compileBPF(link layers.LinkType, expr string) ([]unix.SockFilter, error) {
 // frames whose tag was offloaded, through a live Linux pcap handle, and both
 // programs are merged into one that handles either kind of frame.
 //
-// A merged program that takes more kernel memory than the offline one must
-// not stop a filter from loading or being replaced where the offline one
-// would not. When that cannot be ruled out the offline one is returned with
-// inlineOnly set: its vlan terms then see inline tags only.
+// The merged program may be longer than the kernel takes; ring.setFilter then
+// applies it in user space.
 func compileBPFForInterface(iface string, link layers.LinkType, expr string, requireLiveVLAN bool) (bpfFilter, error) {
 	if strings.TrimSpace(expr) == "" {
 		return bpfFilter{}, nil
@@ -81,48 +74,7 @@ func compileBPFForInterface(iface string, link layers.LinkType, expr string, req
 	if err != nil {
 		return bpfFilter{}, fmt.Errorf("BPF %q: %w", expr, err)
 	}
-	return chooseVLANFilter(merged, inline), nil
-}
-
-// chooseVLANFilter returns merged unless using it could fail where inline
-// works. The kernel limits filter memory per socket (net.core.optmem_max) and
-// counts the old filter until the new one is in. So merged has to take no more
-// memory than its step, or leave room to swap the two for each other.
-func chooseVLANFilter(merged, inline []unix.SockFilter) bpfFilter {
-	fallback := bpfFilter{prog: inline, inlineOnly: true}
-	if len(merged) > unix.BPF_MAXINSNS {
-		return fallback
-	}
-	fd, err := scratchSocket()
-	if err != nil {
-		return fallback
-	}
-	defer unix.Close(fd)
-	step := acceptOffloaded(inline)
-	if attachFilter(fd, merged) != nil {
-		return fallback
-	}
-	mergedMem, err := filterMemory(fd)
-	if err != nil {
-		return fallback
-	}
-	if attachFilter(fd, step) != nil {
-		// No room for both. Measure inline on its own.
-		if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DETACH_FILTER, 0) != nil {
-			return fallback
-		}
-		if attachFilter(fd, inline) != nil {
-			return bpfFilter{prog: merged} // only merged loads at all
-		}
-		if mem, err := filterMemory(fd); err != nil || mergedMem > mem {
-			return fallback
-		}
-		return bpfFilter{prog: merged}
-	}
-	if mem, err := filterMemory(fd); err == nil && mergedMem <= mem {
-		return bpfFilter{prog: merged}
-	}
-	return bpfFilter{prog: merged, step: step}
+	return bpfFilter{prog: merged, loose: acceptOffloaded(inline)}, nil
 }
 
 // acceptOffloaded extends an offline program to accept every frame whose VLAN
@@ -135,35 +87,14 @@ func acceptOffloaded(inline []unix.SockFilter) []unix.SockFilter {
 	}, inline...)
 }
 
-// scratchSocket returns a socket for trying filters on.
-func scratchSocket() (int, error) {
-	return unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-}
-
+// attachFilter fails with ENOMEM when the kernel has no room for f, whether by
+// its instruction limit or by the socket's filter memory.
 func attachFilter(fd int, f []unix.SockFilter) error {
+	if len(f) > unix.BPF_MAXINSNS {
+		return unix.ENOMEM
+	}
 	prog := unix.SockFprog{Len: uint16(len(f)), Filter: &f[0]}
 	return unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog)
-}
-
-// filterMemory returns the option memory charged to a socket, which on a
-// scratch socket is its filter.
-func filterMemory(fd int) (uint32, error) {
-	const optmem = 6 // SK_MEMINFO_OPTMEM
-	var info [9]uint32
-	size := uint32(unsafe.Sizeof(info))
-	_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, uintptr(fd), unix.SOL_SOCKET, unix.SO_MEMINFO,
-		uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&size)), 0)
-	if errno != 0 {
-		return 0, errno
-	}
-	if size < (optmem+1)*4 {
-		return 0, errors.New("SO_MEMINFO is too short")
-	}
-	return info[optmem], nil
-}
-
-func warnInlineOnly() {
-	slog.Warn("BPF filter is too long to also match offloaded VLAN tags, its vlan terms only see tags left in the frame; shorten the filter or raise net.core.optmem_max")
 }
 
 func toSockFilters(ins []pcap.BPFInstruction) []unix.SockFilter {
@@ -279,42 +210,60 @@ func (r *ring) attach(f []unix.SockFilter) error {
 	return attachFilter(r.fd, f)
 }
 
-// setFilter replaces the filter, or keeps the current one on error. When the
-// old and the new program do not fit in the socket's memory together, it goes
-// through their smaller steps. A step accepts all its program does, so frames
-// both filters match are never missed; for the moment, frames with offloaded
-// tags that neither matches get through as well.
+// setFilter replaces the filter, or keeps the current one on error. The kernel
+// limits filter memory per socket (net.core.optmem_max) and counts the old
+// filter until the new one is in. When the two do not fit together, the old
+// one is detached first and a judge picks the frames in user space, so each
+// frame is still held to the filter in effect when it arrived. The judge also
+// stays when the kernel has no room for the new program even by itself.
 func (r *ring) setFilter(f bpfFilter) error {
-	old := r.filter
-	err := r.attach(f.prog)
-	stepped := false
-	for _, step := range [][]unix.SockFilter{old.step, f.step} {
-		if !errors.Is(err, unix.ENOMEM) {
-			break
+	before := r.judge.Load()
+	if before != nil {
+		r.judge.Store(before.start(f.prog))
+	}
+	kernel, err := f.prog, r.attach(f.prog)
+	exact, detached := true, false
+	if errors.Is(err, unix.ENOMEM) {
+		if before == nil {
+			before = &judge{epochs: []epoch{{prog: r.filter.prog}}, exact: true}
+			r.judge.Store(before.start(f.prog))
 		}
-		if step != nil && r.attach(step) == nil {
-			stepped = true
+		if derr := r.attach(nil); derr != nil {
+			err = derr
+		} else {
+			detached = true
 			err = r.attach(f.prog)
+			if f.loose != nil && errors.Is(err, unix.ENOMEM) {
+				exact = false
+				kernel, err = f.loose, r.attach(f.loose)
+				if errors.Is(err, unix.ENOMEM) {
+					kernel, err = nil, nil // the judge does it all
+				}
+			}
 		}
 	}
 	if err != nil {
-		if stepped {
-			if rerr := r.attach(old.prog); rerr != nil {
+		if detached {
+			if rerr := r.attach(r.kernel); rerr != nil {
 				err = errors.Join(err, fmt.Errorf("restore filter: %w", rerr))
 			}
 		}
+		if before != nil {
+			r.judge.Store(before.resume())
+		}
 		return err
 	}
-	r.filter = f
+	r.filter, r.kernel, r.exact = f, kernel, exact
+	if j := r.judge.Load(); j != nil {
+		r.judge.Store(j.finish(exact))
+	}
 	return nil
 }
 
 // SetBPF replaces the filter on every core's socket while capture runs;
-// an empty expression removes it. The kernel swaps each socket's filter
-// atomically, and frames that both the old and the new one match are captured
-// throughout; see ring.setFilter for what long VLAN filters may let through
-// meanwhile. If a core fails, the ones already changed get their previous
-// filter back. Calls must not overlap.
+// an empty expression removes it. Meanwhile every frame is held to the old or
+// the new filter; see ring.setFilter. If a core fails, the ones already changed
+// get their previous filter back. Calls must not overlap.
 func (e *Engine) SetBPF(expr string) error {
 	if len(e.rings) == 0 {
 		return errors.New("capture closed")
@@ -332,10 +281,17 @@ func (e *Engine) SetBPF(expr string) error {
 	if err := e.setFilters(f); err != nil {
 		return err
 	}
-	if f.inlineOnly {
-		warnInlineOnly()
-	}
+	e.warnUserSpaceFilter()
 	return nil
+}
+
+func (e *Engine) warnUserSpaceFilter() {
+	for _, r := range e.rings {
+		if !r.exact {
+			slog.Warn("BPF filter is too long for the kernel, frames are filtered in user space; shorten the filter or raise net.core.optmem_max")
+			return
+		}
+	}
 }
 
 func (e *Engine) setFilters(f bpfFilter) error {

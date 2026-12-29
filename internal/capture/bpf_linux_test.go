@@ -632,13 +632,14 @@ func TestBPFLongVLANFilter(t *testing.T) {
 	}
 }
 
-// Combined conditions grow when merged. They must still start and replace
-// each other, and keep seeing offloaded tags where memory allows.
+// Combined conditions grow when merged. They must still start, replace each
+// other and see offloaded tags, in the kernel or in user space.
 func TestBPFVLANPairsReplace(t *testing.T) {
 	tx, rx := newTestVeth(t)
 	send := rawSender(t, tx)
 	col := &frameCollector{}
-	e, err := Open(Config{Interface: rx, Cores: 2, FanoutID: 28619, BPF: vlanPairs(10, 28) + " and not ether host 00:11:22:33:44:55", Options: Options{Packets: col}})
+	first := vlanPairs(10, 28) + " and not ether host 00:11:22:33:44:55"
+	e, err := Open(Config{Interface: rx, Cores: 2, FanoutID: 28619, BPF: first, Options: Options{Packets: col}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,110 +654,129 @@ func TestBPFVLANPairsReplace(t *testing.T) {
 	}()
 	for _, step := range []struct {
 		expr string
-		vid  uint16 // of the frames to match, 0 when offloaded tags may be missed
+		vid  uint16
 	}{
-		{"udp port 53", 0},
-		{vlanPairs(10, 27), 0},
-		{"udp port 53", 0},
+		{first, 10},
+		{vlanPairs(10, 27), 10},
 		{vlanPairs(10, 15), 10},
 		{vlanPairs(20, 15), 20},
-		{vlanPairs(10, 15), 10},
+		{vlanPairs(10, 37) + " and not ether broadcast", 10},
+		{vlanPairs(20, 2), 20},
+		{vlanPairs(10, 37) + " and not ether broadcast", 10},
+		{vlanPairs(20, 320), 20},
+		{longVLANHostExpr(600), 10},
+		{vlanPairs(20, 15), 20},
 	} {
 		if err := e.SetBPF(step.expr); err != nil {
 			t.Fatalf("SetBPF(%.40q): %v", step.expr, err)
 		}
-		if step.vid == 0 {
-			continue
-		}
 		col.reset()
 		for _, vid := range []uint16{10, 20} {
 			send(withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), vid))
-			send(withVLANTCI(udpFrame(t, "10.0.0.15", "10.250.0.1", 40001, 1014, []byte("b")), vid))
-			send(withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1001, []byte("c")), vid))
+			send(withVLANTCI(udpFrame(t, "10.250.0.2", "10.250.0.1", 40001, 1001, []byte("c")), vid))
 		}
-		for deadline := time.Now().Add(2 * time.Second); col.count() < 2 && time.Now().Before(deadline); {
+		for deadline := time.Now().Add(2 * time.Second); col.count() < 1 && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond)
 		}
 		time.Sleep(50 * time.Millisecond)
 		got := col.reset()
-		if len(got) != 2 {
-			t.Fatalf("vlan %d: captured %d frames, want 2", step.vid, len(got))
+		if len(got) != 1 {
+			t.Fatalf("%.40q: captured %d frames, want 1", step.expr, len(got))
 		}
-		for _, f := range got {
-			if vid, ok := frameVLAN(f); !ok || vid != step.vid {
-				t.Errorf("captured vlan (%d, %v), want %d", vid, ok, step.vid)
-			}
+		if vid, ok := frameVLAN(got[0]); !ok || vid != step.vid {
+			t.Errorf("%.40q: captured vlan (%d, %v), want %d", step.expr, vid, ok, step.vid)
 		}
 	}
 }
 
-// Replacing long VLAN filters under traffic must not lose offloaded frames
-// that both the old and the new filter match.
+// While filters are replaced under traffic, every frame both match must be
+// captured and none that neither matches.
 func TestBPFVLANReplaceUnderTraffic(t *testing.T) {
-	tx, rx := newTestVeth(t)
-	send := rawSender(t, tx)
-	exprs := []string{vlanPairs(10, 15), vlanPairs(10, 16)}
-	filters := make([]bpfFilter, len(exprs))
-	for i, expr := range exprs {
-		f, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, expr, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if f.step == nil {
-			t.Skip("net.core.optmem_max does not call for a step here")
-		}
-		filters[i] = f
-	}
-	col := &frameCollector{}
-	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28621, BPF: exprs[0], Options: Options{Packets: col}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- e.Run(ctx) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	}()
-
-	replaced := make(chan error, 1)
-	go func() {
-		for i := 1; i <= 500; i++ {
-			if err := e.setFilters(filters[i%2]); err != nil {
-				replaced <- err
-				return
+	for _, tc := range []struct{ name, a, b string }{
+		{"short", vlanPairs(10, 4), vlanPairs(10, 5)},
+		{"long", vlanPairs(10, 15), vlanPairs(10, 16)},
+		{"uneven", vlanPairs(10, 2), vlanPairs(10, 37) + " and not ether broadcast"},
+		{"non-vlan", vlanPairs(10, 27), "udp port 1000 and not src port 40002"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, rx := newTestVeth(t)
+			send := rawSender(t, tx)
+			var filters [2]bpfFilter
+			for i, expr := range []string{tc.a, tc.b} {
+				f, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, expr, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				filters[i] = f
 			}
-			time.Sleep(time.Millisecond)
-		}
-		replaced <- nil
-	}()
-	frame := withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), 10)
-	sent := 0
-	// Never outrun the ring, so any missing frame was filtered.
-	drain := func(backlog int) {
-		for deadline := time.Now().Add(5 * time.Second); sent-col.count() > backlog; time.Sleep(time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatalf("captured %d of %d frames, ring stats %+v", col.count(), sent, e.Stats())
-			}
-		}
-	}
-	for running := true; running; {
-		select {
-		case err := <-replaced:
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28621, BPF: tc.a, Options: Options{Packets: col}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			running = false
-		default:
-		}
-		for i := 0; i < 100; i++ {
-			send(frame)
-			sent++
-		}
-		drain(2000)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+
+			replaced := make(chan error, 1)
+			go func() {
+				for i := 1; i <= 500; i++ {
+					if err := e.setFilters(filters[i%2]); err != nil {
+						replaced <- err
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				replaced <- nil
+			}()
+			both := withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), 10)
+			neither := [][]byte{
+				withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40002, 1000, []byte("b")), 20),
+				udpFrame(t, "10.0.0.1", "10.250.0.1", 40002, 1000, []byte("b")),
+			}
+			sent := 0
+			// Never outrun the ring, so any missing frame was filtered.
+			drain := func(backlog int) {
+				for deadline := time.Now().Add(5 * time.Second); sent-col.count() > backlog; time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("captured %d of %d frames, ring stats %+v", col.count(), sent, e.Stats())
+					}
+				}
+			}
+			for running := true; running; {
+				select {
+				case err := <-replaced:
+					if err != nil {
+						t.Fatal(err)
+					}
+					running = false
+				default:
+				}
+				for i := 0; i < 100; i++ {
+					send(both)
+					send(neither[0])
+					send(neither[1])
+					sent++
+				}
+				drain(2000)
+			}
+			drain(0)
+			time.Sleep(50 * time.Millisecond)
+			extra := 0
+			for _, f := range col.reset() {
+				if vid, _ := frameVLAN(f); vid != 10 {
+					extra++
+				}
+			}
+			if extra > 0 {
+				t.Errorf("captured %d frames neither filter matches", extra)
+			}
+		})
 	}
-	drain(0)
 }
