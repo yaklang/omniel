@@ -127,6 +127,15 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 	return start(cfg, conn), nil
 }
 
+// SetTTL makes the rows of every table expire after ttlDays; 0 keeps them.
+func (s *Sink) SetTTL(ctx context.Context, ttlDays int) error {
+	var errs []error
+	for _, t := range schema.Tables {
+		errs = append(errs, SetTTL(ctx, s.conn, s.cfg.Database, t.Name, "ts", ttlDays))
+	}
+	return errors.Join(errs...)
+}
+
 func start(cfg Config, conn driver.Conn) *Sink {
 	s := &Sink{cfg: cfg, conn: conn, queue: make(chan batch, cfg.QueueBatches), stop: make(chan struct{}), idle: make(chan struct{})}
 	s.ctx, s.cancel = context.WithCancel(context.Background())

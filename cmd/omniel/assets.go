@@ -27,7 +27,7 @@ func (n *node) openAssets(ctx context.Context) error {
 		Username:      ch.Username,
 		Password:      ch.Password,
 		TTLDays:       ch.TTLDays,
-		KeepTTL:       ch.KeepTTL,
+		KeepTTL:       n.keepTTL(),
 		FlushInterval: a.FlushInterval,
 	})
 	if err != nil {

@@ -200,12 +200,21 @@ func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 		return nil, fmt.Errorf("files table: %w", err)
 	}
 	if !cfg.KeepTTL {
-		if err := clickhouse.SetTTL(ctx, conn, cfg.Database, "files", "ts", cfg.TTLDays); err != nil {
+		if err := setTTL(ctx, conn, cfg.Database, cfg.TTLDays); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("files table: %w", err)
 		}
 	}
 	return startStore(cfg, conn), nil
+}
+
+// SetTTL makes the rows expire after ttlDays; 0 keeps them.
+func (s *Store) SetTTL(ctx context.Context, ttlDays int) error {
+	return setTTL(ctx, s.conn, s.db, ttlDays)
+}
+
+func setTTL(ctx context.Context, conn driver.Conn, db string, ttlDays int) error {
+	return clickhouse.SetTTL(ctx, conn, db, "files", "ts", ttlDays)
 }
 
 // setDedupWindow sets the deduplication window on a table created without

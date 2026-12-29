@@ -35,6 +35,7 @@ const (
 	statsInterval   = time.Second
 	statsLogEvery   = 60 // samples
 	eveRetry        = 10 * time.Second
+	ttlRetry        = time.Minute
 )
 
 // node holds everything opened at startup; close releases whatever is set.
@@ -143,7 +144,7 @@ func (n *node) open(ctx context.Context) error {
 		Username:      ch.Username,
 		Password:      ch.Password,
 		TTLDays:       ch.TTLDays,
-		KeepTTL:       ch.KeepTTL,
+		KeepTTL:       n.keepTTL(),
 		Cores:         cfg.Capture.Cores,
 		BatchRows:     ch.BatchRows,
 		FlushInterval: ch.FlushInterval,
@@ -347,6 +348,11 @@ func (n *node) serve(ctx context.Context) error {
 			defer bg.Done()
 			n.trimStored(ctx)
 		}()
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			n.applyTTL(ctx)
+		}()
 		n.mgr.n = n
 		bg.Add(1)
 		go func() {
@@ -384,6 +390,42 @@ func (n *node) trimStored(ctx context.Context) {
 	if err := n.files.vault.Trim(ctx); err != nil && ctx.Err() == nil {
 		slog.Warn("file vault over its size limit", "dir", n.cfg.Files.Dir, "err", err)
 	}
+}
+
+// keepTTL reports whether opening leaves the TTL of existing tables alone. A
+// managed probe may still fail to start or fall back to another configuration,
+// so applyTTL sets it once the node opened.
+func (n *node) keepTTL() bool { return n.mgr != nil || n.cfg.ClickHouse.KeepTTL }
+
+// applyTTL sets clickhouse.ttl_days on every table of a managed probe that
+// started, retrying until ctx is done. The local fallback never does.
+func (n *node) applyTTL(ctx context.Context) {
+	if n.cfg.ClickHouse.KeepTTL {
+		return
+	}
+	for {
+		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		slog.Error("clickhouse.ttl_days not applied, retrying", "ttl_days", n.cfg.ClickHouse.TTLDays, "err", err, "retry", ttlRetry)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(ttlRetry):
+		}
+	}
+}
+
+func (n *node) setTTL(ctx context.Context, days int) error {
+	errs := []error{n.ch.SetTTL(ctx, days)}
+	if n.assets != nil {
+		errs = append(errs, n.assets.SetTTL(ctx, days))
+	}
+	if n.files != nil {
+		errs = append(errs, n.files.store.SetTTL(ctx, days))
+	}
+	return errors.Join(errs...)
 }
 
 // followEve restarts the reader after errors; alerts are delivered at least once.

@@ -83,14 +83,26 @@ func New(ctx context.Context, cfg SinkConfig) (*Sink, error) {
 		}
 	}
 	if !cfg.KeepTTL {
-		for _, t := range Tables {
-			if err := clickhouse.SetTTL(ctx, conn, cfg.Database, t.Name, "last_seen", cfg.TTLDays); err != nil {
-				conn.Close()
-				return nil, fmt.Errorf("asset tables: %w", err)
-			}
+		if err := setTTL(ctx, conn, cfg.Database, cfg.TTLDays); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("asset tables: %w", err)
 		}
 	}
 	return start(cfg, conn), nil
+}
+
+// SetTTL forgets assets not seen for ttlDays; 0 keeps them.
+func (s *Sink) SetTTL(ctx context.Context, ttlDays int) error {
+	return setTTL(ctx, s.conn, s.db, ttlDays)
+}
+
+func setTTL(ctx context.Context, conn driver.Conn, db string, ttlDays int) error {
+	for _, t := range Tables {
+		if err := clickhouse.SetTTL(ctx, conn, db, t.Name, "last_seen", ttlDays); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func start(cfg SinkConfig, conn driver.Conn) *Sink {

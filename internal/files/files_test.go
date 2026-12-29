@@ -728,3 +728,26 @@ func TestDownload(t *testing.T) {
 		}
 	}
 }
+
+// Trim runs while the recorder stores files.
+func TestVaultTrimWhileWriting(t *testing.T) {
+	v, err := OpenVaultKeeping(t.TempDir(), 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- v.Trim(context.Background()) }()
+	for i := range 20 {
+		b := bytes.Repeat([]byte{byte(i)}, 10)
+		_, sha := hashes(b)
+		if ok, err := v.Put(sha, b); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 4 || used != 40 {
+		t.Fatalf("%d files, %d bytes", n, used)
+	}
+}

@@ -1206,3 +1206,128 @@ func TestOpenKeepsTTL(t *testing.T) {
 		t.Errorf("the TTL of %s of %s tables follows ttl_days", got, all)
 	}
 }
+
+// Trying managed configs that cannot capture leaves the TTL of every table,
+// and so the stored logs, alone; one that starts applies its own.
+// Set OMNIEL_CLICKHOUSE and OMNIEL_CLICKHOUSE_HTTP to run; the start itself
+// also needs CAP_NET_RAW.
+func TestManagedTTLAppliesOnceStarted(t *testing.T) {
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	const token, db = "0123456789abcdef-token", "omniel_probe_ttl1"
+	ctx := context.Background()
+	query := func(q string) string {
+		t.Helper()
+		resp, err := http.Post(endpoint, "text/plain", strings.NewReader(q))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %s", q, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	query("DROP DATABASE IF EXISTS " + db)
+	t.Cleanup(func() { query("DROP DATABASE IF EXISTS " + db) })
+	tables := func(days int) string {
+		return query(fmt.Sprintf("SELECT count() FROM system.tables WHERE database = '%s' AND engine_full LIKE '%%toIntervalDay(%d)%%'", db, days))
+	}
+
+	m, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := m.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(m.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	defer srv.Close()
+	admin := http.NewServeMux()
+	m.RegisterAdmin(admin)
+	save := func(iface string, days int) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"yaml": fmt.Sprintf("capture: {interface: %s}\nclickhouse: {ttl_days: %d}", iface, days)})
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatal(rec.Body)
+		}
+	}
+	// The interfaces pass the check, but capture cannot open them.
+	origLookup := interfaceByName
+	t.Cleanup(func() { interfaceByName = origLookup })
+	interfaceByName = func(name string) (*net.Interface, error) {
+		return &net.Interface{Name: name, Flags: net.FlagUp}, nil
+	}
+
+	base := defaultConfig()
+	base.Capture.Interface, base.Capture.Cores, base.Capture.Promisc = "gone0", 1, false
+	base.PCAP.Dir, base.Auth.Dir, base.API.Listen = t.TempDir(), t.TempDir(), "127.0.0.1:0"
+	base.Files.Enabled, base.Files.Store, base.Files.Dir = true, true, t.TempDir()
+	base.Assets.Enabled = true
+	base.ClickHouse.Addr, base.ClickHouse.HTTP = []string{native}, endpoint
+	base.Manager = agent.Config{URL: srv.URL, Name: "ttl1", Token: token, CASHA256: m.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+
+	save("gone1", 365)
+	if err := run(ctx, base); err == nil || !strings.Contains(err.Error(), "capture gone1") {
+		t.Fatalf("err = %v, want a capture failure", err)
+	}
+	all := tables(365)
+	if all == "0" {
+		t.Fatal("no tables")
+	}
+	query("INSERT INTO " + db + ".conn (ts) SELECT now() - INTERVAL 60 DAY FROM numbers(50)")
+
+	// A shorter retention waits for a restart, then a newer version comes.
+	save("gone2", 30)
+	mgr, _, err := joinManager(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.agent.Applied(mgr.latest, []string{"capture.interface", "clickhouse.ttl_days"}, nil)
+	save("gone3", 365)
+	err = run(ctx, base)
+	for _, iface := range []string{"gone3", "gone2", "gone0"} {
+		if err == nil || !strings.Contains(err.Error(), "capture "+iface) {
+			t.Fatalf("err = %v, want a capture failure of %s", err, iface)
+		}
+	}
+	if got := tables(365); got != all {
+		t.Errorf("%s of %s tables kept their TTL", got, all)
+	}
+	query("OPTIMIZE TABLE " + db + ".conn FINAL")
+	if got := query("SELECT count() FROM " + db + ".conn"); got != "50" {
+		t.Errorf("%s of 50 rows left", got)
+	}
+
+	save("lo", 90)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(runCtx, base) }()
+	for deadline := time.Now().Add(30 * time.Second); tables(90) != all; time.Sleep(50 * time.Millisecond) {
+		select {
+		case err := <-done:
+			if errors.Is(err, syscall.EPERM) {
+				t.Skip("the start needs CAP_NET_RAW")
+			}
+			t.Fatalf("stopped: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the TTL of %s of %s tables follows ttl_days", tables(90), all)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

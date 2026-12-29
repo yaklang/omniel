@@ -157,7 +157,7 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	if !validSHA256(hash) {
 		return false, fmt.Errorf("files: invalid SHA-256 %q", hash)
 	}
-	if int64(len(content)) > v.maxBytes {
+	if int64(len(content)) > v.target { // maxBytes changes while Trim runs
 		return false, fmt.Errorf("files: %d bytes exceed the vault size", len(content))
 	}
 	if v.Has(hash) {
