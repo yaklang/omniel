@@ -157,22 +157,20 @@ func dhcp(m *msg) {
 	})
 }
 
-// INIT-REBOOT broadcasts omit the server identifier. A relay selects
-// the server by destination and may forward from a different interface.
+// A relay can forward the same INIT-REBOOT or REBINDING request to
+// multiple servers. Only the client's server identifier binds the ACK.
 func (m *msg) dhcpRequest(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
 	cfg := &m.c.cfg
 	server, relay := dhcpAddr(f["Server Identifier"]), dhcpAddr(f["Relay IP"])
 	if relay.IsValid() {
 		if m.sport != 67 || !slices.Contains(cfg.TrustedDHCPRelays, m.src) ||
 			!slices.Contains(cfg.TrustedDHCPRelays, relay) || m.dst == relay ||
-			(server.IsValid() && server != m.dst) {
+			!slices.Contains(cfg.TrustedDHCPServers, m.dst) || (server.IsValid() && server != m.dst) {
 			return dhcpLease{}, false
 		}
-		server = m.dst
 	} else if m.sport != 68 || m.src != netip.IPv4Unspecified() || m.dst != broadcast || ip.IsValid() {
 		return dhcpLease{}, false
-	}
-	if len(cfg.TrustedDHCPServers) == 0 || (server.IsValid() && !slices.Contains(cfg.TrustedDHCPServers, server)) {
+	} else if len(cfg.TrustedDHCPServers) == 0 || (server.IsValid() && !slices.Contains(cfg.TrustedDHCPServers, server)) {
 		return dhcpLease{}, false
 	}
 	if requested := dhcpAddr(f["Requested IP"]); requested.IsValid() {

@@ -112,7 +112,7 @@ func (c *Collector) dhcpTake(k dhcpKey, lease dhcpLease) (dhcpClient, bool) {
 	c.dhcpMu.Lock()
 	defer c.dhcpMu.Unlock()
 	v, ok := c.dhcp[k]
-	// INIT-REBOOT requests leave the choice of server open.
+	// INIT-REBOOT and REBINDING requests leave the choice of server open.
 	if !ok || v.lease.ip != lease.ip || v.lease.relay != lease.relay ||
 		(v.lease.server.IsValid() && v.lease.server != lease.server) {
 		return dhcpClient{}, false

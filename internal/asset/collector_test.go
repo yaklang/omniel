@@ -180,6 +180,18 @@ func TestDHCPAttribution(t *testing.T) {
 	routed := msg(3, 1, "198.51.100.1:67", none, none, "a")
 	routed.Destination, routed.Fields["Relay IP"], routed.Fields["Requested IP"] = server, "192.0.2.1", "192.0.2.5"
 	routed.Fields["Server Identifier"] = "192.0.2.254"
+	reboot := msg(3, 1, "198.51.100.1:67", none, none, "a")
+	reboot.Destination, reboot.Fields["Relay IP"], reboot.Fields["Requested IP"] = server, "192.0.2.1", "192.0.2.5"
+	rebootAck := msg(5, 1, server, none, "192.0.2.5", "")
+	rebootAck.Destination, rebootAck.Fields["Relay IP"] = "192.0.2.1:67", "192.0.2.1"
+	const backup = "192.0.2.252:67"
+	backupAck := *rebootAck
+	backupAck.Source = backup
+	forwardTo := func(req *shark.Event, dst string) *shark.Event {
+		forwarded := *req
+		forwarded.Destination = dst
+		return &forwarded
+	}
 	servers := []netip.Addr{netip.MustParseAddr("192.0.2.254"), netip.MustParseAddr("192.0.2.252")}
 	relays := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1")}
 	for name, tc := range map[string]struct {
@@ -217,6 +229,10 @@ func TestDHCPAttribution(t *testing.T) {
 		"relay to broadcast":   {[]*shark.Event{request, forwarded}, []string{"a"}, true},
 		"relay to client":      {[]*shark.Event{request, &unicast}, []string{"a"}, true},
 		"routed relay":         {[]*shark.Event{routed, relayAck}, []string{"a"}, true},
+		"relay init reboot":    {[]*shark.Event{reboot, forwardTo(reboot, backup), rebootAck}, []string{"a"}, true},
+		"relay rebinding":      {[]*shark.Event{relayRequest, forwardTo(relayRequest, backup), relayAck}, []string{"a"}, true},
+		"relay not selected":   {[]*shark.Event{routed, &backupAck}, nil, false},
+		"untrusted relay dst":  {[]*shark.Event{forwardTo(reboot, "192.0.2.253:67"), rebootAck}, nil, false},
 		"relay destination":    {[]*shark.Event{routed, ack}, nil, false},
 		"untrusted reboot":     {[]*shark.Event{noServer, otherServer}, nil, false},
 		"not selected":         {[]*shark.Event{request, msg(5, 1, "192.0.2.252:67", none, "192.0.2.5", "")}, nil, false},
