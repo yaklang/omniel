@@ -63,6 +63,7 @@ type managed struct {
 	base    Config // file and flags, before the managed overlay
 	run     Config // in effect: started with, plus hot changes
 	n       *node
+	eve     *detect.EveReader
 	started time.Time
 	prev    []capture.CoreStats
 	prevAt  time.Time
@@ -390,6 +391,10 @@ func (m *managed) Status(ctx context.Context) agent.Heartbeat {
 	n, now := m.n, time.Now()
 	host, _ := os.Hostname()
 	hb := agent.Heartbeat{Version: buildVersion(), Hostname: host, StartedAt: m.started, Interface: m.run.Capture.Interface}
+	if m.eve != nil {
+		until := m.eve.CaughtUp()
+		hb.AlertsUntil = &until
+	}
 	cur := n.engine.Stats()
 	dt := now.Sub(m.prevAt).Seconds()
 	var tot, last capture.CoreStats

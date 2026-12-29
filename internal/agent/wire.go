@@ -64,6 +64,9 @@ type Heartbeat struct {
 	Disk       Disk             `json:"disk"`
 	ClickHouse ClickHouseStatus `json:"clickhouse"`
 	Config     ConfigStatus     `json:"config"`
+
+	// Nil without an EVE reader, zero before it catches up.
+	AlertsUntil *time.Time `json:"alerts_until,omitempty"`
 }
 
 // CoreStats are one capture core's totals and rates since the previous heartbeat.

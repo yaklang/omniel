@@ -56,6 +56,12 @@ func (g *Engine) WriteEvent(_ int, e *shark.Event) error {
 				}
 			}
 		})
+	case "http2", "grpc":
+		g.requestHeaders(&m, e.Session)
+	case "http3":
+		for _, frame := range list(e.Session["HTTP3 Frames"]) {
+			g.requestHeaders(&m, frame)
+		}
 	case "http":
 		// Visit synchronously. Only the JSON evidence outlives the visit.
 		e.VisitFields(func(fields map[string]any) error {
@@ -215,7 +221,52 @@ func (m *match) http(x *index, f map[string]any) {
 	} else {
 		host, target = str(f["Host"]), str(f["Request URI"])
 	}
-	author := authority(host, "http")
+	m.request(x, "http", host, target)
+}
+
+func (g *Engine) requestHeaders(m *match, frame map[string]any) {
+	if frame["Header Kind"] != "request" {
+		return
+	}
+	var scheme, target string
+	headers := list(frame["Headers"])
+	for _, h := range headers {
+		switch h["Name"] {
+		case ":scheme":
+			scheme = strings.ToLower(str(h["Value"]))
+		case ":path":
+			target = str(h["Value"])
+		}
+	}
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, h := range headers {
+		if h["Name"] != ":authority" && h["Name"] != "host" {
+			continue
+		}
+		host := strings.TrimSpace(str(h["Value"]))
+		if key := authority(host, scheme); key != "" && !seen[key] {
+			seen[key] = true
+			hosts = append(hosts, host)
+		}
+	}
+	for _, f := range g.feeds {
+		if x := f.current.Load(); x != nil && (x.hasDomains || x.urls != nil) {
+			path := target
+			if !strings.HasPrefix(path, "/") {
+				// An absolute URL supplies its own authority. Match it once.
+				m.request(x, scheme, "", path)
+				path = ""
+			}
+			for _, host := range hosts {
+				m.request(x, scheme, host, path)
+			}
+		}
+	}
+}
+
+func (m *match) request(x *index, scheme, host, target string) {
+	author := authority(host, scheme)
 	if x.hasDomains && host != "" {
 		name, _, _ := strings.Cut(author, ":")
 		m.suffix(x, "host", host, name)
@@ -225,7 +276,7 @@ func (m *match) http(x *index, f map[string]any) {
 	}
 	var k urlKey
 	if target[0] == '/' {
-		k = urlKey{"http", author, target}
+		k = urlKey{scheme, author, target}
 	} else {
 		var ok bool
 		k, ok = absoluteURL(target)

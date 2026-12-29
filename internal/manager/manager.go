@@ -48,10 +48,11 @@ type Manager struct {
 
 // liveProbe is what the manager knows about a probe since its own start.
 type liveProbe struct {
-	lastSeen   time.Time
-	remoteAddr string
-	hb         *agent.Heartbeat
-	queue      chan *task
+	lastSeen    time.Time
+	remoteAddr  string
+	hb          *agent.Heartbeat
+	alertsUntil *time.Time
+	queue       chan *task
 }
 
 // New loads or creates the CA and the state in cfg.StateDir.
@@ -150,14 +151,19 @@ func (m *Manager) authProbe(w http.ResponseWriter, r *http.Request) (name, seria
 	ok = p.accepts(serial)
 	if ok {
 		renewed := len(p.Serials) > 1 && p.Serials[0] == serial
-		if renewed {
-			// The probe holds its renewed certificate: retire the old one.
-			p.Serials = p.Serials[:1]
-		}
 		if renewed || p.EnrollKey != "" {
+			prev := *p
+			if renewed {
+				// The probe holds its renewed certificate: retire the old one.
+				p.Serials = p.Serials[:1]
+			}
 			p.EnrollKey = "" // the probe holds a certificate: enrollment is over
 			if err := m.st.save(m.path); err != nil {
+				*p = prev
+				m.mu.Unlock()
 				slog.Error("saving state", "err", err)
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return "", "", "", false
 			}
 		}
 		active = p.Serials[0]
@@ -197,7 +203,11 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "wrong enrollment token")
 		return
 	}
-	if !agent.ValidName(req.Name) || req.Name == GlobalScope {
+	if req.Name == GlobalScope {
+		writeError(w, http.StatusBadRequest, `probe name "global" is reserved`)
+		return
+	}
+	if !agent.ValidName(req.Name) {
 		writeError(w, http.StatusBadRequest, "invalid probe name")
 		return
 	}
@@ -295,6 +305,8 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request, name s
 		// The probe (re)started and has created or migrated its tables.
 		m.fleet.refresh()
 	}
+	// Keep delivery progress out of the admin heartbeat view.
+	lp.alertsUntil, hb.AlertsUntil = hb.AlertsUntil, nil
 	lp.lastSeen, lp.remoteAddr, lp.hb = time.Now(), r.RemoteAddr, &hb
 	version := m.st.effective(name, m.fleet.database(name)).Version
 	revision := m.revision
@@ -320,6 +332,23 @@ func (m *Manager) liveLocked(name string) *liveProbe {
 
 func (m *Manager) online(lp *liveProbe) bool {
 	return lp != nil && lp.hb != nil && time.Since(lp.lastSeen) < m.cfg.OfflineAfter
+}
+
+// ProbeAlertsUntil keeps the last known EVE progress across missed heartbeats.
+// After a manager restart, preserve the replay position until the first report.
+func (m *Manager) ProbeAlertsUntil() map[string]time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	until := make(map[string]time.Time)
+	for name := range m.st.Probes {
+		lp := m.live[name]
+		if lp == nil || lp.hb == nil {
+			until[name] = time.Time{}
+		} else if lp.alertsUntil != nil {
+			until[name] = *lp.alertsUntil
+		}
+	}
+	return until
 }
 
 // PublishIndicators shares an immutable snapshot, never platform credentials.

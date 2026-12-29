@@ -146,33 +146,108 @@ func TestMaxHosts(t *testing.T) {
 
 func TestDHCPAttribution(t *testing.T) {
 	mac := []byte{0, 0, 0, 0, 0, 1}
-	const server = "10.0.0.254:67"
+	const server = "192.0.2.254:67"
 	msg := func(typ uint8, xid uint32, src, ciaddr, yiaddr, name string) *shark.Event {
-		return event("dhcp", "udp", src, "255.255.255.255:67", map[string]any{"Message Type": typ, "Xid": xid, "CHADDR": mac,
-			"Client IP": ciaddr, "Offered IP": yiaddr, "Hostname": []byte(name)}, nil, nil)
+		dst := "255.255.255.255:67"
+		fields := map[string]any{"Message Type": typ, "Xid": xid, "CHADDR": mac,
+			"Client IP": ciaddr, "Offered IP": yiaddr, "Hostname": []byte(name)}
+		switch {
+		case typ == 5:
+			dst = "255.255.255.255:68"
+		case src == "0.0.0.0:68":
+			fields["Requested IP"], fields["Server Identifier"] = "192.0.2.5", "192.0.2.254"
+		}
+		return event("dhcp", "udp", src, dst, fields, nil, nil)
 	}
 	const none = "0.0.0.0"
+	relayRequest := msg(3, 1, "192.0.2.1:67", "192.0.2.5", none, "a")
+	relayRequest.Destination, relayRequest.Fields["Relay IP"] = server, "192.0.2.1"
+	relayAck := msg(5, 1, server, "192.0.2.5", "192.0.2.5", "")
+	relayAck.Destination, relayAck.Fields["Relay IP"] = "192.0.2.1:67", "192.0.2.1"
+	request := msg(3, 1, "0.0.0.0:68", none, none, "a")
+	ack := msg(5, 1, server, none, "192.0.2.5", "b")
+	wrongAddress := msg(3, 1, "0.0.0.0:68", none, none, "b")
+	wrongAddress.Fields["Requested IP"] = "192.0.2.6"
+	noServer := msg(3, 1, "0.0.0.0:68", none, none, "a")
+	delete(noServer.Fields, "Server Identifier")
+	noAddress := msg(3, 1, "0.0.0.0:68", none, none, "b")
+	delete(noAddress.Fields, "Requested IP")
+	otherServer := msg(5, 1, "192.0.2.253:67", none, "192.0.2.5", "")
+	forwarded := msg(5, 1, "192.0.2.1:67", none, "192.0.2.5", "")
+	forwarded.Fields["Relay IP"], forwarded.Fields["Server Identifier"] = "192.0.2.1", "192.0.2.254"
+	unicast := *forwarded
+	unicast.Destination = "192.0.2.5:68"
+	routed := msg(3, 1, "198.51.100.1:67", none, none, "a")
+	routed.Destination, routed.Fields["Relay IP"], routed.Fields["Requested IP"] = server, "192.0.2.1", "192.0.2.5"
+	routed.Fields["Server Identifier"] = "192.0.2.254"
+	reboot := msg(3, 1, "198.51.100.1:67", none, none, "a")
+	reboot.Destination, reboot.Fields["Relay IP"], reboot.Fields["Requested IP"] = server, "192.0.2.1", "192.0.2.5"
+	rebootAck := msg(5, 1, server, none, "192.0.2.5", "")
+	rebootAck.Destination, rebootAck.Fields["Relay IP"] = "192.0.2.1:67", "192.0.2.1"
+	const backup = "192.0.2.252:67"
+	backupAck := *rebootAck
+	backupAck.Source = backup
+	forwardTo := func(req *shark.Event, dst string) *shark.Event {
+		forwarded := *req
+		forwarded.Destination = dst
+		return &forwarded
+	}
+	servers := []netip.Addr{netip.MustParseAddr("192.0.2.254"), netip.MustParseAddr("192.0.2.252")}
+	relays := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1")}
+	for name, tc := range map[string]struct {
+		cfg      Config
+		req, ack *shark.Event
+	}{
+		"broadcast":      {Config{}, request, ack},
+		"relay":          {Config{}, relayRequest, relayAck},
+		"server only":    {Config{TrustedDHCPServers: servers}, request, forwarded},
+		"relay only":     {Config{TrustedDHCPRelays: relays}, relayRequest, relayAck},
+		"unknown uplink": {Config{TrustedDHCPServers: servers, TrustedDHCPRelays: relays[:1]}, routed, relayAck},
+	} {
+		c := NewCollector(tc.cfg)
+		c.WriteEvent(0, tc.req)
+		c.WriteEvent(0, tc.ack)
+		if hosts, _ := drain(t, c); len(hosts) != 0 {
+			t.Errorf("%s: got hosts %v, pending %d", name, hosts, len(c.dhcp))
+		}
+	}
 	for name, tc := range map[string]struct {
 		events []*shark.Event
 		names  []string
 		mac    bool
 	}{
-		"lease": {[]*shark.Event{msg(3, 1, "0.0.0.0:68", none, none, "a"), msg(5, 1, server, none, "10.0.0.5", "")}, []string{"a"}, true},
-		"other transaction": {[]*shark.Event{msg(3, 1, "0.0.0.0:68", none, none, "a"), msg(3, 2, "0.0.0.0:68", none, none, "b"),
-			msg(5, 1, server, none, "10.0.0.5", "")}, []string{"a"}, true},
-		"renewal":         {[]*shark.Event{msg(3, 1, "10.0.0.5:68", "10.0.0.5", none, "a"), msg(5, 1, server, "10.0.0.5", "10.0.0.5", "")}, []string{"a"}, true},
-		"relayed renewal": {[]*shark.Event{msg(3, 1, "10.0.0.1:67", "10.0.0.5", none, "a"), msg(5, 1, server, "10.0.0.5", "10.0.0.5", "")}, []string{"a"}, true},
-		"inform":          {[]*shark.Event{msg(8, 1, "10.0.0.5:68", "10.0.0.5", none, "a"), msg(5, 1, server, "10.0.0.5", none, "")}, []string{"a"}, true},
-		"server options":  {[]*shark.Event{msg(5, 1, server, "10.0.0.5", "10.0.0.5", "b")}, nil, true},
-		"not a server":    {[]*shark.Event{msg(5, 1, "10.0.0.9:40000", "10.0.0.5", none, "b")}, nil, false},
-		"other sender":    {[]*shark.Event{msg(3, 1, "10.0.0.9:68", "10.0.0.5", none, "b")}, nil, false},
+		"lease":                {[]*shark.Event{msg(3, 1, "0.0.0.0:68", none, none, ""), ack}, nil, true},
+		"other transaction":    {[]*shark.Event{request, msg(3, 2, "0.0.0.0:68", none, none, "b"), ack}, []string{"a"}, true},
+		"renewal":              {[]*shark.Event{msg(3, 1, "192.0.2.5:68", "192.0.2.5", none, "a"), msg(5, 1, server, "192.0.2.5", "192.0.2.5", "")}, []string{"a"}, true},
+		"relayed renewal":      {[]*shark.Event{relayRequest, relayAck}, []string{"a"}, true},
+		"inform":               {[]*shark.Event{msg(8, 1, "192.0.2.5:68", "192.0.2.5", none, "a"), msg(5, 1, server, "192.0.2.5", none, "")}, []string{"a"}, true},
+		"server options":       {[]*shark.Event{request, ack}, []string{"a"}, true},
+		"no request":           {[]*shark.Event{ack}, nil, false},
+		"wrong address":        {[]*shark.Event{wrongAddress, ack}, nil, false},
+		"no requested address": {[]*shark.Event{noAddress, ack}, nil, false},
+		"init reboot":          {[]*shark.Event{noServer, ack}, []string{"a"}, true},
+		"relay to broadcast":   {[]*shark.Event{request, forwarded}, []string{"a"}, true},
+		"relay to client":      {[]*shark.Event{request, &unicast}, []string{"a"}, true},
+		"routed relay":         {[]*shark.Event{routed, relayAck}, []string{"a"}, true},
+		"relay init reboot":    {[]*shark.Event{reboot, forwardTo(reboot, backup), rebootAck}, []string{"a"}, true},
+		"relay rebinding":      {[]*shark.Event{relayRequest, forwardTo(relayRequest, backup), relayAck}, []string{"a"}, true},
+		"relay not selected":   {[]*shark.Event{routed, &backupAck}, nil, false},
+		"untrusted relay dst":  {[]*shark.Event{forwardTo(reboot, "192.0.2.253:67"), rebootAck}, nil, false},
+		"relay destination":    {[]*shark.Event{routed, ack}, nil, false},
+		"untrusted reboot":     {[]*shark.Event{noServer, otherServer}, nil, false},
+		"not selected":         {[]*shark.Event{request, msg(5, 1, "192.0.2.252:67", none, "192.0.2.5", "")}, nil, false},
+		"wrong server":         {[]*shark.Event{request, otherServer}, nil, false},
+		"matching reply later": {[]*shark.Event{request, otherServer, ack}, []string{"a"}, true},
+		"unrelated sender":     {[]*shark.Event{msg(3, 1, "192.0.2.9:68", none, none, "b"), ack}, nil, false},
+		"not a server":         {[]*shark.Event{request, msg(5, 1, "192.0.2.254:40000", "192.0.2.5", none, "b")}, nil, false},
+		"other sender":         {[]*shark.Event{msg(3, 1, "192.0.2.9:68", "192.0.2.5", none, "b")}, nil, false},
 	} {
-		c := NewCollector(Config{Cores: 2})
+		c := NewCollector(Config{Cores: 2, TrustedDHCPServers: servers, TrustedDHCPRelays: relays})
 		for i, e := range tc.events {
 			c.WriteEvent(i%2, e)
 		}
 		hosts, _ := drain(t, c)
-		h := hosts["10.0.0.5"]
+		h := hosts["192.0.2.5"]
 		if h == nil {
 			h = &Host{}
 		}
@@ -187,24 +262,32 @@ func TestDHCPAttribution(t *testing.T) {
 func TestDHCPPendingAcrossDrain(t *testing.T) {
 	mac := []byte{0, 0, 0, 0, 0, 1}
 	request := event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "Xid": uint32(1), "CHADDR": mac,
-		"Hostname": []byte("a")}, nil, nil)
-	ack := event("dhcp", "udp", "10.0.0.254:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac,
-		"Offered IP": "10.0.0.5"}, nil, nil)
-	c := NewCollector(Config{})
+		"Requested IP": "192.0.2.5", "Server Identifier": "192.0.2.254", "Hostname": []byte("a")}, nil, nil)
+	ack := event("dhcp", "udp", "192.0.2.254:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac,
+		"Offered IP": "192.0.2.5"}, nil, nil)
+	c := NewCollector(Config{TrustedDHCPServers: []netip.Addr{netip.MustParseAddr("192.0.2.254")}})
 	c.WriteEvent(0, request)
 	c.Drain()
 	c.Drain()
 	c.WriteEvent(0, ack)
 	hosts, _ := drain(t, c)
-	if h := hosts["10.0.0.5"]; h == nil || !slices.Equal(h.Hostnames, []string{"a"}) {
+	if h := hosts["192.0.2.5"]; h == nil || !slices.Equal(h.Hostnames, []string{"a"}) {
 		t.Fatalf("after a flush: %+v", h)
 	}
 
-	c.WriteEvent(0, request)
-	for k, v := range c.dhcp {
-		v.seen = v.seen.Add(-dhcpTTL - time.Second)
-		c.dhcp[k] = v
+	expire := func() {
+		c.WriteEvent(0, request)
+		for k, v := range c.dhcp {
+			v.seen = v.seen.Add(-dhcpTTL - time.Second)
+			c.dhcp[k] = v
+		}
 	}
+	expire()
+	c.WriteEvent(0, ack)
+	if hosts, _ := drain(t, c); len(hosts) != 0 {
+		t.Errorf("expired request created hosts: %v", hosts)
+	}
+	expire()
 	c.Drain()
 	if len(c.dhcp) != 0 {
 		t.Fatalf("%d expired requests kept", len(c.dhcp))
@@ -212,14 +295,14 @@ func TestDHCPPendingAcrossDrain(t *testing.T) {
 }
 
 func TestIdentity(t *testing.T) {
-	c := NewCollector(Config{Cores: 2})
+	c := NewCollector(Config{Cores: 2, TrustedDHCPServers: []netip.Addr{netip.MustParseAddr("192.0.2.16")}})
 	mac := []byte{0x00, 0x51, 0x8a, 0x93, 0xd2, 0xf6}
 	events := []*shark.Event{
 		// DHCP: the request names the client, the ACK on another core gives its address.
-		event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "CHADDR": mac, "Client IP": "0.0.0.0",
-			"Requested IP": "172.16.1.141", "Hostname": []byte("DESKTOP-HSJD5R8"), "Vendor Class": []byte("MSFT 5.0")}, nil, nil),
-		event("dhcp", "udp", "172.16.1.16:67", "172.16.1.141:68", map[string]any{"Message Type": uint8(5), "CHADDR": mac, "Client IP": "0.0.0.0",
-			"Offered IP": "172.16.1.141"}, nil, nil),
+		event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "Xid": uint32(1), "CHADDR": mac, "Client IP": "0.0.0.0",
+			"Requested IP": "192.0.2.141", "Server Identifier": "192.0.2.16", "Hostname": []byte("DESKTOP-HSJD5R8"), "Vendor Class": []byte("MSFT 5.0")}, nil, nil),
+		event("dhcp", "udp", "192.0.2.16:67", "192.0.2.141:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac, "Client IP": "0.0.0.0",
+			"Offered IP": "192.0.2.141"}, nil, nil),
 		// NBNS registration; the group name is skipped.
 		event("nbns", "udp", "172.16.1.38:137", "172.16.1.255:137", map[string]any{"Additional": []map[string]any{
 			{"Name": "JEREMIAHS-MBP", "Suffix": uint8(0), "Addresses": []any{map[string]any{"Address": "172.16.1.38", "Flags": uint16(0x6000)}}},
@@ -228,7 +311,7 @@ func TestIdentity(t *testing.T) {
 		// mDNS: an A/AAAA record for the sender's address, PTR for its reverse name.
 		event("mdns", "udp", "[fe80::dc7b:3b48:16ba:e914]:5353", "[ff02::fb]:5353", map[string]any{"Response": true, "Answers": []any{
 			map[string]any{"Type": uint16(28), "Name": "DESKTOP-HSJD5R8.local", "Address": "fe80::dc7b:3b48:16ba:e914"},
-			map[string]any{"Type": uint16(1), "Name": "DESKTOP-HSJD5R8.local", "Address": "172.16.1.141"},
+			map[string]any{"Type": uint16(1), "Name": "DESKTOP-HSJD5R8.local", "Address": "192.0.2.141"},
 		}}, nil, nil),
 		event("mdns", "udp", "172.16.1.35:5353", "224.0.0.251:5353", map[string]any{"Response": true, "Answers": []any{
 			map[string]any{"Type": uint16(12), "Name": "35.1.16.172.in-addr.arpa", "Target": "Maurices-iPhone.local"},
@@ -263,7 +346,7 @@ func TestIdentity(t *testing.T) {
 	}
 	hosts, svcs := drain(t, c)
 	want := map[string]struct{ names, macs, hints, ics []string }{
-		"172.16.1.141":              {names: []string{"DESKTOP-HSJD5R8"}, macs: []string{"00:51:8a:93:d2:f6"}, hints: []string{"dhcp vendor: MSFT 5.0"}},
+		"192.0.2.141":               {names: []string{"DESKTOP-HSJD5R8"}, macs: []string{"00:51:8a:93:d2:f6"}, hints: []string{"dhcp vendor: MSFT 5.0"}},
 		"fe80::dc7b:3b48:16ba:e914": {names: []string{"DESKTOP-HSJD5R8"}},
 		"172.16.1.38":               {names: []string{"JEREMIAHS-MBP"}},
 		"172.16.1.35":               {names: []string{"Maurices-iPhone"}, hints: []string{"mdns model: D17AP"}},
@@ -393,5 +476,22 @@ func TestTrackedLeavesOutBroadcast(t *testing.T) {
 		if got := c.tracked(netip.MustParseAddr(ip)); got != want {
 			t.Errorf("%s: %v, want %v", ip, got, want)
 		}
+	}
+}
+
+func TestKerberosMachineNameFromRequestOnly(t *testing.T) {
+	c := NewCollector(Config{})
+	for _, kind := range []string{"AS-REP", "TGS-REP", "KRB-ERROR"} {
+		c.WriteEvent(0, event("kerberos", "udp", "192.0.2.1:88", "192.0.2.2:50000", nil, nil,
+			map[string]any{"Semantic Summary": map[string]any{"Message Name": kind, "Client Principal": "workstation$"}}))
+	}
+	if hosts, _ := drain(t, c); len(hosts) != 0 {
+		t.Errorf("unexpected hosts from replies: %v", hosts)
+	}
+	c.WriteEvent(0, event("kerberos", "udp", "192.0.2.2:50000", "192.0.2.1:88", nil, nil,
+		map[string]any{"Semantic Summary": map[string]any{"Message Name": "AS-REQ", "Client Principal": "workstation$"}}))
+	hosts, _ := drain(t, c)
+	if h := hosts["192.0.2.2"]; h == nil || !slices.Equal(h.Hostnames, []string{"workstation"}) {
+		t.Fatalf("request sender: %+v", h)
 	}
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useClipboard } from '../useClipboard';
 import { buildPCAPUrl, fetchFlowDetail } from '../api';
 import { IconArrowLeft, IconCheck, IconCopy, IconDownload } from '../components/Icons';
 import { ProtocolTree } from '../components/ProtocolTree';
@@ -25,7 +26,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const { copy, result } = useClipboard();
 
   useEffect(() => {
     const ac = new AbortController();
@@ -39,12 +40,6 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
       .finally(() => setLoading(false));
     return () => ac.abort();
   }, [communityId, probe]);
-
-  const handleCopyCid = () => {
-    navigator.clipboard?.writeText(communityId);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
 
   if (loading) {
     return <div className="empty-inline">正在加载会话详情…</div>;
@@ -65,6 +60,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
   }
 
   const { flow, protocols, protocols_total: protocolsTotal, alerts } = detail;
+  const feedback = result?.text === communityId ? result : null;
   const c2sPct = flow.total_bytes > 0 ? (flow.bytes_c2s / flow.total_bytes) * 100 : 50;
   const flagsC2S = formatTCPFlags(flow.tcp_flags_c2s);
   const flagsS2C = formatTCPFlags(flow.tcp_flags_s2c);
@@ -83,9 +79,9 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
           </div>
         </div>
         <div className="head-actions">
-          <button type="button" className="btn" onClick={handleCopyCid}>
-            {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-            <span>{copied ? '已复制 Community ID' : '复制 Community ID'}</span>
+          <button type="button" className="btn" onClick={() => copy(communityId)}>
+            {feedback?.ok ? <IconCheck size={14} /> : <IconCopy size={14} />}
+            <span>{feedback?.ok ? '已复制 Community ID' : feedback ? '复制失败' : '复制 Community ID'}</span>
           </button>
           <a
             href={buildPCAPUrl(flow.community_id, flow.first_seen_ns, flow.last_seen_ns, flow.vlan ?? 0, flow.probe)}

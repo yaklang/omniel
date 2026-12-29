@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -90,38 +91,54 @@ func arp(m *msg) {
 	})
 }
 
-// DHCP names a client by the address it sends from, or by the address the
-// server acknowledges. Client messages from elsewhere (no address yet, or
-// relayed) leave their name, vendor class, FQDN and parameter request list
-// pending under their MAC and transaction for the ACK, which may arrive on
-// another core. An ACK's own options are the server's and do not describe
-// the client. The request list is the client's DHCP fingerprint.
+// Learn directly from a client's own address. Otherwise keep its options
+// until the selected server acknowledges the same lease, possibly on another core.
 func dhcp(m *msg) {
 	m.fields(func(f map[string]any) {
 		typ, _ := num(f["Message Type"])
 		chaddr, _ := f["CHADDR"].([]byte)
-		if len(chaddr) != 6 {
+		if len(chaddr) != 6 || m.e.Transport != "udp" {
 			return
 		}
-		xid, _ := num(f["Xid"])
+		xid, hasXID := num(f["Xid"])
 		key := dhcpKey{[6]byte(chaddr), uint32(xid)}
-		client := dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
-			fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
 		ip := dhcpAddr(f["Client IP"])
+		var client dhcpClient
 		switch typ {
 		case 1, 3, 4, 7, 8: // DISCOVER, REQUEST, DECLINE, RELEASE, INFORM
-			if !ip.IsValid() || ip != m.src.Unmap() {
-				m.c.dhcpPending(key, client)
+			if m.dport != 67 {
 				return
 			}
+			client = dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
+				fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
+			if m.sport == 68 && ip.IsValid() && ip == m.src {
+				break
+			}
+			if typ == 3 && hasXID {
+				if lease, ok := m.dhcpRequest(f, ip); ok {
+					client.lease = lease
+					m.c.dhcpPending(key, client)
+				}
+			}
+			return
 		case 5: // ACK
-			if m.sport != 67 {
+			if m.sport != 67 || !hasXID {
 				return
 			}
-			if !ip.IsValid() {
-				ip = dhcpAddr(f["Offered IP"])
+			if offered := dhcpAddr(f["Offered IP"]); offered.IsValid() {
+				if ip.IsValid() && ip != offered {
+					return
+				}
+				ip = offered
 			}
-			client = m.c.dhcpTake(key)
+			lease, ok := m.dhcpAck(f, ip)
+			if !ok {
+				return
+			}
+			client, ok = m.c.dhcpTake(key, lease)
+			if !ok {
+				return
+			}
 		default:
 			return
 		}
@@ -138,6 +155,59 @@ func dhcp(m *msg) {
 			h.OSHints = add(h.OSHints, "dhcp vendor: "+client.vendor)
 		}
 	})
+}
+
+// A relay can forward the same INIT-REBOOT or REBINDING request to
+// multiple servers. Only the client's server identifier binds the ACK.
+func (m *msg) dhcpRequest(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
+	cfg := &m.c.cfg
+	server, relay := dhcpAddr(f["Server Identifier"]), dhcpAddr(f["Relay IP"])
+	if relay.IsValid() {
+		if m.sport != 67 || !slices.Contains(cfg.TrustedDHCPRelays, m.src) ||
+			!slices.Contains(cfg.TrustedDHCPRelays, relay) || m.dst == relay ||
+			!slices.Contains(cfg.TrustedDHCPServers, m.dst) || (server.IsValid() && server != m.dst) {
+			return dhcpLease{}, false
+		}
+	} else if m.sport != 68 || m.src != netip.IPv4Unspecified() || m.dst != broadcast || ip.IsValid() {
+		return dhcpLease{}, false
+	} else if len(cfg.TrustedDHCPServers) == 0 || (server.IsValid() && !slices.Contains(cfg.TrustedDHCPServers, server)) {
+		return dhcpLease{}, false
+	}
+	if requested := dhcpAddr(f["Requested IP"]); requested.IsValid() {
+		if ip.IsValid() && ip != requested {
+			return dhcpLease{}, false
+		}
+		ip = requested
+	}
+	return dhcpLease{ip, server, relay}, ip.IsGlobalUnicast()
+}
+
+func (m *msg) dhcpAck(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
+	cfg := &m.c.cfg
+	server, relay := dhcpAddr(f["Server Identifier"]), dhcpAddr(f["Relay IP"])
+	if relay.IsValid() && !slices.Contains(cfg.TrustedDHCPRelays, relay) {
+		return dhcpLease{}, false
+	}
+	switch m.dport {
+	case 67: // Server to relay.
+		if !relay.IsValid() || m.dst != relay {
+			return dhcpLease{}, false
+		}
+	case 68: // On the client link, the original broadcast had no relay.
+		if m.dst != ip && m.dst != broadcast {
+			return dhcpLease{}, false
+		}
+		if relay.IsValid() && m.src == relay {
+			return dhcpLease{ip: ip, server: server}, slices.Contains(cfg.TrustedDHCPServers, server)
+		}
+		relay = netip.Addr{}
+	default:
+		return dhcpLease{}, false
+	}
+	if server.IsValid() && server != m.src {
+		return dhcpLease{}, false
+	}
+	return dhcpLease{ip, m.src, relay}, slices.Contains(cfg.TrustedDHCPServers, m.src)
 }
 
 func dhcpAddr(v any) netip.Addr {
@@ -238,21 +308,19 @@ func (m *msg) name(ip netip.Addr, name string) {
 	}
 }
 
-// Kerberos machine accounts (NAME$) name the client: the sender of a
-// request, the receiver of a reply.
+// Only a Kerberos request names its sender through a machine account (NAME$).
 func kerberos(m *msg) {
 	meta, _ := m.e.Metadata.(map[string]any)
 	s, _ := meta["Semantic Summary"].(map[string]any)
-	principal, _ := strings.CutSuffix(str(s["Client Principal"]), "$")
-	if principal == str(s["Client Principal"]) || strings.Contains(principal, "/") {
+	if !strings.HasSuffix(str(s["Message Name"]), "-REQ") {
+		return
+	}
+	principal, ok := strings.CutSuffix(str(s["Client Principal"]), "$")
+	if !ok || strings.Contains(principal, "/") {
 		return
 	}
 	principal, _, _ = strings.Cut(principal, "@")
-	ip := m.dst
-	if strings.HasSuffix(str(s["Message Name"]), "-REQ") {
-		ip = m.src
-	}
-	m.name(ip, principal)
+	m.name(m.src, principal)
 }
 
 // SMB carries NTLMSSP; SMB1 session setups carry the sender's native OS.

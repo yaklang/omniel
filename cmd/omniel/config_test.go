@@ -264,3 +264,46 @@ func TestCaptureErrorHint(t *testing.T) {
 		}
 	}
 }
+
+func TestLongVLANBPFConfig(t *testing.T) {
+	buildExpr := func(n int) string {
+		addrs := make([]string, n)
+		for i := 0; i < n; i++ {
+			addrs[i] = fmt.Sprintf("10.%d.%d.%d", i%17, i/127, 1+i%127)
+		}
+		return "(ip host " + strings.Join(addrs, " or ") + ")"
+	}
+	base := defaultConfig()
+	base.Capture.Interface = "lo"
+	for _, expr := range []string{
+		"vlan 10 and " + buildExpr(600),
+		buildExpr(600) + " or (vlan 10 and udp port 53)",
+	} {
+		if _, err := overlay(base, agent.ManagedConfig{YAML: fmt.Sprintf("capture:\n  bpf: %q\n", expr)}); err != nil {
+			t.Errorf("600-host VLAN YAML rejected: %v", err)
+		}
+	}
+	if _, err := overlay(base, agent.ManagedConfig{YAML: fmt.Sprintf("capture:\n  bpf: %q\n", "vlan 10 and "+buildExpr(1500))}); err == nil || !strings.Contains(err.Error(), "capture.bpf:") {
+		t.Fatalf("1500-host VLAN YAML: got %v, want capture.bpf limit error", err)
+	}
+}
+
+func TestDHCPTrustConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, tc := range []struct {
+		server, relay string
+		valid         bool
+	}{
+		{"192.0.2.254", "192.0.2.1", true},
+		{"::1", "192.0.2.1", false},
+		{"192.0.2.254", "0.0.0.0", false},
+	} {
+		data := fmt.Sprintf("assets:\n  trusted_dhcp_servers: [%s]\n  trusted_dhcp_relays: [%s]\n", tc.server, tc.relay)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseArgs([]string{"-i", "eth1", "-config", path}); (err == nil) != tc.valid {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

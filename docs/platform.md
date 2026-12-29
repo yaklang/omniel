@@ -44,10 +44,18 @@ connections to settle. It rereads a 15-minute overlap, including the first
 run. An interrupted scan resumes at its first unfinished range, oldest first.
 The console shows the delay when delivery falls more than five minutes behind.
 After seven days the worker skips expired alerts and reports the gap.
+
+Updated probes include their Suricata reader progress in heartbeats. The
+manager keeps reporting current alerts while a probe is behind or offline.
+When its reader advances, the manager also checks the gap since the last
+reported position. This replay survives manager restarts and uses the same
+seven-day limit and deduplication bounds. Probes without reader progress
+retain the normal 15-minute overlap.
+
 Both deduplication maps use a 100,000-key limit. When the limit is reached,
 the worker drops the oldest complete timestamps together and moves the start
 of future replays past them. Late inserts before this boundary or outside
-the overlap can be missed. A burst at a single timestamp stays together
+the replay window can be missed. A burst at a single timestamp stays together
 until all of its pages have been processed.
 The worker saves the exact outstanding batch before posting and retries it unchanged
 after an outage. The platform deduplicates ambiguous acknowledgements. A

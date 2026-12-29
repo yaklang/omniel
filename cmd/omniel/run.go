@@ -354,6 +354,7 @@ func (n *node) serve(ctx context.Context) error {
 			n.applyTTL(ctx)
 		}()
 		n.mgr.n = n
+		n.mgr.eve = eve
 		bg.Add(1)
 		go func() {
 			defer bg.Done()

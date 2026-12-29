@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gopacket/gopacket/layers"
-	"golang.org/x/sys/unix"
 )
 
 // DefaultFanoutID is the PACKET_FANOUT group ID omniel uses unless
@@ -41,9 +40,9 @@ type Config struct {
 
 // Engine is a live AF_PACKET capture with one ring and one analyzer per core.
 type Engine struct {
+	iface   string
 	rings   []*ring
 	workers []*Worker
-	filter  []unix.SockFilter // in effect on every ring
 }
 
 // Open creates every ring and analyzer. The rings accept no frame until all
@@ -60,11 +59,11 @@ func Open(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	filter, err := compileBPF(link, cfg.BPF)
+	filter, err := compileBPFForInterface(cfg.Interface, link, cfg.BPF, true)
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{filter: filter}
+	e := &Engine{iface: cfg.Interface}
 	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc}
 	for core := 0; core < cfg.Cores; core++ {
 		w, err := NewWorker(core, cfg.Options)
@@ -86,6 +85,7 @@ func Open(cfg Config) (*Engine, error) {
 			return nil, fmt.Errorf("core %d: BPF filter: %w", core, err)
 		}
 	}
+	e.warnUserSpaceFilter()
 	return e, nil
 }
 

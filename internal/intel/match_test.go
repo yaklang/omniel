@@ -248,3 +248,36 @@ func TestPlatformFeedSwap(t *testing.T) {
 	}
 	check()
 }
+
+func TestHTTP3RequestHeaders(t *testing.T) {
+	g, r := engine(t, "domain", "omniel.test", "url", "https://omniel.test/a%2Fb")
+	headers := []map[string]any{
+		{"Name": ":scheme", "Value": "https"},
+		{"Name": ":authority", "Value": "omniel.test:443"},
+		{"Name": ":path", "Value": "/a%2Fb"},
+	}
+	g.WriteEvent(0, &shark.Event{Protocol: "http3", Status: "decoded", Session: map[string]any{
+		"HTTP3 Frames": []map[string]any{
+			{"Header Kind": "response", "Headers": headers},
+			{"Header Kind": "request", "Headers": headers},
+			{"Header Kind": "trailers", "Headers": headers},
+		},
+	}})
+	r.check(t, "host", "url")
+}
+
+func TestHTTP2RequestHosts(t *testing.T) {
+	g, r := engine(t, "domain", "one.test", "domain", "two.test", "url", "https://two.test/p")
+	g.WriteEvent(0, &shark.Event{Protocol: "http2", Status: "decoded", Session: map[string]any{
+		"Header Kind": "request",
+		"Headers": []map[string]any{
+			{"Name": ":authority", "Value": "one.test"},
+			{"Name": ":scheme", "Value": "https"},
+			{"Name": ":path", "Value": "/p"},
+			{"Name": "host", "Value": "two.test"},
+			{"Name": "host", "Value": "ONE.test:443"},
+			{"Name": "host", "Value": ""},
+		},
+	}})
+	r.check(t, "host", "host", "url")
+}

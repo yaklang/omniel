@@ -415,3 +415,45 @@ func TestFailedRenewalKeepsCertificate(t *testing.T) {
 		t.Fatalf("renewal after the state is writable again = %d %s", rec.Code, rec.Body)
 	}
 }
+
+func TestFailedRetireSaveKeepsStateConsistent(t *testing.T) {
+	m, _, _ := startManager(t)
+	csr := newCSR(t, "p1")
+	first := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+	if rec := probeDo(t, m, first, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+		t.Fatalf("initial heartbeat = %d", rec.Code)
+	}
+	second := issuedCert(t, probeDo(t, m, first, agent.PathRenew, agent.RenewRequest{CSR: csr}))
+
+	path := m.path
+	m.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	if rec := probeDo(t, m, second, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 500 {
+		t.Fatalf("heartbeat with unwritable state = %d %s, want 500", rec.Code, rec.Body)
+	}
+	wantBoth := []string{serialString(second), serialString(first)}
+	if got := m.st.Probes["p1"].Serials; !slices.Equal(got, wantBoth) {
+		t.Fatalf("in-memory serials after failed save = %v, want %v", got, wantBoth)
+	}
+
+	// Once state.json is writable again, the next request retires the old
+	// certificate both in memory and on disk.
+	m.path = path
+	if rec := probeDo(t, m, second, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+		t.Fatalf("heartbeat after state is writable = %d %s", rec.Code, rec.Body)
+	}
+	st, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCurrent := []string{serialString(second)}
+	if got := st.Probes["p1"].Serials; !slices.Equal(got, wantCurrent) {
+		t.Fatalf("persisted serials after recovery = %v, want %v", got, wantCurrent)
+	}
+	restarted, err := New(m.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := probeDo(t, restarted, first, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 403 {
+		t.Fatalf("retired certificate after restart = %d, want 403", rec.Code)
+	}
+}

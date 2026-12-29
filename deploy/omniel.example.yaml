@@ -29,7 +29,8 @@ capture:
   tcp_idle_timeout: 30s        # TCP flow closed after this much silence
   other_idle_timeout: 1m
   # tcpdump filter applied in the kernel to every core's socket; empty
-  # captures everything. Frames are seen with offloaded VLAN tags stripped.
+  # captures everything. vlan matches offloaded and inline tags; a vlan
+  # filter too long for the kernel runs in user space, with a warning.
   # Can be changed by omniel-manager without a restart.
   bpf: ""
 
@@ -171,8 +172,8 @@ auth:
 # stays local.
 # manager:
 #   url: https://manager.example.com:8443
-#   # 1-32 of [a-z0-9_]. Default: host name; one over 32 characters is cut
-#   # and ends in a hash of the full name.
+#   # 1-32 of [a-z0-9_], except the reserved name "global". Default: host
+#   # name; one over 32 characters is cut and ends in a hash of the full name.
 #   name: sensor_a
 #   # Needed only for the first start, which enrolls: the token, or
 #   # OMNIEL_ENROLL_TOKEN, and the CA fingerprint omniel-manager prints.
@@ -191,6 +192,11 @@ assets:
   # unicast address, internet hosts included. Listing the real subnets
   # (e.g. 192.168.1.0/24) also leaves out their directed broadcast address.
   networks: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10]
+  # To learn identities from DHCP leases, list the servers and any relay
+  # interfaces seen on this link. By default only clients identifying
+  # their own source address supply DHCP identity information.
+  # trusted_dhcp_servers: [192.0.2.254]
+  # trusted_dhcp_relays: [192.0.2.1, 198.51.100.1]
   flush_interval: 10s          # how often collected changes are written
   max_hosts_per_core: 65536    # hosts and services each core buffers between flushes
 

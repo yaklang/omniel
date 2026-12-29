@@ -62,6 +62,9 @@ type Config struct {
 	// Networks limits the inventory to these prefixes; empty means every
 	// unicast address. The broadcast address of an IPv4 prefix is left out.
 	Networks []netip.Prefix
+	// Only configured DHCP peers may confirm leases for other addresses.
+	TrustedDHCPServers []netip.Addr
+	TrustedDHCPRelays  []netip.Addr
 	// MaxHosts bounds hosts and services each core buffers between drains
 	// [65536]; updates for further keys are dropped and counted.
 	MaxHosts int
@@ -85,15 +88,17 @@ type dhcpKey struct {
 // dhcpTTL is how long a client's message waits for the server's ACK.
 const dhcpTTL = 30 * time.Second
 
+type dhcpLease struct {
+	ip, server, relay netip.Addr
+}
+
 type dhcpClient struct {
+	lease                   dhcpLease
 	name, vendor, fqdn, prl string
 	seen                    time.Time
 }
 
 func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
-	if v == (dhcpClient{}) {
-		return
-	}
 	v.name, v.vendor, v.fqdn, v.prl = strings.Clone(v.name), strings.Clone(v.vendor), strings.Clone(v.fqdn), strings.Clone(v.prl)
 	v.seen = time.Now()
 	c.dhcpMu.Lock()
@@ -103,12 +108,17 @@ func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
 	c.dhcpMu.Unlock()
 }
 
-func (c *Collector) dhcpTake(k dhcpKey) dhcpClient {
+func (c *Collector) dhcpTake(k dhcpKey, lease dhcpLease) (dhcpClient, bool) {
 	c.dhcpMu.Lock()
 	defer c.dhcpMu.Unlock()
-	v := c.dhcp[k]
+	v, ok := c.dhcp[k]
+	// INIT-REBOOT and REBINDING requests leave the choice of server open.
+	if !ok || v.lease.ip != lease.ip || v.lease.relay != lease.relay ||
+		(v.lease.server.IsValid() && v.lease.server != lease.server) {
+		return dhcpClient{}, false
+	}
 	delete(c.dhcp, k)
-	return v
+	return v, time.Since(v.seen) <= dhcpTTL
 }
 
 type shard struct {

@@ -57,6 +57,8 @@ type Service struct {
 	// AlertsUntil, if set before Run, returns the time up to which alerts are
 	// in the store. Later ones are reported once it has moved on.
 	AlertsUntil func() time.Time
+	// ProbeAlertsUntil reports each fleet reader's progress independently.
+	ProbeAlertsUntil func() map[string]time.Time
 
 	dir, version    string
 	tls, fleet      bool
