@@ -305,6 +305,7 @@ func (n *node) serve(ctx context.Context) error {
 	}()
 	if n.mgr != nil {
 		n.mgr.n = n
+		n.mgr.eve = eve
 		bg.Add(1)
 		go func() {
 			defer bg.Done()

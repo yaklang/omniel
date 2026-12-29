@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useClipboard } from '../useClipboard';
 import { buildPCAPUrl, fetchFlows } from '../api';
 import { IconCheck, IconCopy, IconDownload, IconSearch } from '../components/Icons';
 import {
@@ -42,7 +43,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
   const [loading, setLoading] = useState(true);
   const [reloads, setReloads] = useState(0);
   const [err, setErr] = useState<string | null>(null);
-  const [copiedCid, setCopiedCid] = useState<string | null>(null);
+  const { copy, result } = useClipboard();
 
   useEffect(() => {
     setProtocol(initialProtocol);
@@ -104,13 +105,6 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
     setTimeRangeMs(0);
     setSort('last_seen');
     setPage(1);
-  };
-
-  const copyCID = (e: React.MouseEvent, cid: string) => {
-    e.stopPropagation();
-    navigator.clipboard?.writeText(cid);
-    setCopiedCid(cid);
-    setTimeout(() => setCopiedCid(null), 1500);
   };
 
   const protocolOptions = PROTOCOLS.includes(initialProtocol) ? PROTOCOLS : [...PROTOCOLS, initialProtocol];
@@ -289,10 +283,13 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
                           type="button"
                           className="cid-chip"
                           title={fl.community_id}
-                          onClick={(e) => copyCID(e, fl.community_id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            copy(fl.community_id);
+                          }}
                         >
-                          <span>{shortCID(fl.community_id)}</span>
-                          {copiedCid === fl.community_id ? (
+                          <span>{result?.text === fl.community_id && !result.ok ? '复制失败' : shortCID(fl.community_id)}</span>
+                          {result?.text === fl.community_id && result.ok ? (
                             <IconCheck size={12} />
                           ) : (
                             <IconCopy size={12} />

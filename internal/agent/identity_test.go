@@ -72,3 +72,29 @@ func TestNameFromHost(t *testing.T) {
 		t.Errorf("two long host names share the probe name %q", a)
 	}
 }
+
+func TestValidNameRejectsGlobal(t *testing.T) {
+	if ValidName("global") {
+		t.Fatal(`ValidName("global") = true, want false`)
+	}
+	for _, host := range []string{"global", "GLOBAL", "global.example.com"} {
+		if got := nameFromHost(host); ValidName(got) {
+			t.Errorf("ValidName(nameFromHost(%q)) = true (%q), want false", host, got)
+		}
+	}
+	for _, ok := range []string{"global_1", "my_global"} {
+		if !ValidName(ok) {
+			t.Errorf("ValidName(%q) = false, want true", ok)
+		}
+	}
+	_, err := New(Config{
+		URL:      "https://127.0.0.1:8443",
+		Name:     "global",
+		Token:    strings.Repeat("t", 16),
+		CASHA256: strings.Repeat("0", 64),
+		StateDir: t.TempDir(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("New(name=global) err = %v, want reserved-name error", err)
+	}
+}
