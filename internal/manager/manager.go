@@ -219,8 +219,22 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request, name string) {
+	serial := serialString(r.TLS.VerifiedChains[0][0])
+	m.mu.Lock()
+	p := m.st.Probes[name]
+	if !p.accepts(serial) {
+		m.mu.Unlock()
+		writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
+		return
+	}
+	before := p.Serials[0]
+	m.mu.Unlock()
+
 	var req agent.RenewRequest
 	if !readJSON(w, r, &req) {
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	cert, err := m.ca.signProbe(req.CSR, name)
@@ -230,9 +244,16 @@ func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request, name strin
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, serial := m.st.Probes[name], serialString(r.TLS.VerifiedChains[0][0])
+	if r.Context().Err() != nil {
+		return
+	}
+	p = m.st.Probes[name]
 	if !p.accepts(serial) { // deleted or replaced while the request was in flight
 		writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
+		return
+	}
+	if p.Serials[0] != before { // a concurrent renewal already updated the active serial
+		writeError(w, http.StatusConflict, "certificate renewal superseded by a concurrent request")
 		return
 	}
 	prev := *p

@@ -11,11 +11,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -182,6 +184,150 @@ func TestRenewalReplacesCertificate(t *testing.T) {
 	third := issued(renew(second))
 	beat("the third", third, 200)
 	beat("the second", second, 403)
+}
+
+func TestConcurrentRenewalDoesNotDiscardIssuedCertificate(t *testing.T) {
+	t.Run("overlapped_read", func(t *testing.T) {
+		m, _, _ := startManager(t)
+		csr := newCSR(t, "p1")
+		body, err := json.Marshal(agent.RenewRequest{CSR: csr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+		if rec := probeDo(t, m, current, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+			t.Fatalf("initial heartbeat = %d", rec.Code)
+		}
+		h := m.AgentHandler()
+
+		for i := range 30 {
+			pr, pw := io.Pipe()
+			reqA := httptest.NewRequest(http.MethodPost, agent.PathRenew, pr)
+			reqA.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{current}}}
+			recA := httptest.NewRecorder()
+			doneA := make(chan struct{})
+			go func() {
+				h.ServeHTTP(recA, reqA)
+				close(doneA)
+			}()
+			// Unblocks once request A has entered readJSON.
+			if _, err := pw.Write(body[:1]); err != nil {
+				t.Fatalf("iter %d: write prefix: %v", i, err)
+			}
+
+			recB := probeDo(t, m, current, agent.PathRenew, agent.RenewRequest{CSR: csr})
+			if recB.Code != http.StatusOK {
+				t.Fatalf("iter %d: second renewal = %d %s", i, recB.Code, recB.Body)
+			}
+			certB := issuedCert(t, recB)
+
+			if _, err := pw.Write(body[1:]); err != nil {
+				t.Fatalf("iter %d: write rest: %v", i, err)
+			}
+			pw.Close()
+			<-doneA
+
+			if recA.Code != http.StatusConflict {
+				t.Fatalf("iter %d: overlapped renewal = %d %s, want %d", i, recA.Code, recA.Body, http.StatusConflict)
+			}
+			if rec := probeDo(t, m, certB, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != http.StatusOK {
+				t.Fatalf("iter %d: heartbeat with issued cert = %d %s, want 200", i, rec.Code, rec.Body)
+			}
+			current = certB
+		}
+	})
+
+	t.Run("canceled_request", func(t *testing.T) {
+		m, _, _ := startManager(t)
+		csr := newCSR(t, "p1")
+		body, err := json.Marshal(agent.RenewRequest{CSR: csr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+		if rec := probeDo(t, m, first, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+			t.Fatalf("initial heartbeat = %d", rec.Code)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, agent.PathRenew, bytes.NewReader(body)).WithContext(ctx)
+		req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{first}}}
+		cancel()
+		rec := httptest.NewRecorder()
+		m.AgentHandler().ServeHTTP(rec, req)
+
+		m.mu.Lock()
+		got := slices.Clone(m.st.Probes["p1"].Serials)
+		m.mu.Unlock()
+		if want := []string{serialString(first)}; !slices.Equal(got, want) {
+			t.Fatalf("serials after canceled renewal = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("parallel_burst", func(t *testing.T) {
+		m, _, _ := startManager(t)
+		csr := newCSR(t, "p1")
+		body, err := json.Marshal(agent.RenewRequest{CSR: csr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+		if rec := probeDo(t, m, current, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+			t.Fatalf("initial heartbeat = %d", rec.Code)
+		}
+		h := m.AgentHandler()
+
+		for i := range 30 {
+			// Gate both requests at readJSON so both are provably in flight together.
+			var (
+				recs [2]*httptest.ResponseRecorder
+				pws  [2]*io.PipeWriter
+				wg   sync.WaitGroup
+			)
+			for j := range 2 {
+				pr, pw := io.Pipe()
+				pws[j] = pw
+				recs[j] = httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, agent.PathRenew, pr)
+				req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{current}}}
+				wg.Add(1)
+				go func(rec *httptest.ResponseRecorder, r *http.Request) {
+					defer wg.Done()
+					h.ServeHTTP(rec, r)
+				}(recs[j], req)
+				if _, err := pw.Write(body[:1]); err != nil {
+					t.Fatalf("iter %d req %d: write prefix: %v", i, j, err)
+				}
+			}
+			for j := range 2 {
+				if _, err := pws[j].Write(body[1:]); err != nil {
+					t.Fatalf("iter %d req %d: write rest: %v", i, j, err)
+				}
+				pws[j].Close()
+			}
+			wg.Wait()
+
+			var okCerts []*x509.Certificate
+			var conflicts int
+			for _, rec := range recs {
+				switch rec.Code {
+				case http.StatusOK:
+					okCerts = append(okCerts, issuedCert(t, rec))
+				case http.StatusConflict:
+					conflicts++
+				default:
+					t.Fatalf("iter %d: unexpected status %d %s", i, rec.Code, rec.Body)
+				}
+			}
+			if len(okCerts) != 1 || conflicts != 1 {
+				t.Fatalf("iter %d: got %d OK and %d Conflict, want 1 and 1", i, len(okCerts), conflicts)
+			}
+			if rec := probeDo(t, m, okCerts[0], agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != http.StatusOK {
+				t.Fatalf("iter %d: heartbeat with issued cert = %d %s, want 200", i, rec.Code, rec.Body)
+			}
+			current = okCerts[0]
+		}
+	})
 }
 
 func TestFailedRenewalKeepsCertificate(t *testing.T) {
