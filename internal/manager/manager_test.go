@@ -427,3 +427,33 @@ func TestProbePrefixUnknownInOldState(t *testing.T) {
 		t.Errorf("version = %d, want 2", v)
 	}
 }
+
+func TestProbeAlertProgress(t *testing.T) {
+	m, _, mux := startManager(t)
+	cert := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "east", CSR: newCSR(t, "east")}))
+	if got, ok := m.ProbeAlertsUntil()["east"]; !ok || !got.IsZero() {
+		t.Fatal("missing heartbeat should preserve replay progress")
+	}
+	beat := func(until *time.Time) {
+		t.Helper()
+		if rec := probeDo(t, m, cert, agent.PathHeartbeat, agent.Heartbeat{AlertsUntil: until}); rec.Code != 200 {
+			t.Fatalf("heartbeat = %d", rec.Code)
+		}
+	}
+	until := time.Now().Add(-time.Hour)
+	beat(&until)
+	if got := m.ProbeAlertsUntil()["east"]; !got.Equal(until) {
+		t.Fatalf("got %v, want %v", got, until)
+	}
+	if rec := adminDo(t, mux, "GET", "/api/v1/fleet/probes", ""); rec.Code != 200 || strings.Contains(rec.Body.String(), "alerts_until") {
+		t.Fatal("unexpected admin heartbeat view")
+	}
+	beat(&time.Time{})
+	if got, ok := m.ProbeAlertsUntil()["east"]; !ok || !got.IsZero() {
+		t.Fatal("reader has not caught up")
+	}
+	beat(nil)
+	if _, ok := m.ProbeAlertsUntil()["east"]; ok {
+		t.Fatal("heartbeat without reader progress should use normal delivery")
+	}
+}

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useClipboard } from '../useClipboard';
 import { IconCheck, IconChevronDown, IconChevronRight, IconCopy, IconSearch } from './Icons';
 
 interface ProtocolTreeProps {
@@ -128,7 +129,7 @@ export const ProtocolTree: React.FC<ProtocolTreeProps> = ({
   const [expandMode, setExpandMode] = useState<'auto' | 'all' | 'none'>('auto');
   const [expandSeq, setExpandSeq] = useState(0);
   const [rawMode, setRawMode] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copy, result } = useClipboard();
 
   const needle = search.trim().toLowerCase();
   const entries = useMemo(() => (fields ? Object.entries(fields) : []), [fields]);
@@ -136,12 +137,6 @@ export const ProtocolTree: React.FC<ProtocolTreeProps> = ({
   if (!fields || entries.length === 0) {
     return <div className="empty-inline">无解析字段</div>;
   }
-
-  const handleCopy = () => {
-    navigator.clipboard?.writeText(JSON.stringify(fields, null, 2));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
 
   return (
     <div className="pt-wrap">
@@ -187,9 +182,9 @@ export const ProtocolTree: React.FC<ProtocolTreeProps> = ({
           >
             {rawMode ? '树形视图' : 'Raw JSON'}
           </button>
-          <button type="button" className="btn-ghost-xs" onClick={handleCopy}>
-            {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-            <span>{copied ? '已复制' : '复制'}</span>
+          <button type="button" className="btn-ghost-xs" onClick={() => copy(JSON.stringify(fields, null, 2))}>
+            {result?.ok ? <IconCheck size={12} /> : <IconCopy size={12} />}
+            <span>{result?.ok ? '已复制' : result ? '复制失败' : '复制'}</span>
           </button>
         </div>
       </div>
