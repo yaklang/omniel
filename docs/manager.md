@@ -71,9 +71,11 @@ another one fetches it and lays it over its local file and flags:
   last one it ran with, then its local configuration with the database
   assigned by the manager. Any other startup failure, such as ClickHouse
   being unreachable, stops the probe without trying another configuration.
-  With the local configuration, stored packets and files in the same
-  directories keep the size limits the probe last ran with, existing
-  tables keep their retention and the local
+  Stored packets and extracted files beyond the size limits are only
+  removed once the probe has started, and never because it fell back to
+  smaller local limits: these stay until new ones replace them, and the
+  limits the probe last ran with go on in the same directories. With the
+  local configuration, existing tables keep their retention and the local
   `clickhouse.ttl_days` only applies to tables created by that start, so no
   stored logs expire early. The next start with an accepted configuration
   sets `clickhouse.ttl_days` on every table again; until then it is

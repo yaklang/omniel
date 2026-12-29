@@ -135,6 +135,67 @@ func TestRing(t *testing.T) {
 	exported(t, s, Query{Tuple: &flow}, 5, 6)
 }
 
+// Blocks beyond the capacity stay until Trim, and the store does not outgrow
+// them meanwhile, whatever BlockBytes they were written with.
+func TestOpenKeeping(t *testing.T) {
+	for _, blockBytes := range []int64{128, 216, 1024} {
+		cfg := Config{t.TempDir(), 1, time.Second, 216, 216 * 3} // two 64-byte frames per block
+		s := openStore(t, cfg)
+		d := frame(64, false)
+		for ts := range int64(6) {
+			must(t, s.WritePacket(0, info(ts+1, len(d)), eth, d))
+		}
+		must(t, s.Close())
+
+		cfg.BlockBytes, cfg.MaxBytes = blockBytes, blockBytes
+		limit := max(cfg.MaxBytes, 216*3)
+		s, err := OpenKeeping(cfg)
+		must(t, err)
+		exported(t, s, Query{Tuple: &flow}, 1, 2, 3, 4, 5, 6)
+		for ts := range int64(20) {
+			must(t, s.WritePacket(0, info(ts+7, len(d)), eth, d))
+			var used int64
+			files, err := os.ReadDir(cfg.Dir)
+			must(t, err)
+			for _, f := range files {
+				fi, err := f.Info()
+				must(t, err)
+				used += fi.Size()
+			}
+			if used > limit {
+				t.Fatalf("block size %d: %d bytes stored, limit %d", blockBytes, used, limit)
+			}
+		}
+		must(t, s.Trim(context.Background()))
+		if len(s.blocks) != 1 || s.kept != 0 {
+			t.Fatalf("block size %d: %d blocks after Trim", blockBytes, len(s.blocks))
+		}
+		must(t, s.Close())
+	}
+}
+
+// Trim runs while capture writes.
+func TestTrimWhileWriting(t *testing.T) {
+	cfg := Config{t.TempDir(), 1, time.Second, 128, 128 * 64} // one 64-byte frame per block
+	s := openStore(t, cfg)
+	d := frame(64, false)
+	for ts := range int64(64) {
+		must(t, s.WritePacket(0, info(ts, len(d)), eth, d))
+	}
+	must(t, s.Close())
+	cfg.MaxBytes = 128 * 4
+	s, err := OpenKeeping(cfg)
+	must(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.Trim(context.Background()) }()
+	for ts := range int64(64) {
+		must(t, s.WritePacket(0, info(ts+64, len(d)), eth, d))
+	}
+	must(t, <-done)
+	must(t, s.Close())
+	exported(t, s, Query{Tuple: &flow}, 124, 125, 126, 127)
+}
+
 // Blocks written with a larger BlockBytes stay readable and count with their
 // actual size.
 func TestSmallerBlockBytes(t *testing.T) {

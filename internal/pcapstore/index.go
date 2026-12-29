@@ -89,7 +89,7 @@ func restore(path string, blockBytes int64) (*block, error) {
 		return nil, err
 	}
 	b.start, b.end = bounds[0], bounds[1]
-	b.excess = max(0, size-blockBytes)
+	b.size, b.excess = size, max(0, size-blockBytes)
 	return b, nil
 }
 
@@ -121,7 +121,7 @@ func (b *block) rebuild(r *pcapgo.Reader, blockBytes int64) error {
 			return errors.New("block too large")
 		}
 	}
-	b.excess = max(0, size-blockBytes)
+	b.size, b.excess = size, max(0, size-blockBytes)
 	return b.save(entries)
 }
 

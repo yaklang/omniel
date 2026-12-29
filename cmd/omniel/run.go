@@ -121,7 +121,11 @@ func (n *node) open(ctx context.Context) error {
 	}
 
 	var err error
-	n.pcaps, err = pcapstore.Open(pcapstore.Config{
+	openStore := pcapstore.Open
+	if n.mgr != nil {
+		openStore = pcapstore.OpenKeeping // see trimStored
+	}
+	n.pcaps, err = openStore(pcapstore.Config{
 		Dir:           cfg.PCAP.Dir,
 		Cores:         cfg.Capture.Cores,
 		BlockDuration: cfg.PCAP.BlockDuration,
@@ -338,6 +342,11 @@ func (n *node) serve(ctx context.Context) error {
 		n.sampleStats(ctx, stats)
 	}()
 	if n.mgr != nil {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			n.trimStored(ctx)
+		}()
 		n.mgr.n = n
 		bg.Add(1)
 		go func() {
@@ -356,6 +365,25 @@ func (n *node) serve(ctx context.Context) error {
 		slog.Warn("api shutdown", "err", err)
 	}
 	return first
+}
+
+// trimStored applies the size limits to the packets and files a managed probe
+// had stored before this start. Opening leaves them alone because the start
+// may still fail or fall back to another configuration, and the local fallback
+// never removes them for limits smaller than those they were stored under.
+func (n *node) trimStored(ctx context.Context) {
+	if n.cfg.KeepStored {
+		return
+	}
+	if err := n.pcaps.Trim(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("pcap store over its size limit", "dir", n.cfg.PCAP.Dir, "err", err)
+	}
+	if n.files == nil || n.files.vault == nil {
+		return
+	}
+	if err := n.files.vault.Trim(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("file vault over its size limit", "dir", n.cfg.Files.Dir, "err", err)
+	}
 }
 
 // followEve restarts the reader after errors; alerts are delivered at least once.

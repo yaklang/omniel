@@ -1,6 +1,7 @@
 package files
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 type Vault struct {
 	dir      string
 	maxBytes int64
+	target   int64 // maxBytes once Trim has removed what OpenVaultKeeping kept
 
 	mu    sync.Mutex
 	used  int64
@@ -30,6 +32,20 @@ type Vault struct {
 // OpenVault indexes the files already in dir and removes leftovers of
 // interrupted writes.
 func OpenVault(dir string, maxBytes int64) (*Vault, error) {
+	v, err := OpenVaultKeeping(dir, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	v.maxBytes = maxBytes
+	if err := v.evict(0); err != nil {
+		slog.Warn("file vault over its size limit", "dir", v.dir, "err", err)
+	}
+	return v, nil
+}
+
+// OpenVaultKeeping is OpenVault without deleting files beyond maxBytes. Until
+// Trim does, the vault keeps the total size it was found with.
+func OpenVaultKeeping(dir string, maxBytes int64) (*Vault, error) {
 	if maxBytes <= 0 {
 		return nil, errors.New("files: vault size must be positive")
 	}
@@ -41,7 +57,7 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &Vault{dir: dir, maxBytes: maxBytes, sizes: map[string]int64{}}
+	v := &Vault{dir: dir, target: maxBytes, sizes: map[string]int64{}}
 	type found struct {
 		hash string
 		size int64
@@ -74,10 +90,29 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 	for _, f := range all {
 		v.add(f.hash, f.size)
 	}
-	if err := v.evict(0); err != nil {
-		slog.Warn("file vault over its size limit", "dir", dir, "err", err)
-	}
+	v.maxBytes = max(maxBytes, v.used)
 	return v, nil
+}
+
+// Trim deletes the files OpenVaultKeeping kept beyond the size limit, oldest
+// first and in steps so that Put can run in between. It stops early when ctx
+// is done.
+func (v *Vault) Trim(ctx context.Context) error {
+	const step = 64 << 20
+	for ctx.Err() == nil {
+		v.mu.Lock()
+		v.maxBytes = max(v.target, min(v.maxBytes, v.used)-step)
+		done := v.maxBytes == v.target
+		err := v.evict(0)
+		if err != nil {
+			v.maxBytes = v.target
+		}
+		v.mu.Unlock()
+		if done || err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func (v *Vault) subdir(hash string) string { return filepath.Join(v.dir, hash[:2]) }

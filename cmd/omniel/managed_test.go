@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -765,6 +766,131 @@ func TestManagedStartKeepsWorkingConfig(t *testing.T) {
 		mgr := p.start("local0", open)
 		if c := mgr.run; c.PCAP.MaxSize != 4<<20 || c.Files.MaxSize != 8<<20 {
 			t.Fatalf("local fallback limits: pcap %v, files %v", c.PCAP.MaxSize, c.Files.MaxSize)
+		}
+	})
+
+	// Whatever is known about the limits the data was stored under, a start
+	// that fails or falls back to the local config removes none of it.
+	for _, tc := range []struct {
+		name       string
+		slash      bool   // the managed directories are spelled differently
+		pending    string // accepted for the next restart
+		legacy     bool   // no started.json
+		local      ByteSize
+		wantPCAP   ByteSize
+		wantBlocks int // after the start with the local config and one more packet
+	}{
+		{name: "directory with a trailing slash", slash: true, local: 1 << 20, wantPCAP: 4 << 20, wantBlocks: 4},
+		{name: "pending smaller limits in a legacy cache", pending: "1MiB", legacy: true, local: 4 << 20, wantPCAP: 4 << 20, wantBlocks: 4},
+		{name: "pending smaller limits", pending: "1MiB", local: 1 << 20, wantPCAP: 4 << 20, wantBlocks: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := setup(t, "k8"+strconv.Itoa(len(tc.name)))
+			up["local0"] = true
+			p.base.Capture.Interface, p.base.Capture.Cores = "local0", 1
+			p.base.PCAP.Dir, p.base.PCAP.BlockSize, p.base.PCAP.MaxSize = t.TempDir(), 1<<20, tc.local
+			p.base.ClickHouse.Addr = []string{"127.0.0.1"} // no port: fails at once
+			doc := func(iface, size string) string {
+				dir := p.base.PCAP.Dir
+				if tc.slash {
+					dir += "/"
+				}
+				return "capture: {interface: " + iface + "}\npcap: {dir: " + dir + ", max_size: " + size + "}"
+			}
+			p.doc(doc("nic0", "4MiB"))
+			mgr := p.start("nic0", open)
+			if tc.pending != "" {
+				p.doc(doc("nic1", tc.pending))
+				mc, err := mgr.agent.Bootstrap(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr.agent.Applied(mc, []string{"capture.interface", "pcap.max_size"}, nil)
+			}
+			if tc.legacy {
+				if err := os.Remove(filepath.Join(p.base.Manager.StateDir, "started.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(s *pcapstore.Store, ts int64) {
+				t.Helper()
+				ci := gopacket.CaptureInfo{Timestamp: time.Unix(ts, 0), CaptureLength: 60, Length: 60}
+				if err := s.WritePacket(0, ci, layers.LinkTypeEthernet, make([]byte, 60)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			blocks := func() int {
+				kept, _ := filepath.Glob(filepath.Join(p.base.PCAP.Dir, "*.pcap"))
+				return len(kept)
+			}
+			s, err := pcapstore.Open(pcapstore.Config{Dir: p.base.PCAP.Dir, Cores: 1, BlockDuration: time.Minute, BlockBytes: 1 << 20, MaxBytes: 4 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range int64(3) {
+				write(s, 1000+i*60)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, managedUp := range []bool{true, false} {
+				up["nic0"], up["nic1"] = managedUp, managedUp
+				if err := run(ctx, *p.base); err == nil || !strings.Contains(err.Error(), "clickhouse.addr") {
+					t.Fatalf("managed interface up %v: err = %v, want a ClickHouse failure", managedUp, err)
+				}
+				if n := blocks(); n != 3 {
+					t.Fatalf("managed interface up %v: %d of 3 blocks left", managedUp, n)
+				}
+			}
+
+			mgr = p.start("local0", open)
+			c := mgr.run
+			if c.PCAP.MaxSize != tc.wantPCAP || c.PCAP.BlockSize != 1<<20 || !c.KeepStored {
+				t.Fatalf("local fallback: %+v, keep %v", c.PCAP, c.KeepStored)
+			}
+			n := &node{cfg: c, mgr: mgr}
+			if err := n.open(ctx); err == nil || !strings.Contains(err.Error(), "clickhouse.addr") {
+				t.Fatal(err)
+			}
+			n.trimStored(ctx)
+			write(n.pcaps, 2000)
+			if err := n.close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := blocks(); got != tc.wantBlocks {
+				t.Fatalf("%d blocks after the start, want %d", got, tc.wantBlocks)
+			}
+		})
+	}
+
+	t.Run("accepted smaller limits apply once started", func(t *testing.T) {
+		dir := t.TempDir()
+		for i := range 3 {
+			s, err := pcapstore.Open(pcapstore.Config{Dir: dir, Cores: 1, BlockDuration: time.Minute, BlockBytes: 1 << 20, MaxBytes: 4 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ci := gopacket.CaptureInfo{Timestamp: time.Unix(int64(1000+i*60), 0), CaptureLength: 60, Length: 60}
+			if err := errors.Join(s.WritePacket(0, ci, layers.LinkTypeEthernet, make([]byte, 60)), s.Close()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := defaultConfig()
+		setup(t, "k9")
+		c.Capture.Interface, c.Capture.Cores = "nic0", 1
+		c.PCAP.Dir, c.PCAP.BlockSize, c.PCAP.MaxSize = dir, 1<<20, 1<<20
+		c.ClickHouse.Addr = []string{"127.0.0.1"}
+		n := &node{cfg: c, mgr: &managed{}}
+		if err := n.open(ctx); err == nil {
+			t.Fatal("opened without ClickHouse")
+		}
+		defer n.close()
+		for _, want := range []int{3, 1} {
+			if kept, _ := filepath.Glob(filepath.Join(dir, "*.pcap")); len(kept) != want {
+				t.Fatalf("%d blocks, want %d", len(kept), want)
+			}
+			n.trimStored(ctx)
 		}
 	})
 

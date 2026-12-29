@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime/debug"
 	"slices"
@@ -71,7 +72,6 @@ type managed struct {
 	latestErr error                 // why latest was given up
 	boot      agent.ManagedConfig   // what run comes from, version 0 for the local config
 	earlier   []agent.ManagedConfig // left to try before the local config
-	lastRun   agent.ManagedConfig   // what the probe last ran with, version 0 if unknown
 	refs      []string              // interfaces of the configs known before latest
 	localUsed bool
 	failed    []Config // their capture settings did not open
@@ -104,9 +104,6 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		if c.Version != 0 && c != mc && !slices.Contains(m.earlier, c) {
 			m.earlier = append(m.earlier, c)
 		}
-	}
-	if m.lastRun = ag.LastStarted(); m.lastRun.Version == 0 {
-		m.lastRun = ag.LastApplied() // all that releases without started.json left
 	}
 	m.refs = managedRefInterfaces(ag, cfg)
 	eff, err := overlayFor(cfg, mc, m.refs...)
@@ -166,7 +163,7 @@ func (m *managed) nextFallback() (Config, bool) {
 		return Config{}, false
 	}
 	m.localUsed = true
-	eff := localFallbackConfig(m.base, m.latest, m.lastRun)
+	eff := localFallbackConfig(m.base, m.latest, m.agent.LastStarted(), m.agent.LastApplied())
 	if m.hasFailed(eff) {
 		return Config{}, false
 	}
@@ -182,9 +179,12 @@ func (m *managed) hasFailed(c Config) bool {
 // localFallbackConfig is cfg with the database mc assigns. The local ttl_days
 // may be shorter than the one the logs there were kept with, so it only
 // applies to new tables. Likewise the local size limits may be smaller than
-// those of lastRun, so packets and files kept in the same directories stay
-// under the limits of lastRun.
-func localFallbackConfig(cfg Config, mc, lastRun agent.ManagedConfig) Config {
+// those the stored packets and files were kept under, so these stay, and the
+// limits of started, which the probe last ran with, go on in the same
+// directories. Releases without started.json only left applied, which may
+// have been waiting for a restart: it can raise the local limits, not lower
+// them.
+func localFallbackConfig(cfg Config, mc, started, applied agent.ManagedConfig) Config {
 	var doc struct {
 		ClickHouse struct {
 			Database string `yaml:"database"`
@@ -194,7 +194,12 @@ func localFallbackConfig(cfg Config, mc, lastRun agent.ManagedConfig) Config {
 		cfg.ClickHouse.Database = doc.ClickHouse.Database
 	}
 	cfg.ClickHouse.KeepTTL = true
+	cfg.KeepStored = true
 
+	last := started
+	if last.Version == 0 {
+		last = applied
+	}
 	var kept struct {
 		PCAP  PCAPConfig `yaml:"pcap"`
 		Files struct {
@@ -203,18 +208,37 @@ func localFallbackConfig(cfg Config, mc, lastRun agent.ManagedConfig) Config {
 		} `yaml:"files"`
 	}
 	kept.PCAP, kept.Files.Dir, kept.Files.MaxSize = cfg.PCAP, cfg.Files.Dir, cfg.Files.MaxSize
-	if err := yaml.Unmarshal([]byte(lastRun.YAML), &kept); err != nil {
+	if err := yaml.Unmarshal([]byte(last.YAML), &kept); err != nil {
 		return cfg
 	}
-	if kept.PCAP.Dir == cfg.PCAP.Dir {
+	if sameDir(kept.PCAP.Dir, cfg.PCAP.Dir) {
 		// The store counts whole blocks, so the block size belongs to the limit.
-		cfg.PCAP = kept.PCAP
+		if started.Version != 0 {
+			kept.PCAP.Dir = cfg.PCAP.Dir
+			cfg.PCAP = kept.PCAP
+		} else {
+			cfg.PCAP.BlockSize = min(cfg.PCAP.BlockSize, kept.PCAP.BlockSize)
+			cfg.PCAP.MaxSize = max(cfg.PCAP.MaxSize, kept.PCAP.MaxSize)
+		}
 		cfg.PCAP.MaxSize = max(cfg.PCAP.MaxSize, cfg.PCAP.BlockSize*ByteSize(cfg.Capture.Cores))
 	}
-	if kept.Files.Dir == cfg.Files.Dir {
+	if sameDir(kept.Files.Dir, cfg.Files.Dir) {
 		cfg.Files.MaxSize = max(cfg.Files.MaxSize, kept.Files.MaxSize)
 	}
 	return cfg
+}
+
+// sameDir reports whether two paths, however spelled, name one directory.
+func sameDir(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
 }
 
 // rollbackStart returns the next configuration to try after the node could not

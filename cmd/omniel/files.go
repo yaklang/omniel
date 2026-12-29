@@ -27,7 +27,11 @@ func (n *node) openFiles(ctx context.Context) error {
 	fn := &fileNode{}
 	var err error
 	if f.Store {
-		if fn.vault, err = files.OpenVault(f.Dir, int64(f.MaxSize)); err != nil {
+		openVault := files.OpenVault
+		if n.mgr != nil {
+			openVault = files.OpenVaultKeeping // see trimStored
+		}
+		if fn.vault, err = openVault(f.Dir, int64(f.MaxSize)); err != nil {
 			return fmt.Errorf("files.dir: %w", err)
 		}
 	}
