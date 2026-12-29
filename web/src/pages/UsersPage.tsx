@@ -27,8 +27,13 @@ export const UsersPage: React.FC = () => {
 
   const create = (e: React.FormEvent) => {
     e.preventDefault();
+    const username = name.trim();
+    if (username === '.' || username === '..') {
+      setErr('用户名不能是 “.” 或 “..”');
+      return;
+    }
     run(
-      authApi.createUser(name.trim(), role, password).then(() => {
+      authApi.createUser(username, role, password).then(() => {
         setName('');
         setPassword('');
       }),
