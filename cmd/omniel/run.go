@@ -64,7 +64,22 @@ func run(ctx context.Context, cfg Config) error {
 	}
 	n := &node{cfg: cfg, mgr: mgr}
 	if err := n.open(ctx); err != nil {
-		return errors.Join(err, n.close())
+		openErr := err
+		closeErr := n.close()
+		if mgr == nil {
+			return errors.Join(openErr, closeErr)
+		}
+		fallbackCfg, ok := mgr.rollbackStart(openErr)
+		if !ok {
+			return errors.Join(openErr, closeErr)
+		}
+		slog.Error("managed config failed to open, retrying with fallback config",
+			"interface", cfg.Capture.Interface, "fallback_interface", fallbackCfg.Capture.Interface, "err", openErr)
+		n = &node{cfg: fallbackCfg, mgr: mgr}
+		if err := n.open(ctx); err != nil {
+			return errors.Join(err, n.close())
+		}
+		cfg = fallbackCfg
 	}
 	slog.Info("omniel started", "interface", cfg.Capture.Interface, "cores", cfg.Capture.Cores,
 		"fanout_id", cfg.Capture.FanoutID, "pcap_dir", cfg.PCAP.Dir, "pcap_max", cfg.PCAP.MaxSize,

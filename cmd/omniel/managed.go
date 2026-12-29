@@ -57,13 +57,15 @@ var hotKeys = map[string]func(n *node, run *Config, next Config) error{
 // managed connects a node to omniel-manager. The agent calls Status and
 // Apply from its heartbeat goroutine only.
 type managed struct {
-	agent   *agent.Agent
-	base    Config // file and flags, before the managed overlay
-	run     Config // in effect: started with, plus hot changes
-	n       *node
-	started time.Time
-	prev    []capture.CoreStats
-	prevAt  time.Time
+	agent       *agent.Agent
+	base        Config // file and flags, before the managed overlay
+	run         Config // in effect: started with, plus hot changes
+	bootMC      agent.ManagedConfig
+	prevStarted agent.ManagedConfig
+	n           *node
+	started     time.Time
+	prev        []capture.CoreStats
+	prevAt      time.Time
 }
 
 // joinManager enrolls with the manager if one is configured and returns
@@ -88,16 +90,15 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if mc.Version == 0 {
 		return m, cfg, nil
 	}
-	refIface := cfg.Capture.Interface
-	if last := ag.LastApplied(); last.Version != 0 {
-		if prev, prevErr := overlay(cfg, last); prevErr == nil {
-			refIface = prev.Capture.Interface
-		}
+	prevStarted := ag.LastStarted()
+	if prevStarted.Version == 0 {
+		prevStarted = ag.LastApplied()
 	}
-	eff, err := overlayFor(cfg, refIface, mc)
+	refs := managedRefInterfaces(ag, cfg)
+	eff, err := overlayFor(cfg, mc, refs...)
 	version := mc.Version
 	if err != nil {
-		eff, version = fallbackConfig(ag, cfg, mc)
+		eff, version = fallbackConfig(ag, cfg, mc, refs)
 	}
 	if eff.Log != cfg.Log {
 		log, err := newLogger(eff.Log)
@@ -111,23 +112,57 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		slog.Error("managed config rejected, starting with an earlier one or the local config",
 			"version", mc.Version, "using", version, "database", eff.ClickHouse.Database, "err", err)
 	} else {
+		m.prevStarted = prevStarted
+		m.bootMC = mc
 		slog.Info("managed config loaded", "probe", ag.Name(), "version", mc.Version)
 	}
 	m.run = eff
 	return m, eff, nil
 }
 
-// fallbackConfig is what a probe starts with when it rejects mc: the last
-// managed config it accepted, or else, as version 0, cfg with the database
-// mc assigns. The local ttl_days may be shorter than the one the logs there
-// were kept with, so it only applies to new tables.
-func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config, uint64) {
-	if last := ag.LastApplied(); last.Version != 0 {
-		if eff, err := overlay(cfg, last); err == nil {
-			ag.Applied(last, nil, nil)
-			return eff, last.Version
+func managedRefInterfaces(ag *agent.Agent, base Config) []string {
+	var refs []string
+	for _, cand := range []agent.ManagedConfig{ag.LastApplied(), ag.LastStarted()} {
+		if cand.Version == 0 {
+			continue
+		}
+		if prev, err := overlay(base, cand); err == nil {
+			refs = append(refs, prev.Capture.Interface)
 		}
 	}
+	if len(refs) == 0 {
+		refs = append(refs, base.Capture.Interface)
+	}
+	return refs
+}
+
+// fallbackConfig is what a probe starts with when it rejects mc: the last
+// managed config it accepted (or the last one that took effect without a
+// pending restart if the pending one is unusable), or else, as version 0,
+// cfg with the database mc assigns. The local ttl_days may be shorter than
+// the one the logs there were kept with, so it only applies to new tables.
+func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig, refs []string) (Config, uint64) {
+	lastApplied := ag.LastApplied()
+	lastStarted := ag.LastStarted()
+	if lastApplied.Version != 0 {
+		checkRefs := make([]string, 0, len(refs)+1)
+		checkRefs = append(checkRefs, refs...)
+		checkRefs = append(checkRefs, cfg.Capture.Interface)
+		if eff, err := overlayFor(cfg, lastApplied, checkRefs...); err == nil {
+			ag.Applied(lastApplied, nil, nil)
+			return eff, lastApplied.Version
+		}
+	}
+	if lastStarted.Version != 0 && lastStarted.Version != lastApplied.Version {
+		if eff, err := overlay(cfg, lastStarted); err == nil {
+			ag.Applied(lastStarted, nil, nil)
+			return eff, lastStarted.Version
+		}
+	}
+	return localFallbackConfig(cfg, mc), 0
+}
+
+func localFallbackConfig(cfg Config, mc agent.ManagedConfig) Config {
 	var doc struct {
 		ClickHouse struct {
 			Database string `yaml:"database"`
@@ -137,15 +172,52 @@ func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config
 		cfg.ClickHouse.Database = doc.ClickHouse.Database
 	}
 	cfg.ClickHouse.KeepTTL = true
-	return cfg, 0
+	return cfg
+}
+
+// rollbackStart restores the last working managed configuration (or the local
+// fallback) when opening the node fails with a newly applied startup config.
+func (m *managed) rollbackStart(openErr error) (Config, bool) {
+	if m.bootMC.Version == 0 {
+		return Config{}, false
+	}
+	bootMC := m.bootMC
+	m.bootMC = agent.ManagedConfig{}
+
+	prev := m.prevStarted
+	if prev.Version == bootMC.Version {
+		prev = agent.ManagedConfig{}
+	}
+	var fallback Config
+	if prev.Version != 0 {
+		if eff, err := overlay(m.base, prev); err == nil {
+			fallback = eff
+		} else {
+			prev = agent.ManagedConfig{}
+		}
+	}
+	if prev.Version == 0 {
+		fallback = localFallbackConfig(m.base, bootMC)
+	}
+	m.agent.RollbackApplied(prev, bootMC, openErr)
+	if reflect.DeepEqual(fallback, m.run) {
+		return Config{}, false
+	}
+	if fallback.Log != m.run.Log {
+		if log, err := newLogger(fallback.Log); err == nil {
+			slog.SetDefault(log)
+		}
+	}
+	m.run = fallback
+	return fallback, true
 }
 
 // overlay decodes the managed YAML over base, like the file over defaults.
 func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
-	return overlayFor(base, base.Capture.Interface, mc)
+	return overlayFor(base, mc, base.Capture.Interface)
 }
 
-func overlayFor(base Config, currentIface string, mc agent.ManagedConfig) (Config, error) {
+func overlayFor(base Config, mc agent.ManagedConfig, refIfaces ...string) (Config, error) {
 	c := base
 	c.ClickHouse.Addr = append([]string(nil), base.ClickHouse.Addr...)
 	dec := yaml.NewDecoder(strings.NewReader(mc.YAML))
@@ -164,10 +236,10 @@ func overlayFor(base Config, currentIface string, mc agent.ManagedConfig) (Confi
 		return base, err
 	}
 	// Check capture.interface whenever the managed config changes it
-	// relative to the active interface so an invalid or down NIC cannot
+	// relative to any reference interface so an invalid or down NIC cannot
 	// replace a working one; leave an unchanged interface alone so
 	// unrelated changes can still apply.
-	if c.Capture.Interface != currentIface {
+	if interfaceChanged(c.Capture.Interface, refIfaces) {
 		if err := checkInterface(c.Capture.Interface); err != nil {
 			return base, err
 		}
@@ -180,6 +252,15 @@ func overlayFor(base Config, currentIface string, mc agent.ManagedConfig) (Confi
 		}
 	}
 	return c, nil
+}
+
+func interfaceChanged(iface string, refs []string) bool {
+	for _, ref := range refs {
+		if ref != "" && iface != ref {
+			return true
+		}
+	}
+	return false
 }
 
 // changedKeys lists the YAML keys whose values differ between a and b.
@@ -210,18 +291,20 @@ func diff(a, b Config) []string {
 // Apply applies the hot keys of a new managed config and reports the
 // keys left for a restart.
 func (m *managed) Apply(mc agent.ManagedConfig) ([]string, error) {
-	next, err := overlayFor(m.base, m.run.Capture.Interface, mc)
-	if err != nil {
-		return nil, err
-	}
+	refs := []string{m.run.Capture.Interface}
 	if m.agent != nil {
-		if last := m.agent.LastApplied(); last.Version != 0 {
-			if prev, prevErr := overlay(m.base, last); prevErr == nil && next.Capture.Interface != prev.Capture.Interface {
-				if err := checkInterface(next.Capture.Interface); err != nil {
-					return nil, err
-				}
+		for _, cand := range []agent.ManagedConfig{m.agent.LastApplied(), m.agent.LastStarted()} {
+			if cand.Version == 0 {
+				continue
+			}
+			if prev, prevErr := overlay(m.base, cand); prevErr == nil {
+				refs = append(refs, prev.Capture.Interface)
 			}
 		}
+	}
+	next, err := overlayFor(m.base, mc, refs...)
+	if err != nil {
+		return nil, err
 	}
 	for _, k := range diff(m.run, next) {
 		if apply := hotKeys[k]; apply != nil {

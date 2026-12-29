@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -265,6 +266,271 @@ func TestManagedInterfaceValidation(t *testing.T) {
 		if _, err := pendingMgr.Apply(agent.ManagedConfig{Version: mcLo.Version + 1, YAML: "detect: {rules: false}\n"}); err == nil || !strings.Contains(err.Error(), "capture.interface") || !pendingMgr.n.rules.on.Load() {
 			t.Fatalf("revert while lo pending restart: rules=%v err=%v", pendingMgr.n.rules.on.Load(), err)
 		}
+	}
+}
+
+type managedHeartbeatNode struct {
+	m *managed
+}
+
+func (n managedHeartbeatNode) Status(context.Context) agent.Heartbeat {
+	return agent.Heartbeat{Interface: n.m.run.Capture.Interface}
+}
+
+func (n managedHeartbeatNode) Apply(mc agent.ManagedConfig) ([]string, error) {
+	return n.m.Apply(mc)
+}
+
+func (n managedHeartbeatNode) ExportPCAP(context.Context, io.Writer, pcapstore.Query) error {
+	return nil
+}
+
+func TestManagedPendingInterfaceFallbackOnRestart(t *testing.T) {
+	if _, err := net.InterfaceByName("lo"); err != nil {
+		t.Skip("loopback interface lo unavailable")
+	}
+
+	const token = "0123456789abcdef-token"
+	mgrSrv, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := mgrSrv.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(mgrSrv.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	defer srv.Close()
+	admin := http.NewServeMux()
+	mgrSrv.RegisterAdmin(admin)
+	save := func(doc string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"yaml": doc})
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatal(rec.Body)
+		}
+	}
+	probeView := func(name string) manager.ProbeView {
+		var v manager.ProbeView
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/fleet/probes/"+name, nil))
+		json.Unmarshal(rec.Body.Bytes(), &v)
+		return v
+	}
+
+	origLookup := interfaceByName
+	t.Cleanup(func() { interfaceByName = origLookup })
+
+	// Create a file path to stop node.open right after checkInterface succeeds.
+	pcapBlocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(pcapBlocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: local base interface is missing, probe starts on managed lo,
+	// accepts a pending-restart switch to nic1 while nic1 is up, then nic1
+	// goes down before restart. Two consecutive restarts must keep lo.
+	var nic1Up atomic.Bool
+	nic1Up.Store(true)
+	interfaceByName = func(name string) (*net.Interface, error) {
+		if name == "nic1" {
+			flags := net.Flags(0)
+			if nic1Up.Load() {
+				flags = net.FlagUp
+			}
+			return &net.Interface{Name: name, Flags: flags}, nil
+		}
+		return origLookup(name)
+	}
+
+	base := defaultConfig()
+	base.Capture.Interface = "omniel_base_missing0"
+	base.PCAP.Dir = pcapBlocker
+	base.Manager = agent.Config{URL: srv.URL, Name: "p_pending", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 15 * time.Millisecond}
+
+	save("capture: {interface: lo}")
+	mgr, cfg, err := joinManager(context.Background(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Capture.Interface != "lo" {
+		t.Fatalf("initial boot interface = %q, want lo", cfg.Capture.Interface)
+	}
+	mgr.n = &node{rules: &ruleSwitch{}}
+	mgr.n.rules.on.Store(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		mgr.agent.Run(ctx, managedHeartbeatNode{m: mgr})
+		close(done)
+	}()
+	save("capture: {interface: nic1}")
+	var got manager.ProbeView
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		v := probeView("p_pending")
+		if v.Heartbeat != nil && reflect.DeepEqual(v.Heartbeat.Config.PendingRestart, []string{"capture.interface"}) {
+			got = v
+			break
+		}
+	}
+	cancel()
+	<-done
+	if got.Heartbeat == nil || got.Heartbeat.Interface != "lo" {
+		t.Fatalf("pending restart heartbeat = %+v, want interface lo with pending capture.interface", got.Heartbeat)
+	}
+
+	nic1Up.Store(false)
+	var lastRestartMgr *managed
+	for attempt := 1; attempt <= 2; attempt++ {
+		rmgr, restartCfg, err := joinManager(context.Background(), base)
+		if err != nil {
+			t.Fatalf("restart %d: joinManager: %v", attempt, err)
+		}
+		if restartCfg.Capture.Interface != "lo" {
+			t.Fatalf("restart %d: interface = %q, want lo", attempt, restartCfg.Capture.Interface)
+		}
+		n := &node{cfg: restartCfg}
+		openErr := n.open(context.Background())
+		if openErr == nil || !strings.Contains(openErr.Error(), "pcap.dir") {
+			t.Fatalf("restart %d: expected node.open to pass checkInterface and stop at pcap.dir, got %v", attempt, openErr)
+		}
+		lastRestartMgr = rmgr
+	}
+
+	// Confirm heartbeat after restart reports the fallback lo version and the
+	// rejected nic1 version error.
+	rctx, rcancel := context.WithCancel(context.Background())
+	rdone := make(chan struct{})
+	go func() {
+		lastRestartMgr.agent.Run(rctx, managedHeartbeatNode{m: lastRestartMgr})
+		close(rdone)
+	}()
+	var postRestart manager.ProbeView
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		v := probeView("p_pending")
+		if v.Heartbeat != nil && strings.Contains(v.Heartbeat.Config.Error, "is down") {
+			postRestart = v
+			break
+		}
+	}
+	rcancel()
+	<-rdone
+	if postRestart.Heartbeat == nil || postRestart.Heartbeat.Interface != "lo" || postRestart.Heartbeat.Config.Version != 2 {
+		t.Fatalf("post-restart heartbeat = %+v, want interface lo and version 2", postRestart.Heartbeat)
+	}
+
+	// Case 2: local base interface is down0, which flickers up while a revert
+	// is accepted as pending_restart and goes back down before restart.
+	var down0Up atomic.Bool
+	interfaceByName = func(name string) (*net.Interface, error) {
+		if name == "down0" {
+			flags := net.Flags(0)
+			if down0Up.Load() {
+				flags = net.FlagUp
+			}
+			return &net.Interface{Name: name, Flags: flags}, nil
+		}
+		return origLookup(name)
+	}
+	flickerBase := defaultConfig()
+	flickerBase.Capture.Interface = "down0"
+	flickerBase.PCAP.Dir = pcapBlocker
+	flickerBase.Manager = agent.Config{URL: srv.URL, Name: "p_flicker", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 15 * time.Millisecond}
+
+	save("capture: {interface: lo}")
+	fmgr, fcfg, err := joinManager(context.Background(), flickerBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fcfg.Capture.Interface != "lo" {
+		t.Fatalf("flicker initial boot interface = %q, want lo", fcfg.Capture.Interface)
+	}
+	fmgr.n = &node{rules: &ruleSwitch{}}
+	fmgr.n.rules.on.Store(true)
+
+	down0Up.Store(true)
+	fctx, fcancel := context.WithCancel(context.Background())
+	fdone := make(chan struct{})
+	go func() {
+		fmgr.agent.Run(fctx, managedHeartbeatNode{m: fmgr})
+		close(fdone)
+	}()
+	save("detect: {rules: false}")
+	var fgot manager.ProbeView
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		v := probeView("p_flicker")
+		if v.Heartbeat != nil && reflect.DeepEqual(v.Heartbeat.Config.PendingRestart, []string{"capture.interface"}) {
+			fgot = v
+			break
+		}
+	}
+	fcancel()
+	<-fdone
+	if fgot.Heartbeat == nil || fgot.Heartbeat.Interface != "lo" {
+		t.Fatalf("flicker pending heartbeat = %+v, want interface lo with pending capture.interface", fgot.Heartbeat)
+	}
+
+	down0Up.Store(false)
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, restartCfg, err := joinManager(context.Background(), flickerBase)
+		if err != nil {
+			t.Fatalf("flicker restart %d: joinManager: %v", attempt, err)
+		}
+		if restartCfg.Capture.Interface != "lo" {
+			t.Fatalf("flicker restart %d: interface = %q, want lo", attempt, restartCfg.Capture.Interface)
+		}
+	}
+
+	// Case 3: interface goes down between joinManager and node.open;
+	// rollbackStart restores the last started config (lo) and subsequent
+	// restarts keep falling back to lo.
+	nic1Up.Store(true)
+	interfaceByName = func(name string) (*net.Interface, error) {
+		if name == "nic1" {
+			flags := net.Flags(0)
+			if nic1Up.Load() {
+				flags = net.FlagUp
+			}
+			return &net.Interface{Name: name, Flags: flags}, nil
+		}
+		return origLookup(name)
+	}
+	toctouBase := defaultConfig()
+	toctouBase.Capture.Interface = "omniel_base_missing0"
+	toctouBase.PCAP.Dir = pcapBlocker
+	toctouBase.Manager = agent.Config{URL: srv.URL, Name: "p_toctou", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 15 * time.Millisecond}
+
+	save("capture: {interface: lo}")
+	if _, cfg, err := joinManager(context.Background(), toctouBase); err != nil || cfg.Capture.Interface != "lo" {
+		t.Fatalf("toctou initial boot: iface=%q err=%v", cfg.Capture.Interface, err)
+	}
+	save("capture: {interface: nic1}")
+	tmgr, tcfg, err := joinManager(context.Background(), toctouBase)
+	if err != nil || tcfg.Capture.Interface != "nic1" {
+		t.Fatalf("toctou boot with nic1 up: iface=%q err=%v", tcfg.Capture.Interface, err)
+	}
+	nic1Up.Store(false)
+	openErr := (&node{cfg: tcfg, mgr: tmgr}).open(context.Background())
+	if openErr == nil || !strings.Contains(openErr.Error(), "is down") {
+		t.Fatalf("toctou node.open: got %v, want down error", openErr)
+	}
+	fbCfg, ok := tmgr.rollbackStart(openErr)
+	if !ok || fbCfg.Capture.Interface != "lo" {
+		t.Fatalf("toctou rollbackStart: ok=%v iface=%q", ok, fbCfg.Capture.Interface)
+	}
+	if err := (&node{cfg: fbCfg, mgr: tmgr}).open(context.Background()); err == nil || !strings.Contains(err.Error(), "pcap.dir") {
+		t.Fatalf("toctou fallback node.open: got %v, want pcap.dir after checkInterface", err)
+	}
+	if _, nextCfg, err := joinManager(context.Background(), toctouBase); err != nil || nextCfg.Capture.Interface != "lo" {
+		t.Fatalf("toctou subsequent restart: iface=%q err=%v", nextCfg.Capture.Interface, err)
 	}
 }
 

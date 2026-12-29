@@ -125,6 +125,10 @@ func (a *Agent) Bootstrap(ctx context.Context) (ManagedConfig, error) {
 // an error, also before a restart. Version 0 means none did.
 func (a *Agent) LastApplied() ManagedConfig { return a.readConfig("applied.json") }
 
+// LastStarted returns the last managed configuration that took effect without
+// keys pending a restart. Version 0 means none did.
+func (a *Agent) LastStarted() ManagedConfig { return a.readConfig("started.json") }
+
 func (a *Agent) readConfig(file string) ManagedConfig {
 	var mc ManagedConfig
 	if b, err := os.ReadFile(a.id.path(file)); err == nil {
@@ -144,6 +148,9 @@ func (a *Agent) writeConfig(file string, mc ManagedConfig) {
 func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 	if err == nil {
 		a.writeConfig("applied.json", cfg)
+		if len(pending) == 0 {
+			a.writeConfig("started.json", cfg)
+		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -153,6 +160,26 @@ func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 		return
 	}
 	a.status = ConfigStatus{Version: cfg.Version, PendingRestart: pending}
+}
+
+// RollbackApplied restores the persisted applied and started configurations
+// to prev (or clears them when prev.Version == 0) and records rejected as
+// failed in heartbeats.
+func (a *Agent) RollbackApplied(prev, rejected ManagedConfig, err error) {
+	if prev.Version != 0 {
+		a.writeConfig("applied.json", prev)
+		a.writeConfig("started.json", prev)
+	} else {
+		os.Remove(a.id.path("applied.json"))
+		os.Remove(a.id.path("started.json"))
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.tried = rejected.Version
+	a.status = ConfigStatus{
+		Version: prev.Version,
+		Error:   fmt.Sprintf("version %d: %v", rejected.Version, err),
+	}
 }
 
 // Run sends heartbeats, applies new managed configurations and answers
