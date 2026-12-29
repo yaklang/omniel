@@ -112,6 +112,21 @@ for (const [component, submit, filter, param] of [
   });
 }
 
+for (const protocol of ['tcp', 'udp', 'postgresql', 'dns']) {
+  test(`FlowsPage: the ${protocol} drilldown is visible and can be cleared`, async () => {
+    await act(async () => root.render(createElement(FlowsPage, { manager: false, initialProtocol: protocol })));
+    const filter = document.querySelector('option[value="dns"]').closest('select');
+    assert.equal(requests[0].query.get('protocol'), protocol);
+    assert.equal(filter.value, protocol);
+    assert.equal(filter.selectedOptions[0].textContent, protocol.toUpperCase());
+    assert.equal([...filter.options].filter((o) => o.value === protocol).length, 1);
+
+    await click('重置');
+    assert.equal(filter.value, '');
+    assert.equal(requests.at(-1).query.has('protocol'), false);
+  });
+}
+
 for (const component of [ProtocolsPage, AlertsPage]) {
   test(`${component.name}: PCAP links keep the VLAN and probe of their row`, async () => {
     const row = { ts_ns: 1, community_id: '1:x', severity: 'low', type: 'alert', protocol: 'dns' };

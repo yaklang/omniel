@@ -18,7 +18,7 @@ interface FlowsPageProps {
   onOpenFlow: (cid: string, probe?: string) => void;
 }
 
-const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb2', 'mysql', 'redis', 'quic', 'grpc', 'rdp', 'ntp', 'icmp'];
+const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb2', 'mysql', 'redis', 'quic', 'grpc', 'rdp', 'ntp', 'icmp', 'tcp', 'udp'];
 const TIME_PRESETS = [
   { label: '全部时间', ms: 0 },
   { label: '近 15m', ms: 15 * 60 * 1000 },
@@ -113,6 +113,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
     setTimeout(() => setCopiedCid(null), 1500);
   };
 
+  const protocolOptions = PROTOCOLS.includes(initialProtocol) ? PROTOCOLS : [...PROTOCOLS, initialProtocol];
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
 
   return (
@@ -162,8 +163,8 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
             setPage(1);
           }}
         >
-          {PROTOCOLS.map((p) => (
-            <option key={p || 'all'} value={p}>
+          {protocolOptions.map((p) => (
+            <option key={p} value={p}>
               {p ? p.toUpperCase() : '全部应用协议'}
             </option>
           ))}
