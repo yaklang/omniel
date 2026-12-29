@@ -169,9 +169,11 @@ type lookupKey struct {
 	bucket    int64
 }
 type round struct {
-	store   api.Store
-	cache   map[lookupKey]connection
-	warning string
+	store         api.Store
+	cache         map[lookupKey]connection
+	warning       string
+	directionTime time.Duration
+	limited       bool
 }
 
 func (r *round) connection(ctx context.Context, a api.Alert) connection {
@@ -180,11 +182,27 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	if v, ok := r.cache[key]; ok {
 		return v
 	}
-	if key.community == "" || len(r.cache) >= 200 {
+	if key.community == "" {
 		return connection{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	remaining := roundTimeout/2 - r.directionTime
+	if remaining <= 0 {
+		r.limited = true
+		return connection{}
+	}
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, min(remaining, 5*time.Second))
+	defer func() {
+		r.directionTime += time.Since(began)
+		if ctx.Err() == context.DeadlineExceeded && r.directionTime >= roundTimeout/2 {
+			r.limited = true
+		}
+		cancel()
+	}()
+	// Bound retained evidence independently of the lookup budget.
+	if len(r.cache) >= 200 {
+		clear(r.cache)
+	}
 	start, end := a.TimestampNs-around, a.TimestampNs+around
 	logs, err := r.store.QueryProtocols(ctx, api.ProtocolFilter{CommunityID: a.CommunityID, StartNs: start, EndNs: end, Page: 1, PageSize: 200})
 	var c connection

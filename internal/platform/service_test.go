@@ -317,8 +317,15 @@ func TestAdminAndDowngrade(t *testing.T) {
 	admin := login("admin")
 	in := fakeSettings("ndr")
 	body := object{"action": "link", "code": in.Code, "url": in.URL, "name": "test", "least": 3, "lookupUrl": in.LookupURL}
-	request("POST", "/api/v1/platform", body, admin, 200)
-	request("GET", "/api/v1/platform", nil, admin, 200)
+	if err := os.WriteFile(s.stateFile(), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := request("POST", "/api/v1/platform", body, admin, 200)
+	second := request("GET", "/api/v1/platform", nil, admin, 200)
+	const notice = "上报记录损坏，已重新开始"
+	if !strings.Contains(first.Body.String(), notice) || strings.Contains(second.Body.String(), notice) {
+		t.Fatal("recovery notice should appear once")
+	}
 	if b, _ := os.ReadFile(users); !bytes.Equal(original, b) {
 		t.Fatal("modified user records")
 	}

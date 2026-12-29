@@ -43,7 +43,7 @@ type Manager struct {
 	live       map[string]*liveProbe
 	tasks      map[string]*task
 	indicators []byte
-	revision   string
+	revision   *string
 }
 
 // liveProbe is what the manager knows about a probe since its own start.
@@ -298,6 +298,6 @@ func (m *Manager) PublishIndicators(data []byte) {
 		revision = hex.EncodeToString(sum[:])
 	}
 	m.mu.Lock()
-	m.indicators, m.revision = data, revision
+	m.indicators, m.revision = data, &revision
 	m.mu.Unlock()
 }

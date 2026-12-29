@@ -66,12 +66,15 @@ type Agent struct {
 	base *url.URL
 	id   identity
 
-	mu         sync.Mutex
-	client     *http.Client // mTLS, nil until enrolled
-	status     ConfigStatus
-	tried      uint64 // last managed version fetched, applied or not
-	kick       chan struct{}
-	indicators string
+	mu            sync.Mutex
+	client        *http.Client // mTLS, nil until enrolled
+	status        ConfigStatus
+	tried         uint64 // last managed version fetched, applied or not
+	kick          chan struct{}
+	indicators    string
+	retryRevision string
+	retryAt       time.Time
+	retryWait     time.Duration
 }
 
 // New loads the identity in cfg.StateDir, if any.
@@ -199,8 +202,8 @@ func (a *Agent) beat(ctx context.Context, node Node) error {
 	if err := a.call(ctx, http.MethodPost, PathHeartbeat, hb, &resp); err != nil {
 		return err
 	}
-	if target, ok := node.(interface{ ReplaceIndicators([]byte) error }); ok && resp.Indicators != a.indicators {
-		if err := a.syncIndicators(ctx, resp.Indicators, target.ReplaceIndicators); err != nil {
+	if target, ok := node.(interface{ ReplaceIndicators([]byte) error }); ok {
+		if err := a.updateIndicators(ctx, resp.Indicators, target.ReplaceIndicators); err != nil {
 			slog.Warn("manager indicators unavailable")
 		}
 	}
@@ -436,6 +439,30 @@ func errorClass(err error) string {
 		return ErrClassMixed
 	}
 	return ErrClassOther
+}
+
+// An old manager or one without a confirmed snapshot omits the revision.
+// Only an explicit empty revision revokes the previous feed.
+func (a *Agent) updateIndicators(ctx context.Context, revision *string, replace func([]byte) error) error {
+	if revision == nil {
+		return nil
+	}
+	if a.retryRevision != *revision {
+		a.retryRevision = *revision
+		a.retryWait = 0
+		a.retryAt = time.Time{}
+	}
+	if a.indicators == *revision || time.Now().Before(a.retryAt) {
+		return nil
+	}
+	if err := a.syncIndicators(ctx, *revision, replace); err != nil {
+		a.retryWait = min(10*time.Minute, max(30*time.Second, 2*a.retryWait))
+		a.retryAt = time.Now().Add(a.retryWait)
+		return err
+	}
+	a.retryWait = 0
+	a.retryAt = time.Time{}
+	return nil
 }
 
 func (a *Agent) syncIndicators(ctx context.Context, revision string, replace func([]byte) error) error {

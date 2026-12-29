@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,9 +19,12 @@ import (
 	"github.com/yaklang/omniel/internal/intel"
 )
 
+const roundTimeout = 50 * time.Second
 const feedName = intel.PlatformName
 
 type status struct {
+	through         int64
+	limited         bool
 	URL             string            `json:"url"`
 	Group           string            `json:"group"`
 	Name            string            `json:"name"`
@@ -54,6 +60,7 @@ type Service struct {
 	feed            *intel.PlatformFeed
 	publish         func([]byte)
 	changing        bool
+	recovered       bool
 	cancelPoll      context.CancelFunc
 	pollDone        chan struct{}
 	local, override config
@@ -87,6 +94,11 @@ func New(dir, version string, tls bool, store api.Store, feed *intel.PlatformFee
 		}
 		if err == nil && c.PlatformURL != "" {
 			err = s.activate(local)
+		} else if c.PlatformURL == "" {
+			// Deployment-only grants may have been removed while stopped.
+			if _, statErr := os.Stat(s.intelFile()); statErr == nil {
+				err = s.clearFeed()
+			}
 		}
 	}
 	if err != nil {
@@ -112,14 +124,10 @@ func (s *Service) activate(local config) error {
 	}
 	active := !c.Disabled
 	same := active && !s.cfg.Disabled && c.PlatformURL == s.cfg.PlatformURL && c.Group.ID == s.cfg.Group.ID
-	keepFeed := same && c.has("intel") && c.grant("intel").Token == s.cfg.grant("intel").Token
-	if !keepFeed {
+	keepFeed := same && c.has("intel") && c.feedID() == s.cfg.feedID()
+	if !keepFeed || c.grant("intel").Token != s.cfg.grant("intel").Token {
 		s.lastPull = time.Time{}
 		s.pullError = nil
-		_, _ = s.feed.Replace(nil)
-		if s.publish != nil {
-			s.publish(nil)
-		}
 	}
 	keepLookup := same && c.LookupToken != "" && c.LookupToken == s.cfg.LookupToken
 	if !keepLookup {
@@ -129,13 +137,17 @@ func (s *Service) activate(local config) error {
 			s.lookup.Store(nil)
 		}
 	}
-	s.local, s.cfg, s.cur = local, c, cur
 	st := status{
 		URL: c.PlatformURL, Name: c.Name, Group: c.Group.Name, Managed: s.managed, Locked: s.override.capabilities(),
 		Local: !local.Disabled && len(local.capabilities()) > 0, Enabled: active,
 		Least: c.Least, Rules: c.Rules, AlertsOnly: c.AlertsOnly,
 		Alerts: c.has("alerts"), Intel: c.has("intel"), LookupAvailable: s.tls && !s.fleet, Lookup: s.lookup.Load() != nil,
 	}
+	var feedErr error
+	if !keepFeed {
+		feedErr = s.restoreFeed(c, &st)
+	}
+	s.local, s.cfg, s.cur = local, c, cur
 	s.mu.Lock()
 	if keepFeed {
 		st.Synced, st.Indicators = s.status.Synced, s.status.Indicators
@@ -145,7 +157,7 @@ func (s *Service) activate(local config) error {
 	}
 	s.status = st
 	s.mu.Unlock()
-	s.refresh(nil)
+	s.refresh(feedErr)
 	return nil
 }
 
@@ -157,30 +169,11 @@ func (s *Service) refresh(err error) {
 	if err != nil {
 		st.Error = err.Error()
 	}
+	st.through = s.cur.Through
 	st.Rows = append([]recent{}, s.cur.Rows...)
 	st.Reporting = activity{Last: s.cur.Last, Minutes: s.cur.Delivered}.view(time.Now())
 	st.Verified = s.cur.Verified
 	st.Verification = s.cur.Verification
-}
-
-func (s *Service) pull(ctx context.Context, now time.Time) error {
-	s.lastPull = now
-	_, csv, err := s.request(ctx, s.cfg.PlatformURL, "intel?format=csv", s.cfg.grant("intel"), nil)
-	if err != nil {
-		return err
-	}
-	count, err := s.feed.Replace(csv)
-	if err != nil {
-		return errors.New("情报格式错误或情报源重名")
-	}
-	if s.publish != nil {
-		s.publish(csv)
-	}
-	s.mu.Lock()
-	s.status.Indicators = count
-	s.status.Synced = now
-	s.mu.Unlock()
-	return nil
 }
 
 func (s *Service) poll(ctx context.Context) {
@@ -189,7 +182,7 @@ func (s *Service) poll(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, roundTimeout)
 	s.cancelPoll = cancel
 	s.pollDone = make(chan struct{})
 	s.mu.Unlock()
@@ -204,7 +197,10 @@ func (s *Service) poll(ctx context.Context) {
 	now := time.Now().UTC()
 	var failure error
 	record := func(err error) {
-		if failure == nil {
+		if failure == nil && err != nil {
+			if ctx.Err() == context.DeadlineExceeded {
+				err = errRound
+			}
 			failure = err
 		}
 	}
@@ -225,6 +221,9 @@ func (s *Service) poll(ctx context.Context) {
 			record(errExpired)
 		} else {
 			err := s.report(ctx, r, now)
+			s.mu.Lock()
+			s.status.limited = r.limited
+			s.mu.Unlock()
 			record(err)
 			if err == nil && ctx.Err() == nil {
 				record(s.dispositions(ctx, now))
@@ -309,9 +308,31 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	view := s.status
-	view.Queries = view.Queries.view(time.Now())
+	now := time.Now()
+	view.Queries = view.Queries.view(now)
+	view.Warning = view.warnings(now, s.recovered)
+	s.recovered = false
 	s.mu.Unlock()
 	write(w, 200, view)
+}
+
+func (st status) warnings(now time.Time, recovered bool) string {
+	var messages []string
+	if st.Warning != "" {
+		messages = append(messages, st.Warning)
+	}
+	if recovered {
+		messages = append(messages, "上报记录损坏，已重新开始")
+	}
+	if st.Enabled && st.Alerts {
+		if lag := now.Sub(time.Unix(0, st.through)); st.through != 0 && lag > 5*time.Minute {
+			messages = append(messages, fmt.Sprintf("上报落后 %d 分钟", int(lag/time.Minute)))
+		}
+		if st.limited {
+			messages = append(messages, "方向查询时间已用完，部分告警方向未知")
+		}
+	}
+	return strings.Join(messages, "。")
 }
 
 var errBusy = errors.New("正在更新配置，请稍后重试")

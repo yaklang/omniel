@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -63,6 +65,8 @@ func origin(raw string) bool {
 	return host != "" && host != "localhost" && !strings.HasSuffix(host, ".localhost") && !strings.Contains(host, ":")
 }
 
+var errRound = errors.New("本轮同步时间已用完，下轮继续")
+var errTimeout = errors.New("平台响应超时")
 var errConnect = errors.New("无法连接平台，请检查地址和证书")
 var errExpired = errors.New("平台令牌已过期或失效，请重新接入")
 var errCode = errors.New("接入码无效或已过期")
@@ -110,8 +114,14 @@ func (s *Service) request(ctx context.Context, base, path string, g grant, body 
 	if g.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+g.Token)
 	}
-	res, err := s.client.Do(req)
+	// A dial or TLS timeout must look like any other connection failure.
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) { sent.Store(info.Err == nil) }}
+	res, err := s.client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
+		if sent.Load() && os.IsTimeout(err) {
+			return 0, nil, errTimeout
+		}
 		return 0, nil, errConnect
 	}
 	defer res.Body.Close()
@@ -141,6 +151,9 @@ func (s *Service) request(ctx context.Context, base, path string, g grant, body 
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, int64(limit+1)))
 	if err != nil {
+		if os.IsTimeout(err) {
+			return code, nil, errTimeout
+		}
 		return code, nil, errConnect
 	}
 	if len(b) > limit {

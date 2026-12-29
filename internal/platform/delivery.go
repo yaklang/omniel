@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,10 +18,11 @@ import (
 )
 
 const (
-	overlap = int64(15 * time.Minute)
-	repeat  = int64(24 * time.Hour)
-	oldest  = 7*repeat - int64(time.Hour)
-	maxKeys = 100000
+	overlap        = int64(15 * time.Minute)
+	repeat         = int64(24 * time.Hour)
+	oldest         = 7 * repeat
+	checkpointKeys = 5000
+	maxKeys        = 100000
 )
 
 type activity struct {
@@ -81,7 +84,12 @@ type queued struct {
 }
 type cursor struct {
 	Owner                   string
-	Through                 int64
+	Through                 int64 // Last completed window end, inclusive.
+	Floor                   int64 // Never replay timestamps evicted under memory pressure.
+	Next                    int64 // First unfinished range, including an interrupted replay.
+	Page                    int   // Only used for a burst at a single nanosecond.
+	Generation              string
+	newSeen, newSent        map[string]int64
 	Seen, Sent              map[string]int64
 	Pending                 []queued
 	Rows                    []recent
@@ -91,18 +99,21 @@ type cursor struct {
 }
 
 func (s *Service) stateFile() string { return filepath.Join(s.dir, "link-state.json") }
+func (s *Service) batchFile() string { return filepath.Join(s.dir, "link-inflight.json") }
+
 func (s *Service) readCursor(c config) (cursor, error) {
 	var cur cursor
+	owner := c.owner()
 	b, err := os.ReadFile(s.stateFile())
 	if err == nil {
-		if json.Unmarshal(b, &cur) != nil {
-			return cur, errState
+		if json.Unmarshal(b, &cur) != nil || cur.Owner == "" {
+			return s.restartCursor(owner, s.stateFile())
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return cur, errState
+		return cursor{}, errState
 	}
-	if cur.Owner != c.owner() {
-		cur = cursor{Owner: c.owner()}
+	if cur.Owner != owner {
+		cur = cursor{Owner: owner}
 	}
 	if cur.Seen == nil {
 		cur.Seen = map[string]int64{}
@@ -113,17 +124,88 @@ func (s *Service) readCursor(c config) (cursor, error) {
 	if cur.Delivered == nil {
 		cur.Delivered = map[int64]int{}
 	}
+	cur.newSeen, cur.newSent = map[string]int64{}, map[string]int64{}
+	if cur.Generation != "" {
+		b, err = os.ReadFile(s.batchFile())
+		if err == nil {
+			var batch cursor
+			if json.Unmarshal(b, &batch) != nil || batch.Generation == "" || batch.Delivered == nil || batch.Seen == nil || batch.Sent == nil {
+				return s.restartCursor(owner, s.batchFile())
+			}
+			if batch.Owner == owner && batch.Generation == cur.Generation {
+				maps.Copy(cur.Seen, batch.Seen)
+				maps.Copy(cur.Sent, batch.Sent)
+				batch.newSeen, batch.newSent = batch.Seen, batch.Sent
+				batch.Seen, batch.Sent = cur.Seen, cur.Sent
+				cur = batch
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return cursor{}, errState
+		}
+	}
 	cur.expire(time.Now())
 	return cur, nil
 }
-func (s *Service) checkpoint() error {
-	s.cur.expire(time.Now())
-	b, err := json.Marshal(s.cur)
-	if err != nil || save(s.stateFile(), b) != nil {
+
+func (s *Service) restartCursor(owner, path string) (cursor, error) {
+	if os.Rename(path, path+".corrupt-"+uuid.NewString()) != nil {
+		return cursor{}, errState
+	}
+	now := time.Now().UnixNano()
+	cur := cursor{Owner: owner, Floor: now, Through: now, Seen: map[string]int64{}, Sent: map[string]int64{}, Delivered: map[int64]int{}}
+	if err := s.saveCursor(&cur); err != nil {
+		return cursor{}, err
+	}
+	s.mu.Lock()
+	s.recovered = true
+	s.mu.Unlock()
+	return cur, nil
+}
+
+func (c *cursor) mark(uid, conversation string, ts int64) {
+	c.Seen[uid], c.newSeen[uid] = ts, ts
+	if conversation != "" {
+		c.Sent[conversation], c.newSent[conversation] = ts, ts
+	}
+}
+
+// Keep the exact outstanding payload durable without rewriting both full
+// maps twice per request. Each delta is cumulative since the last snapshot.
+func (s *Service) saveBatch() error {
+	c := s.cur
+	if c.Generation == "" || len(c.newSeen) >= checkpointKeys {
+		return s.checkpoint()
+	}
+	c.Seen, c.Sent = c.newSeen, c.newSent
+	b, err := json.Marshal(c)
+	if err != nil || save(s.batchFile(), b) != nil {
 		return errState
 	}
 	return nil
 }
+
+func (s *Service) checkpoint() error { return s.saveCursor(&s.cur) }
+func (s *Service) saveCursor(c *cursor) error {
+	c.expire(time.Now())
+	// Never evict a timestamp while one of its pages is still in flight.
+	complete := c.Through
+	if c.Next > 0 {
+		complete = min(complete, c.Next-1)
+	}
+	c.Floor = max(c.Floor, prune(c.Seen, c.Through-overlap, complete), prune(c.Sent, c.Through-overlap-repeat, complete))
+	snapshot := *c
+	snapshot.Generation = uuid.NewString()
+	b, err := json.Marshal(snapshot)
+	if err != nil || save(s.stateFile(), b) != nil {
+		return errState
+	}
+	// A crash before removal leaves a delta with a different generation.
+	c.Generation = snapshot.Generation
+	c.newSeen, c.newSent = map[string]int64{}, map[string]int64{}
+	_ = os.Remove(s.batchFile())
+	return nil
+}
+
 func (c *cursor) expire(now time.Time) {
 	for len(c.Rows) > 0 && now.Sub(c.Rows[len(c.Rows)-1].Time) > 24*time.Hour {
 		c.Rows = c.Rows[:len(c.Rows)-1]
@@ -138,23 +220,30 @@ func (c *cursor) expire(now time.Time) {
 		}
 	}
 }
-func prune(m map[string]int64, cut int64) {
+
+func prune(m map[string]int64, cut, complete int64) int64 {
 	for k, t := range m {
-		if t < cut {
+		if t < cut && t <= complete {
 			delete(m, k)
 		}
 	}
 	if len(m) <= maxKeys {
-		return
+		return 0
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+	times := make([]int64, 0, len(m))
+	for _, t := range m {
+		times = append(times, t)
 	}
-	sort.Slice(keys, func(i, j int) bool { return m[keys[i]] < m[keys[j]] })
-	for _, k := range keys[:len(keys)-maxKeys] {
-		delete(m, k)
+	slices.Sort(times)
+	boundary := min(complete, times[len(times)-maxKeys-1])
+	var floor int64
+	for k, t := range m {
+		if t <= boundary {
+			delete(m, k)
+			floor = max(floor, t)
+		}
 	}
+	return floor
 }
 
 func (s *Service) deliver(ctx context.Context, r *round) error {
@@ -211,7 +300,7 @@ func (s *Service) deliver(ctx context.Context, r *round) error {
 				kept := c.Pending[:0]
 				for i, v := range c.Pending {
 					if invalid[i+1] {
-						c.Seen[v.UID] = v.Row.Time.UnixNano()
+						c.mark(v.UID, "", v.Row.Time.UnixNano())
 					} else {
 						kept = append(kept, v)
 					}
@@ -229,10 +318,7 @@ func (s *Service) deliver(ctx context.Context, r *round) error {
 				}
 				for i, v := range c.Pending[:size] {
 					ts := v.Row.Time.UnixNano()
-					c.Seen[v.UID] = ts
-					if v.Conversation != "" {
-						c.Sent[v.Conversation] = ts
-					}
+					c.mark(v.UID, v.Conversation, ts)
 					v.Row.Result.ID = ack.Events[i].ID
 					c.Rows = append(c.Rows, v.Row)
 				}
@@ -242,7 +328,7 @@ func (s *Service) deliver(ctx context.Context, r *round) error {
 				c.Delivered[c.Last.Unix()/60] += size
 				c.Pending = c.Pending[size:]
 			}
-			if err := s.checkpoint(); err != nil {
+			if err := s.saveBatch(); err != nil {
 				return err
 			}
 			break
@@ -253,9 +339,12 @@ func (s *Service) deliver(ctx context.Context, r *round) error {
 
 func (s *Service) window(ctx context.Context, r *round, start, end int64) error {
 	if ctx.Err() != nil {
-		return errors.New("上报超时，下轮继续")
+		return ctx.Err()
 	}
 	f := api.AlertFilter{StartNs: start, EndNs: end, Page: 1, PageSize: 200}
+	if start == end && start == s.cur.Next {
+		f.Page = max(1, s.cur.Page)
+	}
 	page, err := s.store.QueryAlerts(ctx, f)
 	if err != nil {
 		return errStore
@@ -281,14 +370,14 @@ func (s *Service) window(ctx context.Context, r *round, start, end int64) error 
 			break
 		}
 		f.Page++
+		s.cur.Page = f.Page
 		page, err = s.store.QueryAlerts(ctx, f)
 		if err != nil {
 			return errStore
 		}
 	}
 	s.cur.Through = max(s.cur.Through, end)
-	prune(s.cur.Seen, s.cur.Through-overlap)
-	prune(s.cur.Sent, s.cur.Through-overlap-repeat)
+	s.cur.Next, s.cur.Page = end+1, 0
 	return nil
 }
 
@@ -307,7 +396,7 @@ func (s *Service) forward(ctx context.Context, r *round, items []api.Alert) erro
 		seen[uid] = true
 		n, raised := level(a, s.cfg)
 		if s.cfg.Rules[ruleID(a)] == "ignore" || !raised && s.cfg.AlertsOnly {
-			c.Seen[uid] = a.TimestampNs
+			c.mark(uid, "", a.TimestampNs)
 			continue
 		}
 		v := queued{UID: uid, Row: recent{Time: time.Unix(0, a.TimestampNs).UTC(), Title: printable(a.Signature), Severity: a.Severity, Source: a.SrcIP, Raised: raised}}
@@ -318,25 +407,28 @@ func (s *Service) forward(ctx context.Context, r *round, items []api.Alert) erro
 				last, ok = c.Sent[v.Conversation]
 			}
 			if delta := a.TimestampNs - last; ok && delta > -repeat && delta < repeat {
-				c.Seen[uid] = a.TimestampNs
+				c.mark(uid, "", a.TimestampNs)
 				continue
 			}
 			sent[v.Conversation] = a.TimestampNs
 		}
 		v.Event, _ = json.Marshal(r.finding(ctx, a, uid, n, raised))
 		if len(v.Event) > 64<<10 {
-			c.Seen[uid] = a.TimestampNs
+			c.mark(uid, "", a.TimestampNs)
 			r.warning = "已跳过超长告警"
 			continue
 		}
 		c.Pending = append(c.Pending, v)
 	}
 	if len(c.Pending) == 0 {
+		if len(c.newSeen) >= checkpointKeys {
+			return s.checkpoint()
+		}
 		return nil
 	}
 	// Freeze the exact payload before the first attempt. More protocol
 	// evidence may appear between a lost acknowledgement and a restart.
-	if err := s.checkpoint(); err != nil {
+	if err := s.saveBatch(); err != nil {
 		return err
 	}
 	return s.deliver(ctx, r)
@@ -344,16 +436,21 @@ func (s *Service) forward(ctx context.Context, r *round, items []api.Alert) erro
 
 func (s *Service) report(ctx context.Context, r *round, now time.Time) error {
 	end := now.Add(-15 * time.Second).UnixNano()
+	cutoff := now.UnixNano() - oldest
 	c := &s.cur
-	if c.Through == 0 || c.Through > end {
+	if c.Through == 0 {
+		c.Next = end - overlap
+		c.Through = c.Next - 1
+	} else if c.Through > end {
 		c.Through = end
+		c.Next, c.Page = 0, 0
 	}
-	if c.Through < end-oldest {
+	if c.Through < cutoff {
 		r.warning = "已跳过超过七天的告警"
 	}
 	valid := c.Pending[:0]
 	for _, v := range c.Pending {
-		if v.Row.Time.UnixNano() >= end-oldest {
+		if v.Row.Time.UnixNano() >= cutoff {
 			valid = append(valid, v)
 		} else {
 			r.warning = "已跳过超过七天的告警"
@@ -363,7 +460,28 @@ func (s *Service) report(ctx context.Context, r *round, now time.Time) error {
 	if err := s.deliver(ctx, r); err != nil {
 		return err
 	}
-	return s.window(ctx, r, max(end-oldest, c.Through-overlap), end)
+	start := max(cutoff, c.Through-overlap, c.Floor+1, c.Next)
+	if start > end {
+		return nil
+	}
+	if start != c.Next {
+		c.Page = 0
+	}
+	c.Next = start
+	// Resume a partially consumed timestamp before widening the query.
+	if c.Page > 1 {
+		if err := s.window(ctx, r, start, start); err != nil {
+			return err
+		}
+		start++
+	}
+	if start <= end {
+		if err := s.window(ctx, r, start, end); err != nil {
+			return err
+		}
+	}
+	c.Next = 0
+	return nil
 }
 
 // Only retain same-origin links without credentials or query parameters.

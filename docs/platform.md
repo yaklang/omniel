@@ -41,9 +41,15 @@ Probes get no platform credentials. Traffic Query v1 is single-sensor only.
 
 The worker reads stored alerts every 30 seconds and allows 15 seconds for
 connections to settle. It rereads a 15-minute overlap, including the first
-run. Alerts stored later than the overlap can be missed. On recovery it
-catches up from the last completed window, up to seven days less one hour.
-It saves the exact outstanding batch before posting and retries it unchanged
+run. An interrupted scan resumes at its first unfinished range, oldest first.
+The console shows the delay when delivery falls more than five minutes behind.
+After seven days the worker skips expired alerts and reports the gap.
+Both deduplication maps use a 100,000-key limit. When the limit is reached,
+the worker drops the oldest complete timestamps together and moves the start
+of future replays past them. Late inserts before this boundary or outside
+the overlap can be missed. A burst at a single timestamp stays together
+until all of its pages have been processed.
+The worker saves the exact outstanding batch before posting and retries it unchanged
 after an outage. The platform deduplicates ambiguous acknowledgements. A
 rejected line is skipped only on explicit validation or size rejection.
 
@@ -52,11 +58,20 @@ severities and anomalies are evidence. Repeated evidence for one rule,
 host pair, transport and service port is sent once per day. Direction is
 declared inbound only for public-to-nonpublic TCP with a consistent client
 endpoint and a server answer. Missing, incomplete or conflicting connection
-data leaves direction unknown. The worker queries dispositions for up to
+data leaves direction unknown. Direction lookups can use up to half the
+50-second sync budget. If this budget runs out, the console warns that
+some directions are unknown. The worker queries dispositions for up to
 200 recent records no more than once per minute. Times are UTC.
 
 With indicator access enabled, a CSV snapshot is refreshed every minute.
-The last valid snapshot remains active during an outage. Reserve the feed
+Managers and standalone sensors restore the last valid snapshot during an
+outage, including after a restart. They discard expired indicators and
+require the same origin, group and indicator integration. Disabling the
+link, changing that identity or losing access clears the saved snapshot.
+A heartbeat without a revision leaves probe indicators unchanged, including
+when connected to an older manager. An explicit empty revision clears them.
+Failed downloads back off from 30 seconds to ten minutes. A new revision
+is tried immediately. Reserve the feed
 name `openxdr` for this integration. Remove any manual source with that name
 before enabling built-in indicator updates. Manual and confirmed indicators
 use their severity tags. Hits on already blocked addresses remain evidence.
@@ -75,9 +90,12 @@ packet data are excluded.
 
 In `auth.dir`, `link.json` contains settings sealed with AES-256-GCM.
 `link-state.json` contains the cursor, pending sanitized events, counts and
-recent dispositions. Each deduplication map retains at most 100,000 keys.
-Recent rows expire after 24 hours. Treat this state as sensitive telemetry.
-Files are replaced atomically with mode 0600.
+recent dispositions. During delivery, `link-inflight.json` holds the latest
+changes for the same checkpoint. If the cursor is corrupt, Omniel keeps
+the damaged file under a unique name, resumes from the current time and
+shows a one-time warning. Recent rows expire after 24 hours. The last
+validated indicator snapshot is stored in `link-intel.json`. Treat this
+state as sensitive telemetry. Files are replaced atomically with mode 0600.
 
 By default a random 32-byte `link.key` is generated alongside the settings.
 This only protects against disclosure of `link.json` on its own. For

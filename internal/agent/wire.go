@@ -109,8 +109,8 @@ type ConfigStatus struct {
 }
 
 type HeartbeatResponse struct {
-	Indicators    string `json:"indicators,omitempty"`
-	ConfigVersion uint64 `json:"config_version"`
+	Indicators    *string `json:"indicators,omitempty"`
+	ConfigVersion uint64  `json:"config_version"`
 }
 
 // ManagedConfig is the probe's effective managed configuration: a YAML
