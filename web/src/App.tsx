@@ -96,6 +96,7 @@ function routeToUrl(r: Route): string {
 const HEALTH_INTERVAL_MS = 15000;
 
 export const App: React.FC = () => {
+  const [searchId, setSearchId] = useState(0);
   const [route, setRoute] = useState<Route>(() => parseLocation());
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const { me } = useAuth();
@@ -166,10 +167,14 @@ export const App: React.FC = () => {
       <span>{label}</span>
     </button>
   );
-  const search = (text: string) =>
-    navigate(/^\d+:/.test(text) && !text.includes('::') && text.length > 20
-      ? { page: 'flow-detail', communityId: text, from: 'flows' }
-      : { page: 'flows', ip: text });
+  const search = (text: string) => {
+    if (/^1:[A-Za-z0-9+\/]{27}=$/.test(text)) {
+      navigate({ page: 'flow-detail', communityId: text, from: 'flows' });
+      return;
+    }
+    setSearchId((id) => id + 1);
+    navigate({ page: 'flows', ip: text });
+  };
 
   return (
     <div className="app-shell">
@@ -211,7 +216,7 @@ export const App: React.FC = () => {
             />
           )}
           {route.page === 'flows' && (
-            <FlowsPage manager={health?.backend === 'manager'} initialProtocol={route.protocol} initialIp={route.ip} onOpenFlow={openFlow} />
+            <FlowsPage key={searchId} manager={health?.backend === 'manager'} initialProtocol={route.protocol} initialIp={route.ip} onOpenFlow={openFlow} />
           )}
           {route.page === 'flow-detail' && (
             <FlowDetailPage

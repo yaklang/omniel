@@ -136,6 +136,42 @@ const open = async (role, path, overview = {}) => {
 };
 const row = (text) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(text));
 
+const enterText = (input, value) => act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new window.Event('input', { bubbles: true }));
+});
+const search = async (text) => {
+  const input = document.querySelector('.topbar-search input');
+  await enterText(input, text);
+  await act(async () => {
+    input.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+  });
+};
+const ipFilter = () => document.querySelector('input[placeholder^="IP 地址"]');
+
+test('topbar distinguishes a full IPv6 address from a Community ID v1', async () => {
+  await open('analyst', '/');
+  const ip = '2001:db8:1:2:3:4:5:6789';
+  await search(ip);
+  assert.equal(window.location.pathname, '/flows');
+  assert.equal(ipFilter().value, ip);
+  await search('1:abcdefghijklmnopqrstuvwxy+/=');
+  assert.equal(window.location.pathname, '/flows/detail');
+});
+
+test('repeating a topbar search reapplies the IP and reloads flows', async () => {
+  await open('analyst', '/');
+  await search(endpoints.src_ip);
+  for (const edit of [() => click(button('重置')), () => enterText(ipFilter(), endpoints.dst_ip), () => {}]) {
+    await edit();
+    const before = count('GET /api/v1/flows');
+    await search(endpoints.src_ip);
+    assert.equal(ipFilter().value, endpoints.src_ip);
+    assert.equal(count('GET /api/v1/flows'), before + 1);
+  }
+});
+
 // [page, element, the page it leads an analyst to]
 const LINKS = [
   ['/', 'recent alert', () => row('signature_a'), '/flows/detail'],
