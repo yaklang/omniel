@@ -237,6 +237,28 @@ func TestWebhookChannel(t *testing.T) {
 	}
 }
 
+func TestWebhookHostHeader(t *testing.T) {
+	const host = "alerts.example.test"
+	var target string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != host {
+			t.Errorf("%s: Host = %q, want %q", r.URL.Path, r.Host, host)
+		}
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+		}
+	}))
+	target = "http://" + srv.Listener.Addr().String() + "/new"
+	srv.Start()
+	defer srv.Close()
+	client := newHTTPClient()
+	defer client.CloseIdleConnections()
+	s := newWebhookSender(ChannelConfig{URL: srv.URL, Headers: map[string]string{"hOsT": host}}, client)
+	if err := s.Send(context.Background(), Notification{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHTTPChannelRedirects(t *testing.T) {
 	alert := sampleAlert("Redirected", detect.SeverityHigh, "10.0.0.1", "10.0.0.2")
 	for _, typ := range []string{ChannelWebhook, ChannelFeishu} {

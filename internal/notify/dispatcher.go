@@ -183,6 +183,10 @@ func newHTTPClient() *http.Client {
 				last.Scheme == "https" && req.URL.Scheme != "https" {
 				return http.ErrUseLastResponse
 			}
+			// net/http resets a custom Host on absolute redirects.
+			if first := via[0]; first.Host != first.URL.Host {
+				req.Host = first.Host
+			}
 			return nil
 		},
 		Transport: &http.Transport{
