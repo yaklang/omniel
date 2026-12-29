@@ -75,13 +75,15 @@ another one fetches it and lays it over its local file and flags:
   and extracted files beyond the size limits are only removed, once the
   probe has started. Falling back to smaller local limits never removes
   any: these stay until new ones replace them, and the limits the probe
-  last ran with go on in the same directories. With the
-  local configuration, existing tables keep their retention and the local
-  `clickhouse.ttl_days` only applies to new tables, including those left by
-  starts that failed, so no stored logs expire early. New tables have no
-  retention until the probe has started. The next start with an accepted configuration
-  sets `clickhouse.ttl_days` on every table again; until then it is
-  reported as pending a restart.
+  last ran with go on in the same directories. New tables have no
+  retention until the probe has started. With the local configuration,
+  tables that have a retention keep it, so no stored logs expire early.
+  Those without one yet, new or left by a start that failed or stopped
+  early, get the `clickhouse.ttl_days` the probe last started with in that
+  database (recorded in `manager.state_dir`), or the local one if it never
+  did. The next start with an accepted configuration sets
+  `clickhouse.ttl_days` on every table again; until then it is reported as
+  pending a restart.
 
 The `manager` section is always local. A probe that starts while the
 manager is unreachable uses the last configuration it fetched (cached in

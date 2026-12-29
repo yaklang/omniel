@@ -167,6 +167,10 @@ func (m *managed) nextFallback() (Config, bool) {
 	if m.hasFailed(eff) {
 		return Config{}, false
 	}
+	// Tables may still wait for the TTL of an earlier start that stored logs.
+	if days, ok := m.agent.Retention(eff.ClickHouse.Database); ok {
+		eff.ClickHouse.TTLDays = days
+	}
 	m.boot = agent.ManagedConfig{}
 	return eff, true
 }
@@ -178,12 +182,13 @@ func (m *managed) hasFailed(c Config) bool {
 
 // localFallbackConfig is cfg with the database mc assigns. The local ttl_days
 // may be shorter than the one the logs there were kept with, so it only
-// applies to new tables, including those left by starts that failed. Likewise the local size limits may be smaller than
-// those the stored packets and files were kept under, so these stay, and the
-// limits of started, which the probe last ran with, go on in the same
-// directories. Releases without started.json only left applied, which may
-// have been waiting for a restart: it can raise the local limits, not lower
-// them.
+// applies to new tables, including those left by starts that failed, and only
+// in a database the probe never started with (see nextFallback). Likewise the
+// local size limits may be smaller than those the stored packets and files
+// were kept under, so these stay, and the limits of started, which the probe
+// last ran with, go on in the same directories. Releases without started.json
+// only left applied, which may have been waiting for a restart: it can raise
+// the local limits, not lower them.
 func localFallbackConfig(cfg Config, mc, started, applied agent.ManagedConfig) Config {
 	var doc struct {
 		ClickHouse struct {
@@ -268,8 +273,14 @@ func (m *managed) rollbackStart(openErr error) (Config, bool) {
 	return next, true
 }
 
-// opened records that the node opened with the current configuration.
-func (m *managed) opened() { m.agent.Started(m.boot) }
+// opened records that the node opened with the current configuration, before
+// it stores anything.
+func (m *managed) opened() {
+	m.agent.Started(m.boot)
+	if err := m.agent.SaveRetention(m.run.ClickHouse.Database, m.run.ClickHouse.TTLDays); err != nil {
+		slog.Error("clickhouse.ttl_days not recorded", "database", m.run.ClickHouse.Database, "err", err)
+	}
+}
 
 // overlay decodes the managed YAML over base, like the file over defaults.
 func overlay(base Config, mc agent.ManagedConfig) (Config, error) {

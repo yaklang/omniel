@@ -399,7 +399,8 @@ func (n *node) keepTTL() bool { return n.mgr != nil || n.cfg.ClickHouse.KeepTTL 
 
 // applyTTL sets clickhouse.ttl_days on the tables of a managed probe that
 // started, retrying until ctx is done. The local fallback only sets it on
-// tables that no configuration has started with yet.
+// tables whose TTL is still pending, because no configuration has started with
+// them yet or the last one that did stopped before it set theirs.
 func (n *node) applyTTL(ctx context.Context) {
 	for {
 		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, n.cfg.ClickHouse.KeepTTL)
