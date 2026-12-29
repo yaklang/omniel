@@ -104,7 +104,7 @@ func TestFleetAssetsWithoutIdentity(t *testing.T) {
 		for _, sql := range asset.DDL(name, 0) {
 			exec(sql)
 		}
-		exec(fmt.Sprintf("INSERT INTO %s.assets (ip, hostnames, macs, identity) VALUES ('10.1.0.%d', ['host-%s'], ['02:00:00:00:00:0%d'], ['modbus Vendor Name: Acme'])", name, i+1, probe, i+1))
+		exec(fmt.Sprintf("INSERT INTO %s.assets (ip, hostnames, macs, os_hints, identity) VALUES ('10.1.0.%d', ['host-%s'], ['02:00:00:00:00:0%d'], ['ua: \\xff'], ['modbus Vendor Name: Acme'])", name, i+1, probe, i+1))
 	}
 	store, err := cfg.Store()
 	if err != nil {

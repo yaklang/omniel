@@ -202,8 +202,9 @@ func (f Filter) where(s *Store) (string, map[string]string, error) {
 		key := "ip" + s.sourceColumn()
 		identity := "identity"
 		if s.probePrefix != "" {
-			// The fleet table lacks the column while a probe's table does.
-			identity = "JSONExtract(formatRowNoNewline('JSONEachRow', *), 'identity', 'Array(String)')"
+			// The fleet table lacks the column while a probe's table does. The
+			// other columns may hold bytes that are not UTF-8.
+			identity = "JSONExtract(toValidUTF8(formatRowNoNewline('JSONEachRow', *)), 'identity', 'Array(String)')"
 		}
 		conds = append(conds, "(positionCaseInsensitive(replaceOne(IPv6NumToString(ip), '::ffff:', ''), {q:String}) > 0"+
 			" OR arrayExists(x -> positionCaseInsensitive(x, {q:String}) > 0, arrayConcat(hostnames, macs, "+identity+"))"+
