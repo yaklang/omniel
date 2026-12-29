@@ -132,6 +132,44 @@ func TestEnrollmentEndsWithFirstUse(t *testing.T) {
 	}
 }
 
+func TestFailedEnrollCloseSaveKeepsStateConsistent(t *testing.T) {
+	m, _, _ := startManager(t)
+	csr := newCSR(t, "p1")
+	first := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+	wantKey := m.st.Probes["p1"].EnrollKey
+	if wantKey == "" {
+		t.Fatal("missing enroll key before first certificate use")
+	}
+
+	path := m.path
+	m.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	if rec := probeDo(t, m, first, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 500 {
+		t.Fatalf("first heartbeat with unwritable state = %d %s, want 500", rec.Code, rec.Body)
+	}
+	if got := m.st.Probes["p1"].EnrollKey; got != wantKey {
+		t.Fatalf("in-memory enroll key after failed save = %q, want %q", got, wantKey)
+	}
+
+	m.path = path
+	if rec := probeDo(t, m, first, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+		t.Fatalf("heartbeat after state is writable = %d %s", rec.Code, rec.Body)
+	}
+	st, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Probes["p1"].EnrollKey != "" {
+		t.Fatalf("persisted enroll key after recovery = %q, want empty", st.Probes["p1"].EnrollKey)
+	}
+	restarted, err := New(m.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := probeDo(t, restarted, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}); rec.Code != 409 {
+		t.Fatalf("re-enroll after restart = %d, want 409", rec.Code)
+	}
+}
+
 func newCSR(t *testing.T, name string) []byte {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
