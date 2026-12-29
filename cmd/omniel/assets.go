@@ -21,7 +21,10 @@ func (n *node) openAssets(ctx context.Context) error {
 		return nil
 	}
 	s, err := asset.New(ctx, asset.SinkConfig{
-		Config:        asset.Config{Cores: n.cfg.Capture.Cores, Networks: a.Networks, MaxHosts: a.MaxHosts},
+		Config: asset.Config{
+			Cores: n.cfg.Capture.Cores, Networks: a.Networks, MaxHosts: a.MaxHosts,
+			TrustedDHCPServers: a.TrustedDHCPServers, TrustedDHCPRelays: a.TrustedDHCPRelays,
+		},
 		Addr:          ch.Addr,
 		Database:      ch.Database,
 		Username:      ch.Username,

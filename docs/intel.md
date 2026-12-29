@@ -112,13 +112,16 @@ url,http://example.test/path?q=1
   Both endpoints are inspected at flow close and answer addresses on DNS
   responses. Overlapping prefixes and multiple sources can each match.
 - `domain` matches a DNS question on a query, the ClientHello SNI of TLS,
-  QUIC and DTLS, and HTTP Host, including subdomains at label boundaries.
+  QUIC and DTLS, and HTTP Host or request `:authority`, including subdomains
+  at label boundaries.
   Case and the final dot are ignored. Supply the base name without a
   wildcard.
 - `url` matches HTTP request targets. Origin form uses http and Host.
-  Absolute form carries its own http or https scheme. Default ports are
-  normalized. The escaped path and query are case-sensitive. HTTPS paths
-  inside encrypted TLS records are unavailable.
+  Absolute form carries its own http or https scheme. Decoded HTTP/2,
+  gRPC and HTTP/3 requests match each distinct `:authority` and Host value
+  with the request’s `:scheme` and `:path`.
+  Default ports are normalized. The escaped path and query are case-sensitive.
+  HTTPS paths inside encrypted TLS records are unavailable.
 - `ja3`, `ja4` and `ja3s` match TLS and QUIC hellos, `cert_sha256` visible
   certificates in the chain of TLS and DTLS. Hex digests use contiguous
   digits.

@@ -1,6 +1,7 @@
 package intel
 
 import (
+	"bytes"
 	"net"
 	"testing"
 	"time"
@@ -9,6 +10,8 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/yaklang/shark"
 	"github.com/yaklang/shark/pcaputil"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 
 	"github.com/yaklang/omniel/internal/capture"
 )
@@ -95,4 +98,51 @@ func TestDTLSReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.check(t, "sni")
+}
+
+func TestHTTP2RequestReplay(t *testing.T) {
+	for _, proto := range []string{"http2", "grpc"} {
+		t.Run(proto, func(t *testing.T) {
+			g, r := engine(t, "domain", "omniel.test", "url", "http://sub.omniel.test/a?b=2")
+			w, err := capture.NewWorker(0, capture.Options{Events: g, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload, block bytes.Buffer
+			payload.WriteString(http2.ClientPreface)
+			fr := http2.NewFramer(&payload, nil)
+			if err := fr.WriteSettings(); err != nil {
+				t.Fatal(err)
+			}
+			enc := hpack.NewEncoder(&block)
+			enc.WriteField(hpack.HeaderField{Name: ":method", Value: "POST"})
+			enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+			enc.WriteField(hpack.HeaderField{Name: ":authority", Value: "Sub.Omniel.test:80"})
+			enc.WriteField(hpack.HeaderField{Name: ":path", Value: "/a?b=2"})
+			if proto == "grpc" {
+				enc.WriteField(hpack.HeaderField{Name: "content-type", Value: "application/grpc"})
+			}
+			if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+				t.Fatal(err)
+			}
+			ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 9)}
+			tcp := &layers.TCP{SrcPort: 44000, DstPort: 80, Seq: 1, ACK: true, PSH: true, Window: 65535}
+			tcp.SetNetworkLayerForChecksum(ip)
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(payload.Bytes())); err != nil {
+				t.Fatal(err)
+			}
+			wire := buf.Bytes()
+			w.Feed(wire, gopacket.CaptureInfo{Timestamp: time.Unix(1800000000, 0), CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range r.alerts {
+				if a.AppProto != proto || a.CommunityID == "" {
+					t.Fatalf("bad metadata %+v", a)
+				}
+			}
+			r.check(t, "host", "url")
+		})
+	}
 }

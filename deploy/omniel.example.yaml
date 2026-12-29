@@ -192,6 +192,11 @@ assets:
   # unicast address, internet hosts included. Listing the real subnets
   # (e.g. 192.168.1.0/24) also leaves out their directed broadcast address.
   networks: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10]
+  # To learn identities from DHCP leases, list the servers and any relay
+  # interfaces seen on this link. By default only clients identifying
+  # their own source address supply DHCP identity information.
+  # trusted_dhcp_servers: [192.0.2.254]
+  # trusted_dhcp_relays: [192.0.2.1, 198.51.100.1]
   flush_interval: 10s          # how often collected changes are written
   max_hosts_per_core: 65536    # hosts and services each core buffers between flushes
 

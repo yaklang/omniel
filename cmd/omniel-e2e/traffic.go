@@ -238,6 +238,7 @@ func (s *sample) dhcp(srv netip.Addr) {
 	}
 	req := msg(layers.DHCPOpRequest, layers.DHCPMsgTypeRequest,
 		layers.NewDHCPOption(layers.DHCPOptRequestIP, workstation.AsSlice()),
+		layers.NewDHCPOption(layers.DHCPOptServerID, srv.AsSlice()),
 		layers.NewDHCPOption(layers.DHCPOptHostname, []byte(dhcpHostname)),
 		layers.NewDHCPOption(layers.DHCPOptClassID, []byte("MSFT 5.0")),
 		layers.NewDHCPOption(layers.DHCPOptParamsRequest, []byte{1, 3, 6, 15, 31, 33, 43, 44, 46, 47, 119, 121, 249, 252}),

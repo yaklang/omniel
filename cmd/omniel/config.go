@@ -85,10 +85,12 @@ type DetectConfig struct {
 }
 
 type AssetsConfig struct {
-	Enabled       bool           `yaml:"enabled"`
-	Networks      []netip.Prefix `yaml:"networks"`
-	FlushInterval time.Duration  `yaml:"flush_interval"`
-	MaxHosts      int            `yaml:"max_hosts_per_core"`
+	Enabled            bool           `yaml:"enabled"`
+	Networks           []netip.Prefix `yaml:"networks"`
+	TrustedDHCPServers []netip.Addr   `yaml:"trusted_dhcp_servers"`
+	TrustedDHCPRelays  []netip.Addr   `yaml:"trusted_dhcp_relays"`
+	FlushInterval      time.Duration  `yaml:"flush_interval"`
+	MaxHosts           int            `yaml:"max_hosts_per_core"`
 }
 
 type FilesConfig struct {
@@ -218,6 +220,12 @@ func (c *Config) validate() error {
 		if err := checkListen(a); err != nil {
 			errs = append(errs, fmt.Errorf("api.debug_listen: %w", err))
 		}
+	}
+	for _, addr := range c.Assets.TrustedDHCPServers {
+		check(addr.Is4() && addr.IsGlobalUnicast(), "assets.trusted_dhcp_servers: expected a unicast IPv4 address, got %s", addr)
+	}
+	for _, addr := range c.Assets.TrustedDHCPRelays {
+		check(addr.Is4() && addr.IsGlobalUnicast(), "assets.trusted_dhcp_relays: expected a unicast IPv4 address, got %s", addr)
 	}
 	if f := c.Files; f.Enabled && f.Store {
 		check(f.Dir != "", "files.dir is required with files.store")

@@ -83,7 +83,7 @@ func TestSample(t *testing.T) {
 	}
 	tables := map[string]int{}
 	m := schema.NewMapper(func(r schema.Row) { tables[r.Table()]++ })
-	assets := asset.NewCollector(asset.Config{})
+	assets := asset.NewCollector(asset.Config{TrustedDHCPServers: []netip.Addr{dhcpServer}})
 	sink := fanout{mapperSink{m}, detect.NewEngine(alerts, detect.BuiltinRules()), ti, assets}
 	w, err := capture.NewWorker(0, capture.Options{Packets: assets, Events: sink, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
 	if err != nil {

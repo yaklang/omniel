@@ -287,3 +287,23 @@ func TestLongVLANBPFConfig(t *testing.T) {
 		t.Fatalf("1500-host VLAN YAML: got %v, want capture.bpf limit error", err)
 	}
 }
+
+func TestDHCPTrustConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, tc := range []struct {
+		server, relay string
+		valid         bool
+	}{
+		{"192.0.2.254", "192.0.2.1", true},
+		{"::1", "192.0.2.1", false},
+		{"192.0.2.254", "0.0.0.0", false},
+	} {
+		data := fmt.Sprintf("assets:\n  trusted_dhcp_servers: [%s]\n  trusted_dhcp_relays: [%s]\n", tc.server, tc.relay)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseArgs([]string{"-i", "eth1", "-config", path}); (err == nil) != tc.valid {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
