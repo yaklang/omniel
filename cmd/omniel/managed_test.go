@@ -149,6 +149,123 @@ func TestManagedInterfaceValidation(t *testing.T) {
 	if cfg.Capture.Interface != "eth1" || cfg.Capture.BPF != "tcp" {
 		t.Fatalf("fallback to last accepted config = interface %q bpf %q", cfg.Capture.Interface, cfg.Capture.BPF)
 	}
+
+	// When the local base interface is unusable and the probe runs on a
+	// managed valid interface (lo), reverting the override or explicitly
+	// setting the unusable local interface must be rejected both online and
+	// on restart, keeping lo while still allowing unrelated hot updates.
+	if _, err := net.InterfaceByName("lo"); err == nil {
+		revertBase := defaultConfig()
+		revertBase.Capture.Interface = "omniel_base_missing0"
+		revertBase.Manager = agent.Config{URL: srv.URL, Name: "p2", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+			StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+
+		save("capture: {interface: lo}")
+		mgr, cfg, err := joinManager(context.Background(), revertBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Capture.Interface != "lo" {
+			t.Fatalf("boot with managed lo: interface = %q, want lo", cfg.Capture.Interface)
+		}
+		mgr.n = &node{rules: &ruleSwitch{}}
+		mgr.n.rules.on.Store(true)
+
+		// Online revert (omitting capture.interface) must be rejected.
+		if _, err := mgr.Apply(agent.ManagedConfig{Version: 10, YAML: "detect: {rules: false}\n"}); err == nil || !strings.Contains(err.Error(), "capture.interface") || !mgr.n.rules.on.Load() || !mgr.run.Detect.Rules {
+			t.Fatalf("online revert to missing local interface: rules=%v/%v err=%v", mgr.n.rules.on.Load(), mgr.run.Detect.Rules, err)
+		}
+		// Online explicit write-back of the missing local interface must be rejected.
+		if _, err := mgr.Apply(agent.ManagedConfig{Version: 11, YAML: "detect: {rules: false}\ncapture: {interface: omniel_base_missing0}\n"}); err == nil || !strings.Contains(err.Error(), "capture.interface") || !mgr.n.rules.on.Load() || !mgr.run.Detect.Rules {
+			t.Fatalf("online write-back of missing local interface: rules=%v/%v err=%v", mgr.n.rules.on.Load(), mgr.run.Detect.Rules, err)
+		}
+		// Unrelated hot update that keeps the running interface must still apply.
+		if pending, err := mgr.Apply(agent.ManagedConfig{Version: 12, YAML: "capture: {interface: lo}\ndetect: {rules: false}\nclickhouse: {database: omniel_probe_p2}\n"}); err != nil || len(pending) != 0 || mgr.n.rules.on.Load() {
+			t.Fatalf("hot update keeping lo: pending=%v rules=%v err=%v", pending, mgr.n.rules.on.Load(), err)
+		}
+
+		// Restart after manager reverts capture.interface must fall back to lo
+		// without overwriting the previously accepted config.
+		save("detect: {rules: false}")
+		if _, cfg, err = joinManager(context.Background(), revertBase); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Capture.Interface != "lo" {
+			t.Fatalf("restart after revert: interface = %q, want lo", cfg.Capture.Interface)
+		}
+		if err := checkInterface(cfg.Capture.Interface); err != nil {
+			t.Fatalf("restart fallback interface unusable: %v", err)
+		}
+
+		// Restart after manager explicitly writes back the missing local interface must fall back to lo.
+		save("capture: {interface: omniel_base_missing0}")
+		var mgrAfterExplicit *managed
+		if mgrAfterExplicit, cfg, err = joinManager(context.Background(), revertBase); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Capture.Interface != "lo" {
+			t.Fatalf("restart after explicit missing local interface: interface = %q, want lo", cfg.Capture.Interface)
+		}
+		if last := mgrAfterExplicit.agent.LastApplied(); !strings.Contains(last.YAML, "interface: lo") {
+			t.Fatalf("last accepted config overwritten after rejected restart: %+v", last)
+		}
+
+		// Same protection when the local interface exists but is down.
+		downBase := defaultConfig()
+		downBase.Capture.Interface = "down0"
+		downBase.Manager = agent.Config{URL: srv.URL, Name: "p3", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+			StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+		interfaceByName = func(name string) (*net.Interface, error) {
+			if name == "down0" {
+				return &net.Interface{Name: name, Flags: 0}, nil
+			}
+			return origLookup(name)
+		}
+		save("capture: {interface: lo}")
+		downMgr, downCfg, err := joinManager(context.Background(), downBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if downCfg.Capture.Interface != "lo" {
+			t.Fatalf("boot with managed lo over down local iface: got %q", downCfg.Capture.Interface)
+		}
+		downMgr.n = &node{rules: &ruleSwitch{}}
+		downMgr.n.rules.on.Store(true)
+		if _, err := downMgr.Apply(agent.ManagedConfig{Version: 20, YAML: "detect: {rules: false}\n"}); err == nil || !strings.Contains(err.Error(), "is down") || !downMgr.n.rules.on.Load() {
+			t.Fatalf("online revert to down local interface: rules=%v err=%v", downMgr.n.rules.on.Load(), err)
+		}
+		save("")
+		if _, downCfg, err = joinManager(context.Background(), downBase); err != nil {
+			t.Fatal(err)
+		}
+		if downCfg.Capture.Interface != "lo" {
+			t.Fatalf("restart after revert to down local interface: interface = %q, want lo", downCfg.Capture.Interface)
+		}
+		interfaceByName = origLookup
+
+		// Before restart, if a valid managed interface (lo) was already accepted
+		// while the probe still runs on a local interface that later disappears,
+		// reverting back to the missing local interface must also be rejected.
+		pendingBase := defaultConfig()
+		pendingBase.Capture.Interface = "omniel_base_missing0"
+		pendingBase.Manager = agent.Config{URL: srv.URL, Name: "p4", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+			StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+		save("capture: {interface: lo}")
+		ag4, err := agent.New(pendingBase.Manager)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mcLo, err := ag4.Bootstrap(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag4.Applied(mcLo, []string{"capture.interface"}, nil)
+		pendingMgr := &managed{agent: ag4, base: pendingBase, run: pendingBase, n: &node{rules: &ruleSwitch{}}}
+		pendingMgr.n.rules.on.Store(true)
+		if _, err := pendingMgr.Apply(agent.ManagedConfig{Version: mcLo.Version + 1, YAML: "detect: {rules: false}\n"}); err == nil || !strings.Contains(err.Error(), "capture.interface") || !pendingMgr.n.rules.on.Load() {
+			t.Fatalf("revert while lo pending restart: rules=%v err=%v", pendingMgr.n.rules.on.Load(), err)
+		}
+	}
 }
 
 func TestManagedIntel(t *testing.T) {

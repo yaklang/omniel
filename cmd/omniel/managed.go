@@ -88,7 +88,13 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if mc.Version == 0 {
 		return m, cfg, nil
 	}
-	eff, err := overlay(cfg, mc)
+	refIface := cfg.Capture.Interface
+	if last := ag.LastApplied(); last.Version != 0 {
+		if prev, prevErr := overlay(cfg, last); prevErr == nil {
+			refIface = prev.Capture.Interface
+		}
+	}
+	eff, err := overlayFor(cfg, refIface, mc)
 	version := mc.Version
 	if err != nil {
 		eff, version = fallbackConfig(ag, cfg, mc)
@@ -136,6 +142,10 @@ func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config
 
 // overlay decodes the managed YAML over base, like the file over defaults.
 func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
+	return overlayFor(base, base.Capture.Interface, mc)
+}
+
+func overlayFor(base Config, currentIface string, mc agent.ManagedConfig) (Config, error) {
 	c := base
 	c.ClickHouse.Addr = append([]string(nil), base.ClickHouse.Addr...)
 	dec := yaml.NewDecoder(strings.NewReader(mc.YAML))
@@ -153,10 +163,11 @@ func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
 	if err := c.validate(); err != nil {
 		return base, err
 	}
-	// Check a managed interface override before accepting it so an invalid
-	// or down NIC does not break the next restart; leave the local base
-	// interface alone so unrelated changes can still apply.
-	if c.Capture.Interface != base.Capture.Interface {
+	// Check capture.interface whenever the managed config changes it
+	// relative to the active interface so an invalid or down NIC cannot
+	// replace a working one; leave an unchanged interface alone so
+	// unrelated changes can still apply.
+	if c.Capture.Interface != currentIface {
 		if err := checkInterface(c.Capture.Interface); err != nil {
 			return base, err
 		}
@@ -199,9 +210,18 @@ func diff(a, b Config) []string {
 // Apply applies the hot keys of a new managed config and reports the
 // keys left for a restart.
 func (m *managed) Apply(mc agent.ManagedConfig) ([]string, error) {
-	next, err := overlay(m.base, mc)
+	next, err := overlayFor(m.base, m.run.Capture.Interface, mc)
 	if err != nil {
 		return nil, err
+	}
+	if m.agent != nil {
+		if last := m.agent.LastApplied(); last.Version != 0 {
+			if prev, prevErr := overlay(m.base, last); prevErr == nil && next.Capture.Interface != prev.Capture.Interface {
+				if err := checkInterface(next.Capture.Interface); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	for _, k := range diff(m.run, next) {
 		if apply := hotKeys[k]; apply != nil {
