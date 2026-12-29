@@ -583,3 +583,29 @@ func TestTeeSink(t *testing.T) {
 		t.Fatalf("TeeSink with no active secondaries should return primary directly")
 	}
 }
+
+type batchSink struct {
+	recordingSink
+	err error
+}
+
+func (b *batchSink) WriteAlerts(context.Context, string, []*detect.Alert) error { return b.err }
+
+// Alerts are notified once, without waiting for the primary to store them.
+func TestTeeSinkBatch(t *testing.T) {
+	primary, secondary := &batchSink{err: errors.New("unavailable")}, &recordingSink{mutate: true}
+	sink := TeeSink(primary, secondary).(detect.BatchSink)
+	batch := []*detect.Alert{sampleAlert("One", detect.SeverityHigh, "10.0.0.1", "10.0.0.2"), sampleAlert("Two", detect.SeverityHigh, "10.0.0.1", "10.0.0.2")}
+	for _, want := range []error{primary.err, primary.err, nil} {
+		primary.err = want
+		if err := sink.WriteAlerts(context.Background(), "a", batch); err != want {
+			t.Fatalf("err = %v, want %v", err, want)
+		}
+		if len(secondary.alerts) != 2 || batch[0].Signature != "One" {
+			t.Fatalf("%d alerts copied, first %q", len(secondary.alerts), batch[0].Signature)
+		}
+	}
+	if err := sink.WriteAlerts(context.Background(), "b", batch[:1]); err != nil || len(secondary.alerts) != 3 {
+		t.Fatalf("%d alerts copied, err %v", len(secondary.alerts), err)
+	}
+}

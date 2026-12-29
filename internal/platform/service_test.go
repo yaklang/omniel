@@ -462,3 +462,41 @@ func TestBurstClockAndBacklog(t *testing.T) {
 		t.Fatal("backlog was not bounded")
 	}
 }
+
+// Alerts stored long after their time are still reported, once, if the store
+// was known to be behind.
+func TestAlertsStoredLate(t *testing.T) {
+	now := time.Now()
+	alert := func(age time.Duration, port uint16) api.Alert {
+		return api.Alert{Type: "alert", Source: "suricata", SignatureID: 7, Signature: "test", SeverityNum: 1, TimestampNs: now.Add(-age).UnixNano(), SrcIP: "8.8.8.8", DstIP: "192.0.2.1", Transport: "tcp", SrcPort: port, CommunityID: "test"}
+	}
+	store := &memoryStore{alerts: []api.Alert{alert(2*time.Hour, 1)}}
+	p := &fakePlatform{t: t}
+	s := New(t.TempDir(), "test", true, store, new(intel.Engine).AttachPlatform(), nil)
+	s.client = fakeClient(t, p)
+	if err := s.change(context.Background(), "link", fakeSettings("ndr")); err != nil {
+		t.Fatal(err)
+	}
+	s.cur.Through = now.Add(-2 * time.Hour).UnixNano()
+	var until time.Time
+	s.AlertsUntil = func() time.Time { return until }
+	check := func(want int) {
+		t.Helper()
+		s.poll(context.Background())
+		sent := 0
+		for _, b := range p.batches {
+			sent += bytes.Count(b, []byte("\n"))
+		}
+		if s.status.Error != "" || sent != want {
+			t.Fatalf("sent %d alerts, want %d, error %q", sent, want, s.status.Error)
+		}
+	}
+	check(0) // not known yet
+	until = now.Add(-2 * time.Hour)
+	check(1)
+	store.alerts = append(store.alerts, alert(time.Hour, 2), alert(time.Minute, 3))
+	check(1)
+	until = now
+	check(3)
+	check(3)
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -870,5 +871,241 @@ func TestEveReaderResumeShorterWithoutHead(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.waitSIDs(2, 3, 4)
+	}
+}
+
+// batchDB stores batches like ClickHouse: once per token. before and after
+// run around the insert, and an error from either is the caller's.
+type batchDB struct {
+	alerts
+	tokens        map[string]bool
+	largest       int
+	before, after func() error
+}
+
+func (d *batchDB) WriteAlerts(ctx context.Context, token string, batch []*Alert) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d.before != nil {
+		if err := d.before(); err != nil {
+			return err
+		}
+	}
+	if !d.tokens[token] {
+		if d.tokens == nil {
+			d.tokens = map[string]bool{}
+		}
+		d.tokens[token] = true
+		d.largest = max(d.largest, len(batch))
+		for _, a := range batch {
+			_ = d.WriteAlert(a)
+		}
+	}
+	if d.after != nil {
+		return d.after()
+	}
+	return nil
+}
+
+func (h *eveHarness) batchReader(db *batchDB) *EveReader {
+	h.sink = &db.alerts
+	return &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: time.Millisecond, Sink: db}
+}
+
+// read runs a new reader until it has caught up.
+func (h *eveHarness) read(db *batchDB) {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r := h.batchReader(db)
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	for r.CaughtUp().IsZero() && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		h.t.Error("not caught up")
+	}
+	cancel()
+	<-done
+}
+
+// A process that ends around an insert leaves neither a gap nor a repeat,
+// wherever the log went meanwhile. Equal records stay separate alerts.
+func TestEveReaderEndsDuringInsert(t *testing.T) {
+	rotations := map[string]func(*eveHarness){
+		"none":   func(*eveHarness) {},
+		"rename": func(h *eveHarness) { h.rotate(time.Now()) },
+		"copy": func(h *eveHarness) {
+			b, err := os.ReadFile(h.path)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.write(h.path+".1", 0, string(b))
+			if err := os.Truncate(h.path, 0); err != nil {
+				h.t.Fatal(err)
+			}
+		},
+	}
+	for name, rotate := range rotations {
+		for _, first := range []bool{true, false} {
+			for _, stored := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/first=%v/stored=%v", name, first, stored), func(t *testing.T) {
+					h := newEveHarness(t)
+					db := &batchDB{}
+					var want []int
+					if !first {
+						h.append(eveLine(1))
+						h.read(db)
+						want = append(want, 1)
+					}
+					h.append(eveLine(2) + eveLine(2) + eveLine(3))
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					end := func() error { cancel(); return errors.New("ended") }
+					if stored {
+						db.after = end
+					} else {
+						db.before = end
+					}
+					if err := h.batchReader(db).Run(ctx); err != context.Canceled {
+						t.Fatal(err)
+					}
+					db.before, db.after = nil, nil
+
+					h.append(eveLine(4))
+					rotate(h)
+					h.append(eveLine(5))
+					h.read(db)
+					h.read(db)
+					h.waitSIDs(append(want, 2, 2, 3, 4, 5)...)
+				})
+			}
+		}
+	}
+}
+
+// While alerts cannot be stored the reader waits, and is not caught up.
+func TestEveReaderWaitsForStorage(t *testing.T) {
+	for _, checkpoint := range []bool{true, false} {
+		t.Run(fmt.Sprintf("checkpoint=%v", checkpoint), func(t *testing.T) {
+			h := newEveHarness(t)
+			fails := 0
+			var r *EveReader
+			db := &batchDB{before: func() error {
+				if fails++; fails > 5 {
+					return nil
+				}
+				if !r.CaughtUp().IsZero() {
+					t.Error("caught up with alerts not stored")
+				}
+				h.append(eveLine(10 + fails))
+				return errors.New("unavailable")
+			}}
+			r = h.batchReader(db)
+			if !checkpoint {
+				r.Checkpoint = ""
+			}
+			h.append(eveLine(1) + eveLine(2))
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- r.Run(ctx) }()
+			h.waitSIDs(1, 2, 11, 12, 13, 14, 15)
+			cancel()
+			<-done
+			if r.CaughtUp().IsZero() {
+				t.Error("not caught up")
+			}
+		})
+	}
+}
+
+// Batches are bounded in alerts and days, and one of many is repeated as it was.
+func TestEveReaderBatchLimits(t *testing.T) {
+	h := newEveHarness(t)
+	var log strings.Builder
+	var want []int
+	for i := range 2*eveBatchAlerts + 500 {
+		want = append(want, i+1)
+		log.WriteString(eveLine(i + 1))
+	}
+	h.append(log.String())
+	db := &batchDB{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db.after = func() error {
+		if len(db.tokens) == 2 {
+			cancel()
+			return errors.New("ended")
+		}
+		return nil
+	}
+	if err := h.batchReader(db).Run(ctx); err != context.Canceled {
+		t.Fatal(err)
+	}
+	db.after = nil
+	h.append(eveLine(9999))
+	h.read(db)
+	h.waitSIDs(append(want, 9999)...)
+	if db.largest != eveBatchAlerts {
+		t.Errorf("largest batch %d, want %d", db.largest, eveBatchAlerts)
+	}
+
+	h = newEveHarness(t)
+	day := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range eveBatchDays + 1 {
+		h.append(strings.Replace(eveLine(i+1), "2023-07-10", day.AddDate(0, 0, i).Format(time.DateOnly), 1))
+	}
+	db = &batchDB{}
+	h.read(db)
+	if len(db.tokens) != 2 || db.largest != eveBatchDays {
+		t.Errorf("%d batches, largest %d", len(db.tokens), db.largest)
+	}
+}
+
+// The log may be rotated while the reader waits for storage.
+func TestEveReaderRotatedWhileWaiting(t *testing.T) {
+	for _, copied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("copied=%v", copied), func(t *testing.T) {
+			h := newEveHarness(t)
+			var log strings.Builder
+			var want []int
+			for i := range eveBatchAlerts + 500 {
+				want = append(want, i+1)
+				log.WriteString(eveLine(i + 1))
+			}
+			h.append(log.String())
+			var next strings.Builder // longer than the log before it
+			for i := range 2 * eveBatchAlerts {
+				want = append(want, 5001+i)
+				next.WriteString(eveLine(5001 + i))
+			}
+			calls := 0
+			db := &batchDB{before: func() error {
+				calls++
+				switch {
+				case calls == 1 && copied:
+					h.write(h.path+".1", 0, log.String())
+					if err := os.Truncate(h.path, 0); err != nil {
+						t.Fatal(err)
+					}
+					h.append(next.String())
+				case calls == 1:
+					h.rotate(time.Now())
+					h.append(next.String())
+				case !copied && (calls == 3 || calls == 5): // late lines in the old file
+					h.write(h.path+".1", os.O_APPEND, eveLine(1500+calls))
+				default:
+					return nil
+				}
+				return errors.New("unavailable")
+			}}
+			if !copied {
+				want = slices.Insert(want, eveBatchAlerts+500, 1503, 1505)
+			}
+			h.read(db)
+			h.waitSIDs(want...)
+		})
 	}
 }

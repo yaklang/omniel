@@ -2,7 +2,8 @@
 // pipeline.EventSink: each core maps events into rows and buffers them per
 // table; full or aged buffers go through a bounded queue to insert workers.
 // A core waits at most MaxBlock for queue space, then drops the batch.
-// It also implements detect.AlertSink with one more buffer of its own.
+// It also implements detect.AlertSink with one more buffer of its own, and
+// detect.BatchSink with inserts that the caller waits for.
 package clickhouse
 
 import (
@@ -94,7 +95,7 @@ type Sink struct {
 
 var (
 	_ pipeline.EventSink = (*Sink)(nil)
-	_ detect.AlertSink   = (*Sink)(nil)
+	_ detect.BatchSink   = (*Sink)(nil)
 )
 
 // New connects, migrates the schema (see migrate.go) and starts the writers.
@@ -211,7 +212,32 @@ func (s *Sink) WriteFlow(i int, f *pipeline.FlowRecord) error {
 func (s *Sink) WriteAlert(a *detect.Alert) error {
 	c := s.cores[s.cfg.Cores]
 	c.mu.Lock()
-	s.buffer(c, &schema.Alert{
+	s.buffer(c, alertRow(a))
+	c.mu.Unlock()
+	return nil
+}
+
+// WriteAlerts inserts alerts at once, without a retry, and returns when
+// ClickHouse has them. It skips those already stored under token.
+func (s *Sink) WriteAlerts(ctx context.Context, token string, alerts []*detect.Alert) error {
+	if len(alerts) == 0 {
+		return nil
+	}
+	b := batch{rows: make([]schema.Row, len(alerts))}
+	for i, a := range alerts {
+		b.rows[i] = alertRow(a)
+	}
+	b.table = b.rows[0].Table()
+	if err := s.send(ctx, b, token); err != nil {
+		return err
+	}
+	s.rows.Add(uint64(len(b.rows)))
+	s.batches.Add(1)
+	return nil
+}
+
+func alertRow(a *detect.Alert) *schema.Alert {
+	return &schema.Alert{
 		Meta: schema.Meta{
 			TS: time.Unix(0, a.TsNs).UTC(), CommunityID: a.CommunityID, Transport: a.Transport,
 			SrcIP: addr(a.SrcIP), SrcPort: a.SrcPort, DstIP: addr(a.DstIP), DstPort: a.DstPort,
@@ -220,9 +246,7 @@ func (s *Sink) WriteAlert(a *detect.Alert) error {
 		Source: a.Source, Type: a.Type, SignatureID: a.SignatureID, Signature: a.Signature,
 		Category: a.Category, Severity: a.Severity, AppProto: a.AppProto, Action: a.Action, Detail: a.Detail,
 		XFF: a.XFF,
-	})
-	c.mu.Unlock()
-	return nil
+	}
 }
 
 func addr(s string) netip.Addr {
@@ -343,7 +367,7 @@ func (s *Sink) insert(b batch) {
 			case <-s.ctx.Done():
 			}
 		}
-		if err := s.send(b, token); err == nil {
+		if err := s.send(s.ctx, b, token); err == nil {
 			s.rows.Add(uint64(len(b.rows)))
 			s.batches.Add(1)
 			return
@@ -352,11 +376,11 @@ func (s *Sink) insert(b batch) {
 	s.failed.Add(uint64(len(b.rows)))
 }
 
-func (s *Sink) send(b batch, token string) error {
-	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+func (s *Sink) send(parent context.Context, b batch, token string) error {
+	ctx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
 	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"insert_deduplicate": 1, "insert_deduplication_token": token}))
-	ib, err := s.prepare(ctx, "INSERT INTO "+s.cfg.Database+"."+b.table)
+	ib, err := s.prepare(ctx, parent, "INSERT INTO "+s.cfg.Database+"."+b.table)
 	if err != nil {
 		return err
 	}
@@ -368,9 +392,9 @@ func (s *Sink) send(b batch, token string) error {
 	return ib.Send()
 }
 
-// prepare does not wait for the driver once Close gives up: dials and
-// handshakes ignore the context.
-func (s *Sink) prepare(ctx context.Context, query string) (driver.Batch, error) {
+// prepare does not wait for the driver once parent is done, as when Close
+// gives up: dials and handshakes ignore the context.
+func (s *Sink) prepare(ctx, parent context.Context, query string) (driver.Batch, error) {
 	type result struct {
 		ib  driver.Batch
 		err error
@@ -383,8 +407,8 @@ func (s *Sink) prepare(ctx context.Context, query string) (driver.Batch, error) 
 	select {
 	case r := <-done:
 		return r.ib, r.err
-	case <-s.ctx.Done():
-		return nil, s.ctx.Err()
+	case <-parent.Done():
+		return nil, parent.Err()
 	}
 }
 

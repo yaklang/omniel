@@ -54,6 +54,10 @@ type status struct {
 // The worker and a configuration writer have exclusive access to cfg and cur.
 // mu protects their handoff and the status snapshot, never network or disk I/O.
 type Service struct {
+	// AlertsUntil, if set before Run, returns the time up to which alerts are
+	// in the store. Later ones are reported once it has moved on.
+	AlertsUntil func() time.Time
+
 	dir, version    string
 	tls, fleet      bool
 	store           api.Store

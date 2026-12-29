@@ -461,6 +461,14 @@ func (s *Service) report(ctx context.Context, r *round, now time.Time) error {
 		return err
 	}
 	start := max(cutoff, c.Through-overlap, c.Floor+1, c.Next)
+	if s.AlertsUntil != nil {
+		// Alerts stored later than overlap after their time would be missed.
+		if until := s.AlertsUntil(); until.IsZero() {
+			return nil
+		} else {
+			end = min(end, until.UnixNano())
+		}
+	}
 	if start > end {
 		return nil
 	}
