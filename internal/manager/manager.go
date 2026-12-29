@@ -151,14 +151,19 @@ func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) 
 		p := m.st.Probes[name]
 		ok := p.accepts(serial)
 		renewed := ok && len(p.Serials) > 1 && p.Serials[0] == serial
-		if renewed {
-			// The probe holds its renewed certificate: retire the old one.
-			p.Serials = p.Serials[:1]
-		}
 		if renewed || ok && p.EnrollKey != "" {
+			prev := *p
+			if renewed {
+				// The probe holds its renewed certificate: retire the old one.
+				p.Serials = p.Serials[:1]
+			}
 			p.EnrollKey = "" // the probe holds a certificate: enrollment is over
 			if err := m.st.save(m.path); err != nil {
+				*p = prev
+				m.mu.Unlock()
 				slog.Error("saving state", "err", err)
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
 			}
 		}
 		m.mu.Unlock()
@@ -184,7 +189,11 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "wrong enrollment token")
 		return
 	}
-	if !agent.ValidName(req.Name) || req.Name == GlobalScope {
+	if req.Name == GlobalScope {
+		writeError(w, http.StatusBadRequest, `probe name "global" is reserved`)
+		return
+	}
+	if !agent.ValidName(req.Name) {
 		writeError(w, http.StatusBadRequest, "invalid probe name")
 		return
 	}

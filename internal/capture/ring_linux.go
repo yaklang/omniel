@@ -26,8 +26,14 @@ type ring struct {
 	blockSize int
 	blocks    int
 	next      int
-	scratch   []byte     // frame with its offloaded VLAN tag restored
-	fdMu      sync.Mutex // close against SetBPF from another goroutine
+	scratch   []byte                // frame with its offloaded VLAN tag restored
+	fdMu      sync.Mutex            // close against SetBPF from another goroutine
+	filter    bpfFilter             // in effect, only touched by setFilter
+	kernel    []unix.SockFilter     // attached for filter, only touched by setFilter
+	exact     bool                  // kernel is all of filter, only touched by setFilter
+	attached  time.Time             // when filter took effect, only touched by setFilter
+	judge     atomic.Pointer[judge] // nil while the kernel filters exactly
+	walked    atomic.Uint64         // sequence number of the last block read
 }
 
 type ringConfig struct {
@@ -153,10 +159,18 @@ func (r *ring) walk(visit func([]byte, gopacket.CaptureInfo, layers.LinkType)) {
 	h := r.header()
 	block := r.mem[r.next*r.blockSize : (r.next+1)*r.blockSize]
 	off := int(h.Offset_to_first_pkt)
+	r.settle()
 	for i := uint32(0); i < h.Num_pkts; i++ {
 		p := (*unix.Tpacket3Hdr)(unsafe.Pointer(&block[off]))
 		start := off + int(p.Mac)
 		data := block[start : start+int(p.Snaplen)]
+		off += int(p.Next_offset)
+		if j := r.judge.Load(); j != nil {
+			tagged := p.Status&unix.TP_STATUS_VLAN_VALID != 0
+			if !j.accepts(int64(p.Sec)*1e9+int64(p.Nsec), data, p.Len, tagged, uint16(p.Hv1.Vlan_tci)) {
+				continue
+			}
+		}
 		ci := gopacket.CaptureInfo{
 			Timestamp:      time.Unix(int64(p.Sec), int64(p.Nsec)),
 			CaptureLength:  len(data),
@@ -168,10 +182,35 @@ func (r *ring) walk(visit func([]byte, gopacket.CaptureInfo, layers.LinkType)) {
 			ci.CaptureLength, ci.Length = len(data), ci.Length+4
 		}
 		visit(data, ci, r.link)
-		off += int(p.Next_offset)
 	}
+	r.walked.Store(h.Seq_num)
 	atomic.StoreUint32(&h.Block_status, unix.TP_STATUS_KERNEL)
 	r.next = (r.next + 1) % r.blocks
+}
+
+// filled returns the sequence number of the last block with frames in it. The
+// kernel numbers blocks from 1 as it opens them and may be filling one.
+func (r *ring) filled() uint64 {
+	var last uint64
+	for off := int(blockHdr); off < len(r.mem); off += r.blockSize {
+		h := (*unix.TpacketHdrV1)(unsafe.Pointer(&r.mem[off]))
+		seq := atomic.LoadUint64(&h.Seq_num)
+		if seq > 0 && atomic.LoadUint32(&h.Num_pkts) == 0 {
+			seq--
+		}
+		last = max(last, seq)
+	}
+	return last
+}
+
+// settle drops the filters no unread frame needs any more. The ring must stay
+// mapped meanwhile: call it from the reader or with fdMu held.
+func (r *ring) settle() {
+	if j := r.judge.Load(); j != nil {
+		if settled, ok := j.settle(r.walked.Load(), r.filled); ok {
+			r.judge.CompareAndSwap(j, settled)
+		}
+	}
 }
 
 // restoreVLAN puts back the 802.1Q tag the NIC stripped into packet metadata.
@@ -204,11 +243,12 @@ func (r *ring) stats() (drops, freezes uint64, err error) {
 }
 
 func (r *ring) close() {
+	r.fdMu.Lock()
+	defer r.fdMu.Unlock()
 	if r.mem != nil {
 		unix.Munmap(r.mem)
+		r.mem = nil
 	}
-	r.fdMu.Lock()
 	unix.Close(r.fd)
 	r.fd = -1
-	r.fdMu.Unlock()
 }

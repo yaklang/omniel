@@ -20,12 +20,16 @@ import (
 	"strings"
 )
 
+// reservedName is the manager's global configuration scope, so no probe may
+// use it as its name.
+const reservedName = "global"
+
 // nameRe keeps probe names usable as ClickHouse database suffixes and URL
 // path segments.
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
 
 // ValidName reports whether name can identify a probe.
-func ValidName(name string) bool { return nameRe.MatchString(name) }
+func ValidName(name string) bool { return name != reservedName && nameRe.MatchString(name) }
 
 // defaultName derives a probe name from the host name.
 func defaultName() string {
