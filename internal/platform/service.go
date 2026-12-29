@@ -24,6 +24,9 @@ type status struct {
 	Name            string            `json:"name"`
 	Error           string            `json:"error"`
 	Managed         bool              `json:"managed"`
+	Locked          []string          `json:"locked"`
+	Local           bool              `json:"local"`
+	Warning         string            `json:"warning,omitempty"`
 	Enabled         bool              `json:"enabled"`
 	Least           int               `json:"least"`
 	AlertsOnly      bool              `json:"alertsOnly"`
@@ -41,8 +44,8 @@ type status struct {
 	Rows            []recent          `json:"rows"`
 }
 
-// Only the worker and configuration changes take op. Neither storage reads
-// nor network calls hold the status lock or run in the capture pipeline.
+// The worker and a configuration writer have exclusive access to cfg and cur.
+// mu protects their handoff and the status snapshot, never network or disk I/O.
 type Service struct {
 	dir, version    string
 	tls, fleet      bool
@@ -50,7 +53,10 @@ type Service struct {
 	client          *http.Client
 	feed            *intel.PlatformFeed
 	publish         func([]byte)
-	op              sync.Mutex
+	changing        bool
+	cancelPoll      context.CancelFunc
+	pollDone        chan struct{}
+	local, override config
 	cfg             config
 	cur             cursor
 	managed, broken bool
@@ -65,17 +71,22 @@ type Service struct {
 
 func New(dir, version string, tls bool, store api.Store, feed *intel.PlatformFeed, publish func([]byte)) *Service {
 	s := &Service{dir: dir, version: version, tls: tls, store: store, feed: feed, publish: publish, fleet: publish != nil, wake: make(chan struct{}, 1), slots: make(chan struct{}, 4)}
-	c, managed, err := deployment()
-	s.managed = managed
-	if !managed {
-		c, err = s.load()
+	override, managed, err := deployment()
+	s.managed, s.override = managed, override
+	var local config
+	if err == nil {
+		local, err = s.load()
+		if managed && local.PlatformURL != override.PlatformURL {
+			local = config{}
+		}
 	}
-	if err == nil && c.PlatformURL != "" {
-		if !c.Disabled {
+	if err == nil {
+		c := s.effective(local)
+		if c.PlatformURL != "" && !c.Disabled {
 			s.client, err = client()
 		}
-		if err == nil {
-			err = s.activate(c)
+		if err == nil && c.PlatformURL != "" {
+			err = s.activate(local)
 		}
 	}
 	if err != nil {
@@ -83,31 +94,56 @@ func New(dir, version string, tls bool, store api.Store, feed *intel.PlatformFee
 		s.status.Error = err.Error()
 	}
 	s.status.Managed = managed
+	s.status.Locked = override.capabilities()
 	s.status.LookupAvailable = tls && !s.fleet
 	return s
 }
 
-func (s *Service) activate(c config) error {
-	cur, err := s.readCursor(c)
-	if err != nil {
-		return err
-	}
-	s.cfg = c
-	s.cur = cur
-	s.lastPull = time.Time{}
-	s.pullError = nil
-	s.lookup.Store(nil)
-	_, _ = s.feed.Replace(nil)
-	if s.publish != nil {
-		s.publish(nil)
+func (s *Service) activate(local config) error {
+	local = local.without(s.override)
+	c := s.effective(local)
+	cur := s.cur
+	if cur.Owner != c.owner() {
+		var err error
+		cur, err = s.readCursor(c)
+		if err != nil {
+			return err
+		}
 	}
 	active := !c.Disabled
-	if active && c.LookupToken != "" && s.tls && !s.fleet {
-		s.lookup.Store(&c.LookupToken)
+	same := active && !s.cfg.Disabled && c.PlatformURL == s.cfg.PlatformURL && c.Group.ID == s.cfg.Group.ID
+	keepFeed := same && c.has("intel") && c.grant("intel").Token == s.cfg.grant("intel").Token
+	if !keepFeed {
+		s.lastPull = time.Time{}
+		s.pullError = nil
+		_, _ = s.feed.Replace(nil)
+		if s.publish != nil {
+			s.publish(nil)
+		}
+	}
+	keepLookup := same && c.LookupToken != "" && c.LookupToken == s.cfg.LookupToken
+	if !keepLookup {
+		if active && c.LookupToken != "" && s.tls && !s.fleet {
+			s.lookup.Store(&c.LookupToken)
+		} else {
+			s.lookup.Store(nil)
+		}
+	}
+	s.local, s.cfg, s.cur = local, c, cur
+	st := status{
+		URL: c.PlatformURL, Name: c.Name, Group: c.Group.Name, Managed: s.managed, Locked: s.override.capabilities(),
+		Local: !local.Disabled && len(local.capabilities()) > 0, Enabled: active,
+		Least: c.Least, Rules: c.Rules, AlertsOnly: c.AlertsOnly,
+		Alerts: c.has("alerts"), Intel: c.has("intel"), LookupAvailable: s.tls && !s.fleet, Lookup: s.lookup.Load() != nil,
 	}
 	s.mu.Lock()
-	s.status = status{URL: c.PlatformURL, Name: c.Name, Group: c.Group.Name, Managed: s.managed, Enabled: active, Least: c.Least, Rules: c.Rules, AlertsOnly: c.AlertsOnly,
-		Alerts: c.grant("alerts").Token != "", Intel: c.grant("intel").Token != "", LookupAvailable: s.tls && !s.fleet, Lookup: s.lookup.Load() != nil}
+	if keepFeed {
+		st.Synced, st.Indicators = s.status.Synced, s.status.Indicators
+	}
+	if keepLookup {
+		st.Queries = s.status.Queries
+	}
+	s.status = st
 	s.mu.Unlock()
 	s.refresh(nil)
 	return nil
@@ -148,13 +184,23 @@ func (s *Service) pull(ctx context.Context, now time.Time) error {
 }
 
 func (s *Service) poll(ctx context.Context) {
-	s.op.Lock()
-	defer s.op.Unlock()
-	if s.cfg.PlatformURL == "" || s.cfg.Disabled || s.broken {
+	s.mu.Lock()
+	if s.changing || s.pollDone != nil || s.cfg.PlatformURL == "" || s.cfg.Disabled || s.broken {
+		s.mu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
-	defer cancel()
+	s.cancelPoll = cancel
+	s.pollDone = make(chan struct{})
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		close(s.pollDone)
+		s.pollDone = nil
+		s.cancelPoll = nil
+		s.mu.Unlock()
+	}()
 	now := time.Now().UTC()
 	var failure error
 	record := func(err error) {
@@ -164,7 +210,12 @@ func (s *Service) poll(ctx context.Context) {
 	}
 	if s.cfg.grant("intel").Token != "" {
 		if now.Sub(s.lastPull) >= time.Minute {
-			s.pullError = s.pull(ctx, now)
+			err := s.pull(ctx, now)
+			if ctx.Err() == context.Canceled {
+				s.lastPull = time.Time{}
+				return
+			}
+			s.pullError = err
 		}
 		record(s.pullError)
 	}
@@ -175,7 +226,7 @@ func (s *Service) poll(ctx context.Context) {
 		} else {
 			err := s.report(ctx, r, now)
 			record(err)
-			if err == nil {
+			if err == nil && ctx.Err() == nil {
 				record(s.dispositions(ctx, now))
 			}
 			if r.warning != "" {
@@ -184,8 +235,11 @@ func (s *Service) poll(ctx context.Context) {
 		}
 		record(s.checkpoint())
 	}
+	if ctx.Err() == context.Canceled {
+		return
+	}
 	s.refresh(failure)
-	if failure != nil && ctx.Err() != context.Canceled {
+	if failure != nil {
 		slog.Warn("OpenXDR sync", "reason", failure)
 	}
 }
@@ -237,14 +291,12 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 			write(w, 400, object{"error": "配置无效"})
 			return
 		}
-		if !s.op.TryLock() {
-			write(w, 409, object{"error": "正在同步，请稍后重试"})
-			return
-		}
-		err := s.change(r.Context(), in.Action, in.settings)
-		s.op.Unlock()
-		if err != nil {
-			write(w, 400, object{"error": err.Error()})
+		if err := s.change(r.Context(), in.Action, in.settings); err != nil {
+			status := 400
+			if errors.Is(err, errBusy) {
+				status = 409
+			}
+			write(w, status, object{"error": err.Error()})
 			return
 		}
 		select {
@@ -262,12 +314,55 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, view)
 }
 
+var errBusy = errors.New("正在更新配置，请稍后重试")
+
 func (s *Service) change(ctx context.Context, action string, in settings) error {
-	if s.managed {
-		return errors.New("由部署配置，不能在这里改")
+	// Reserve the next turn before interrupting the poll. Its checkpoint
+	// must finish before we can replace credentials or switch groups.
+	s.mu.Lock()
+	if s.changing {
+		s.mu.Unlock()
+		return errBusy
 	}
-	if action != "link" && (s.cfg.PlatformURL == "" || s.broken) {
+	s.changing = true
+	done := s.pollDone
+	if done != nil {
+		s.cancelPoll()
+	}
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.changing = false; s.mu.Unlock() }()
+	if done != nil {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return errBusy
+		case <-timer.C:
+			return errBusy
+		}
+	}
+	if ctx.Err() != nil {
+		return errBusy
+	}
+	if s.managed && s.override.PlatformURL == "" {
 		return errSettings
+	}
+	c := s.local
+	if action != "link" && (c.Disabled || s.broken || len(c.capabilities()) == 0) {
+		return errSettings
+	}
+	if action == "link" {
+		h, err := parseCode(in.Code)
+		if err != nil {
+			return err
+		}
+		if err = s.preflight(h); err != nil {
+			return err
+		}
+		if in.Least == 0 {
+			in.Least = 3
+		}
 	}
 	if action != "disable" && (in.Least < 1 || in.Least > 5) {
 		return errors.New("请选择起报等级")
@@ -275,11 +370,14 @@ func (s *Service) change(ctx context.Context, action string, in settings) error 
 	if !validRules(in.Rules) {
 		return errors.New("规则设置无效")
 	}
-	c := s.cfg
+	if action == "settings" && !c.has("alerts") {
+		return errors.New("告警上报未接入或由部署配置")
+	}
 	a, err := s.key(action == "link" && c.PlatformURL == "")
 	if err != nil {
 		return errSettings
 	}
+	var warning string
 	switch action {
 	case "link":
 		if s.client == nil {
@@ -288,24 +386,25 @@ func (s *Service) change(ctx context.Context, action string, in settings) error 
 				return err
 			}
 		}
-		c, err = s.exchange(ctx, in)
+		var next config
+		next, warning, err = s.exchange(ctx, in)
 		if err != nil {
 			return err
 		}
-	case "settings":
-		if c.Disabled {
-			return errSettings
+		if next.has("alerts") {
+			next.Least, next.AlertsOnly, next.Rules = in.Least, in.AlertsOnly, in.Rules
 		}
+		c = next.merge(c)
+		if len(c.capabilities()) == 0 {
+			return errors.New("未启用回查，请重新生成接入码")
+		}
+	case "settings":
+		c.Least, c.AlertsOnly, c.Rules = in.Least, in.AlertsOnly, in.Rules
 	case "disable":
 		c.Disabled = true
 		c.LookupToken = ""
 	default:
 		return errors.New("操作无效")
-	}
-	if action != "disable" {
-		c.Least = in.Least
-		c.AlertsOnly = in.AlertsOnly
-		c.Rules = in.Rules
 	}
 	if err = s.persist(c, a); err != nil {
 		return err
@@ -316,6 +415,9 @@ func (s *Service) change(ctx context.Context, action string, in settings) error 
 		s.refresh(err)
 		return err
 	}
+	s.mu.Lock()
+	s.status.Warning = warning
+	s.mu.Unlock()
 	s.broken = false
 	return nil
 }

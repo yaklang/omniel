@@ -26,7 +26,7 @@ type Row = {
   };
 };
 type Status = {
-  url: string; name: string; group: string; enabled: boolean; managed: boolean; error: string;
+  url: string; name: string; group: string; enabled: boolean; managed: boolean; locked?: string[]; local?: boolean; error: string; warning?: string;
   least: number; alertsOnly: boolean; rules?: Record<string, string>;
   alerts: boolean; reporting: Activity; lookup: boolean; lookupAvailable: boolean; queries: Activity;
   intel: boolean; synced: string; indicators: number; verified: string; verification: string;
@@ -78,17 +78,22 @@ function Settings({ status, action, save, close }: { status: Status; action: Act
   const [error, setError] = useState('');
   const target = preview(code);
   const linking = action === 'link';
+  const locked = target?.caps.filter(cap => status.locked?.includes(cap)) ?? [];
+  const conflict = locked.length
+    ? locked.map(v => label(capabilities, v)).join('、') + '由部署配置，请生成不含此项的码或移除部署变量'
+    : status.managed && target && target.url !== status.url ? '请使用部署指定的 OpenXDR 地址' : '';
+  const editAlerts = !linking || (target?.caps.includes('alerts') && !conflict);
   useEffect(() => { dialog.current?.showModal(); }, []);
   const submit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (busy || (linking && !target)) return;
+    if (busy || conflict || (linking && !target)) return;
     const data = new FormData(e.currentTarget);
     setBusy(true);
     setError('');
     try {
       await save(action, {
         code, url: target?.url, name: data.get('name'), lookupUrl: data.get('lookupUrl'), lookupCa: data.get('lookupCa'),
-        least: Number(data.get('least')), alertsOnly: data.has('alertsOnly'), rules: status.rules,
+        ...(editAlerts && { least: Number(data.get('least')), alertsOnly: data.has('alertsOnly'), rules: status.rules }),
       });
       close();
     } catch (e) {
@@ -105,7 +110,8 @@ function Settings({ status, action, save, close }: { status: Status; action: Act
           <label>接入码<input className="input" required autoFocus type="password" autoComplete="off" value={code}
             onChange={e => { setCode(e.target.value.trim()); setLookup(false); }} /></label>
           {code && !target && <span className="text-danger">接入码格式或产品不匹配</span>}
-          {target && <>
+          {conflict && <span role="alert" className="text-danger">{conflict}</span>}
+          {target && !conflict && <>
             <strong className="origin mono">{target.url}</strong>
             <div className="text-2">{target.caps.map(v => label(capabilities, v)).join(' · ')}</div>
             <label>实例名<input required maxLength={100} className="input" name="name" defaultValue={status.name || 'Omniel'} /></label>
@@ -118,14 +124,16 @@ function Settings({ status, action, save, close }: { status: Status; action: Act
             </>}
           </>}
         </>}
-        <label>起报等级<select className="select" name="least" defaultValue={status.least || 3}>
-          {levels.map((v, i) => i ? <option key={i} value={i}>{v}</option> : null)}
-        </select></label>
-        <label><input type="checkbox" name="alertsOnly" defaultChecked={status.alertsOnly} />仅上报告警，跳过证据</label>
+        {editAlerts && <>
+          <label>起报等级<select className="select" name="least" defaultValue={status.least || 3}>
+            {levels.map((v, i) => i ? <option key={i} value={i}>{v}</option> : null)}
+          </select></label>
+          <label><input type="checkbox" name="alertsOnly" defaultChecked={status.alertsOnly} />仅上报告警，跳过证据</label>
+        </>}
         {error && <div role="alert" className="error-banner">{error}</div>}
         <div className="dialog-foot">
           <button type="button" className="btn" disabled={busy} onClick={close}>取消</button>
-          <button className="btn btn-primary" disabled={busy || (linking && !target)}>{busy ? '提交中' : linking ? '确认接入' : '保存'}</button>
+          <button className="btn btn-primary" disabled={busy || !!conflict || (linking && !target)}>{busy ? '提交中' : linking ? '确认接入' : '保存'}</button>
         </div>
       </form>
     </dialog>
@@ -159,11 +167,13 @@ export function LinkPage() {
     setError('');
   };
   const disable = async () => {
-    if (!await confirmDanger({ title: '停用产品对接？', body: '停止同步和回查。恢复时需重新接入。', confirm: '停用' })) return;
+    if (!await confirmDanger({ title: '停用产品对接？', body: status?.managed ? '仅停用接入码配置的能力。部署配置继续生效。' : '停止同步和回查。恢复时需重新接入。', confirm: '停用' })) return;
     try { await save('disable'); } catch (e) { setError((e as Error).message); }
   };
   if (!status) return <div className="empty-inline">{error || '加载中'}</div>;
   const s = status;
+  const locked = (key: string) => s.locked?.includes(key) ?? s.managed;
+  const canLink = !locked('alerts') || !locked('intel') || (s.lookupAvailable && !locked('lookup'));
   const activity = (a: Activity, unit: string) => utc(a.last) + ' · 24 小时 ' + a.count + ' ' + unit;
   const lines: [string, boolean, string, string][] = [
     ['告警上报', s.alerts, '起报等级 · ' + levels[s.least || 3], activity(s.reporting, '条')],
@@ -174,8 +184,9 @@ export function LinkPage() {
   return <>
     <div className="page-head">
       <div><h1 className="page-title">产品对接</h1><p className="page-sub">{s.managed ? '由部署配置，不能在这里改' : '告警送到 OpenXDR，由平台判断和封锁'}</p></div>
-      {!s.managed && <button className="btn btn-primary" onClick={() => setEdit('link')}>{s.url ? '重新接入' : '接入 OpenXDR'}</button>}
+      {canLink && <button className="btn btn-primary" onClick={() => setEdit('link')}>{s.url ? '重新接入' : '接入 OpenXDR'}</button>}
     </div>
+    {s.warning && <div role="alert" className="error-banner">{s.warning}</div>}
     {(error || s.error) && <div className="error-banner">{error || s.error}</div>}
     <section className="panel">
       <div className="panel-head">
@@ -184,14 +195,15 @@ export function LinkPage() {
           <span className={'badge ' + (s.error ? 'badge-bad' : s.enabled ? 'badge-ok' : '')}>
             {s.error ? '异常' : s.enabled ? '已接入' : s.url ? '已停用' : '未接入'}
           </span>
-          {s.enabled && !s.managed && <button className="btn-ghost-xs" onClick={disable}>停用</button>}
+          {s.enabled && (s.local ?? !s.managed) && <button className="btn-ghost-xs" onClick={disable}>停用</button>}
         </div>
       </div>
       <div className="table-wrap"><table className="data-table link-lines"><tbody>
         {lines.map(([name, on, info, detail], i) => <tr key={name}>
           <td>{name}</td><td className="text-3">{on && s.enabled ? info : '未启用'}</td>
           <td>{on && s.enabled ? detail : '—'}</td>
-          <td>{i === 0 && s.enabled && on && !s.managed && <button className="btn-ghost-xs" onClick={() => setEdit('settings')}>设置</button>}</td>
+          <td>{i < 3 && locked(['alerts', 'lookup', 'intel'][i]) ? <span className="text-3">由部署配置</span> :
+            i === 0 && s.enabled && on && <button className="btn-ghost-xs" onClick={() => setEdit('settings')}>设置</button>}</td>
         </tr>)}
       </tbody></table></div>
     </section>

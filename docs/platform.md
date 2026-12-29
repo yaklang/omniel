@@ -18,11 +18,19 @@ executes a block.
    read-only credential during exchange. Review and enable the source on the
    platform before requesting traffic.
 
-The client checks certificates, dials public destinations directly and
-refuses redirects. Set `OMNIEL_OPENXDR_CA_FILE` to a PEM trust bundle to
+The client verifies HTTPS certificates and refuses redirects. Private
+networks, shared address space and IPv6 unique local addresses are supported.
+Literal origins and every resolved dial target are checked for loopback,
+link-local, multicast and unspecified addresses. Requests bypass proxies.
+Set `OMNIEL_OPENXDR_CA_FILE` to a PEM trust bundle to
 replace system roots for platform requests. A code is never saved. If an
 exchange times out, generate another code. Use **重新接入** to rotate
-credentials. **停用** stops the worker and closes traffic access locally.
+credentials. Within the same origin and group, only the capabilities
+returned by the platform are replaced. A skipped lookup retains its token.
+A change of origin or group replaces the entire local link. **停用** interrupts
+the current sync and disables locally linked capabilities. Only newly
+granted capabilities resume when linking after a stop. A pending batch
+remains available for the same alert identity.
 Revoke the corresponding grants on the platform as well when retiring a link.
 
 In a fleet, configure the manager once. It reads fleet alerts and distributes
@@ -85,8 +93,11 @@ change. A later upgrade reuses the saved settings.
 
 ## Deployment overrides
 
-Setting `OMNIEL_OPENXDR_URL` to the HTTPS origin selects deployment
-configuration exclusively. Provide at least one of the following token files.
+Set `OMNIEL_OPENXDR_URL` to the HTTPS origin and provide at least one token
+file. Each configured token locks its capability. Use a code from the same
+origin for the others. Codes requesting a locked capability are rejected
+before exchange. Deployment credentials stay in their mounted files and
+remain active when a local link is disabled.
 
 | Variable | Access |
 | --- | --- |

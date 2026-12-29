@@ -160,6 +160,9 @@ func prune(m map[string]int64, cut int64) {
 func (s *Service) deliver(ctx context.Context, r *round) error {
 	c := &s.cur
 	for len(c.Pending) > 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		size := min(500, len(c.Pending))
 		for {
 			var body []byte
@@ -294,6 +297,9 @@ func (s *Service) forward(ctx context.Context, r *round, items []api.Alert) erro
 	sent := map[string]int64{}
 	seen := map[string]bool{}
 	for _, a := range items {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		uid := identity(a)
 		if _, ok := c.Seen[uid]; ok || seen[uid] {
 			continue

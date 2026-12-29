@@ -486,3 +486,27 @@ test('/link: deployment overrides settings and foreign links are hidden', async 
   assert.ok(!document.querySelector('main a'));
   assert.match(document.querySelector('main').textContent, /已封锁/);
 });
+
+test('/link: check locked capabilities locally before exchange', async () => {
+  await openAsAdmin('/link', { [platform]: {
+    ...inactive, url: 'https://platform.example', managed: true, locked: ['alerts'], enabled: true, alerts: true,
+  } });
+  assert.ok(!button('设置'));
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  await click(button('重新接入'));
+  const input = document.querySelector('dialog input[type=password]');
+  const enter = async (c) => {
+    const header = Buffer.from(JSON.stringify({ u: 'https://platform.example', p: 'ndr', c })).toString('base64url');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, 'oxl1.' + header + '.FAKE.FAKE');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  await enter(['alerts', 'intel']);
+  assert.match(document.querySelector('dialog [role=alert]').textContent, /告警上报.*移除部署变量/);
+  assert.equal(button('确认接入').disabled, true);
+  await enter(['intel']);
+  assert.equal(button('确认接入').disabled, false);
+  assert.equal(document.querySelector('dialog select'), null);
+  assert.equal(count('POST /api/v1/platform'), 0);
+});

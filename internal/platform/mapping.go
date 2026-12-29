@@ -128,6 +128,28 @@ func level(a api.Alert, c config) (int, bool) {
 	return n, a.Type == "alert" && n >= c.Least
 }
 
+// public classifies traffic evidence. A private platform can still receive it.
+var special = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
+}
+var globalV6 = netip.MustParsePrefix("2000::/3")
+
+func public(a netip.Addr) bool {
+	a = a.Unmap()
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.Zone() != "" || a.Is6() && !globalV6.Contains(a) {
+		return false
+	}
+	for _, p := range special {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
+}
+
 func ip(s string) netip.Addr { a, _ := netip.ParseAddr(s); return a.Unmap() }
 func endpoint(addr netip.Addr, port uint16, transport string) object {
 	o := object{"ip": addr.String()}

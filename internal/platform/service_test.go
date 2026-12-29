@@ -101,7 +101,7 @@ func (p *fakePlatform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func fakeClient(t *testing.T, p *fakePlatform) *http.Client {
+func fakeClient(t *testing.T, p http.Handler) *http.Client {
 	t.Helper()
 	srv := httptest.NewTLSServer(p)
 	t.Cleanup(srv.Close)
@@ -137,7 +137,11 @@ func TestExchangeFailureAndKeyLoss(t *testing.T) {
 	in := fakeSettings("ndr")
 	for _, mode := range []int{401, 302} {
 		p.mode = mode
-		if err := s.change(ctx, "link", in); err == nil || s.lookup.Load() != nil || strings.Contains(err.Error(), fakeToken) {
+		want := errCode
+		if mode == 302 {
+			want = errConnect
+		}
+		if err := s.change(ctx, "link", in); err != want || s.lookup.Load() != nil || strings.Contains(err.Error(), fakeToken) {
 			t.Fatal("bad exchange")
 		}
 	}
@@ -257,7 +261,7 @@ func TestRetryRestartAndLateAlerts(t *testing.T) {
 }
 
 func TestDestinationPolicy(t *testing.T) {
-	for _, raw := range []string{"http://example.com", "https://example.com/path", "https://user@platform.com", "https://example.com?", "https://localhost", "https://[::1]", "https://[::ffff:127.0.0.1]", "https://192.0.2.1", "https://example.com#fragment"} {
+	for _, raw := range []string{"http://example.com", "https://example.com/path", "https://user@platform.com", "https://example.com?", "https://localhost", "https://[::1]", "https://[::ffff:127.0.0.1]", "https://example.com#fragment"} {
 		if origin(raw) {
 			t.Error("invalid origin accepted")
 		}

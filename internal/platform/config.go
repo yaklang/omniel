@@ -44,15 +44,19 @@ func (c config) grant(capability string) grant {
 }
 
 func (c config) owner() string {
-	return digest(",", c.PlatformURL, c.Group.ID, c.grant("alerts").IntegrationID)
+	id := c.grant("alerts").IntegrationID
+	if strings.HasPrefix(id, "deployment:") {
+		return digest(",", c.PlatformURL, "", strings.TrimPrefix(id, "deployment:"))
+	}
+	return digest(",", c.PlatformURL, c.Group.ID, id)
 }
 
 var errSettings = errors.New("对接配置不可用，请检查密钥并重新接入")
 var errSave = errors.New("无法保存对接配置，请检查数据目录")
 var errState = errors.New("无法读写上报记录，请检查数据目录")
 
-// A deployment may supply a complete manual configuration via mounted
-// files. Never fall back to a previous identity if the override is broken.
+// Each mounted credential locks its own capability at the deployment origin.
+// An invalid override must not silently fall back to stored credentials.
 func deployment() (config, bool, error) {
 	raw, ok := os.LookupEnv("OMNIEL_OPENXDR_URL")
 	if !ok {
@@ -96,7 +100,7 @@ func deployment() (config, bool, error) {
 			c.LookupToken = token
 			continue
 		}
-		c.Grants = append(c.Grants, grant{Capabilities: []string{name}, Token: token, IntegrationID: digest(",", "deployment", token), Scopes: []string{pair[1]}})
+		c.Grants = append(c.Grants, grant{Capabilities: []string{name}, Token: token, IntegrationID: "deployment:" + digest(",", "deployment", token), Scopes: []string{pair[1]}})
 	}
 	if len(c.Grants) == 0 && c.LookupToken == "" {
 		return config{}, true, errSettings
@@ -205,4 +209,99 @@ func validRules(rules map[string]string) bool {
 		}
 	}
 	return true
+}
+
+var scopeFor = map[string]string{"alerts": "events:write", "intel": "intel:read"}
+var capabilityNames = map[string]string{"alerts": "告警上报", "intel": "情报接收", "lookup": "流量回查"}
+
+func (c config) has(cap string) bool {
+	if cap == "lookup" {
+		return c.LookupToken != ""
+	}
+	return c.grant(cap).Token != ""
+}
+
+func (c config) capabilities() []string {
+	var caps []string
+	for _, cap := range []string{"alerts", "intel", "lookup"} {
+		if c.has(cap) {
+			caps = append(caps, cap)
+		}
+	}
+	return caps
+}
+
+// Keep each remaining scope attached to its original identity, expiry and
+// token. Never modify the active slices before the new settings are durable.
+func (c config) without(replaced config) config {
+	var retained []grant
+	for _, g := range c.Grants {
+		caps := g.Capabilities
+		g.Capabilities = nil
+		g.Scopes = nil
+		for _, cap := range caps {
+			if !replaced.has(cap) {
+				g.Capabilities = append(g.Capabilities, cap)
+				g.Scopes = append(g.Scopes, scopeFor[cap])
+			}
+		}
+		if len(g.Capabilities) > 0 {
+			retained = append(retained, g)
+		}
+	}
+	c.Grants = retained
+	if replaced.has("lookup") {
+		c.LookupToken = ""
+	}
+	if replaced.has("alerts") {
+		c.Least = 0
+		c.Rules = nil
+		c.AlertsOnly = false
+	}
+	return c
+}
+
+// Only grants in the validated response replace existing capabilities.
+// A skipped lookup has no new token and leaves the old one intact.
+func (next config) merge(old config) config {
+	if old.Disabled || old.PlatformURL != next.PlatformURL || old.Group.ID != next.Group.ID {
+		return next
+	}
+	rest := old.without(next)
+	if !next.has("alerts") {
+		next.Least, next.Rules, next.AlertsOnly = rest.Least, rest.Rules, rest.AlertsOnly
+	}
+	if !next.has("lookup") {
+		next.LookupToken = rest.LookupToken
+	}
+	next.Grants = append(next.Grants, rest.Grants...)
+	return next
+}
+
+func (s *Service) preflight(h header) error {
+	if !s.managed {
+		return nil
+	}
+	if s.override.PlatformURL != h.URL {
+		return errors.New("请使用部署指定的 OpenXDR 地址")
+	}
+	for _, cap := range h.Capabilities {
+		if s.override.has(cap) {
+			return errors.New(capabilityNames[cap] + "由部署配置，请生成不含此项的码或移除部署变量")
+		}
+	}
+	return nil
+}
+
+// Deployment credentials are only present in memory, never in link.json.
+func (s *Service) effective(local config) config {
+	if !s.managed {
+		return local
+	}
+	c := s.override
+	if local.Disabled || local.PlatformURL != c.PlatformURL {
+		return c
+	}
+	c.Group, c.Name = local.Group, local.Name
+	return c.merge(local)
 }
