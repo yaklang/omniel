@@ -586,3 +586,234 @@ func TestMaskAncillaryVID(t *testing.T) {
 		t.Fatalf("kernel rejected relaxed BPF program: %v", err)
 	}
 }
+
+func longVLANHostExpr(n int) string {
+	addrs := make([]string, n)
+	for i := 0; i < n; i++ {
+		addrs[i] = fmt.Sprintf("10.%d.%d.%d", i%17, i/127, 1+i%127)
+	}
+	return "vlan 10 and (ip host " + strings.Join(addrs, " or ") + ")"
+}
+
+// Long VLAN filters that fit within BPF_MAXINSNS offline must still validate,
+// open, and hot-reload on both offloaded (RX) and inline (TX) paths, while
+// filters exceeding BPF_MAXINSNS remain rejected.
+func TestBPFLongVLANFilter(t *testing.T) {
+	tx, rx := newTestVeth(t)
+	expr := longVLANHostExpr(600)
+
+	if err := CheckBPF(rx, expr); err != nil {
+		t.Fatalf("CheckBPF(600 hosts): %v", err)
+	}
+	if _, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, longVLANHostExpr(1500), true); err == nil {
+		t.Fatal("over-limit VLAN filter accepted")
+	}
+
+	firstHost := "10.0.0.1"
+	lastHost := fmt.Sprintf("10.%d.%d.%d", 599%17, 599/127, 1+599%127)
+	send := rawSender(t, tx)
+	untaggedMatch := udpFrame(t, firstHost, "10.250.0.1", 40001, 53, []byte("u"))
+	vlan10First := withVLANTCI(udpFrame(t, firstHost, "10.250.0.1", 40002, 53, []byte("a")), 10)
+	vlan10LastPCPDEI := withVLANTCI(udpFrame(t, "10.250.0.1", lastHost, 40003, 54, []byte("b")), 5<<13|1<<12|10)
+	vlan10Miss := withVLANTCI(udpFrame(t, "10.250.0.2", "10.250.0.3", 40004, 53, []byte("c")), 10)
+	vlan20Match := withVLANTCI(udpFrame(t, firstHost, "10.250.0.1", 40005, 53, []byte("d")), 20)
+
+	verifyBatch := func(t *testing.T, col *frameCollector) {
+		t.Helper()
+		col.reset()
+		send(untaggedMatch)
+		send(vlan10First)
+		send(vlan10LastPCPDEI)
+		send(vlan10Miss)
+		send(vlan20Match)
+		for deadline := time.Now().Add(2 * time.Second); col.count() < 2 && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		got := col.reset()
+		if len(got) != 2 {
+			t.Fatalf("captured %d frames, want 2", len(got))
+		}
+		seenTCI := map[uint16]bool{}
+		for i, f := range got {
+			vid, ok := frameVLAN(f)
+			if !ok || vid != 10 {
+				t.Fatalf("frame %d: vlan=(%d, %v), want (10, true)", i, vid, ok)
+			}
+			seenTCI[binary.BigEndian.Uint16(f[14:16])] = true
+		}
+		for _, want := range []uint16{10, 5<<13 | 1<<12 | 10} {
+			if !seenTCI[want] {
+				t.Fatalf("missing TCI 0x%04x, got %v", want, seenTCI)
+			}
+		}
+	}
+
+	for _, side := range []struct {
+		name     string
+		iface    string
+		fanoutID uint16
+	}{
+		{name: "rx_offloaded", iface: rx, fanoutID: 28613},
+		{name: "tx_inline", iface: tx, fanoutID: 28614},
+	} {
+		t.Run(side.name+"/open", func(t *testing.T) {
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: side.iface, Cores: 1, FanoutID: side.fanoutID, BPF: expr, Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatalf("Open with 600-host VLAN filter: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			verifyBatch(t, col)
+		})
+
+		t.Run(side.name+"/reload", func(t *testing.T) {
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: side.iface, Cores: 1, FanoutID: side.fanoutID + 2, BPF: "udp port 53", Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatalf("Open with udp filter: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := e.SetBPF(expr); err != nil {
+				t.Fatalf("SetBPF to 600-host VLAN filter: %v", err)
+			}
+			verifyBatch(t, col)
+		})
+	}
+}
+
+func TestMergeVLANFilter(t *testing.T) {
+	attachCheck := func(t *testing.T, prog []unix.SockFilter) {
+		t.Helper()
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fds[0])
+		defer unix.Close(fds[1])
+		fprog := unix.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
+		if err := unix.SetsockoptSockFprog(fds[0], unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &fprog); err != nil {
+			t.Fatalf("kernel rejected merged BPF (%d insns): %v", len(prog), err)
+		}
+	}
+
+	// Synthetic suffix with live X across shifted ABS and live A across shifted MSH.
+	offProg := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTagPresent},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 10, K: 1},
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTag},
+		{Code: unix.BPF_ALU | unix.BPF_AND | unix.BPF_K, K: vlanVIDMask},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 7, K: 10},
+		// Shared suffix starts at index 5:
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},   // unshifted (MAC)
+		{Code: unix.BPF_LDX | unix.BPF_B | unix.BPF_MSH, K: 14}, // shifted MSH with A live across it
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 4, K: 1},
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 12}, // shifted ABS with X live across it
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: 14}, // shifted IND using preserved X
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: 53},
+		{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+		{Code: unix.BPF_RET | unix.BPF_K, K: 0},
+	}
+	inlProg := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 12},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 10, K: 0x8100},
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 14},
+		{Code: unix.BPF_ALU | unix.BPF_AND | unix.BPF_K, K: vlanVIDMask},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 7, K: 10},
+		// Shared suffix starts at index 5 (matches offProg[5:] with +4 on shifted loads):
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
+		{Code: unix.BPF_LDX | unix.BPF_B | unix.BPF_MSH, K: 18},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 4, K: 1},
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 16},
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_IND, K: 18},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: 53},
+		{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+		{Code: unix.BPF_RET | unix.BPF_K, K: 0},
+	}
+	merged, err := mergeVLANSuffix(offProg, inlProg)
+	if err != nil {
+		t.Fatalf("mergeVLANSuffix: %v", err)
+	}
+	if merged == nil {
+		t.Fatal("mergeVLANSuffix returned nil")
+	}
+	attachCheck(t, merged)
+
+	// When all 16 scratch slots are used, mergeVLANFilter falls back cleanly.
+	var busyOff, busyInl []unix.SockFilter
+	for s := uint32(0); s < 16; s++ {
+		busyOff = append(busyOff, unix.SockFilter{Code: unix.BPF_ST, K: s})
+		busyInl = append(busyInl, unix.SockFilter{Code: unix.BPF_ST, K: s})
+	}
+	busyOff = append(busyOff,
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 12},
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+	)
+	busyInl = append(busyInl,
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 16},
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+	)
+	fallback, err := mergeVLANFilter(busyOff, busyInl)
+	if err != nil {
+		t.Fatalf("mergeVLANFilter fallback: %v", err)
+	}
+	if len(fallback) != 3+len(busyOff)+len(busyInl) {
+		t.Fatalf("fallback len = %d, want %d", len(fallback), 3+len(busyOff)+len(busyInl))
+	}
+	attachCheck(t, fallback)
+
+	// Verify live-compiled long VLAN expressions stay close to offline size and
+	// attach cleanly on real Linux sockets.
+	if os.Geteuid() != 0 {
+		return
+	}
+	_, rx := newTestVeth(t)
+	addrs := make([]string, 600)
+	for i := range addrs {
+		addrs[i] = fmt.Sprintf("10.%d.%d.%d", i%17, i/127, 1+i%127)
+	}
+	hostList := "(ip host " + strings.Join(addrs, " or ") + ")"
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{"vlan_and_600_hosts", "vlan 10 and " + hostList},
+		{"not_vlan_and_600_hosts", "not vlan 10 and " + hostList},
+		{"600_hosts_and_not_vlan", hostList + " and not vlan 10"},
+		{"vlan_and_400_hosts", longVLANHostExpr(400)},
+		{"vlan_mac_and_ip", "vlan 10 and ether dst 00:11:22:33:44:55 and ip host 10.0.0.1"},
+		{"vlan_tcp_syn", "vlan 10 and tcp[tcpflags] & tcp-syn != 0"},
+		{"qinq_udp", "vlan 10 and vlan 20 and udp port 53"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			offIns, err := pcap.CompileBPFFilter(layers.LinkTypeEthernet, bpfSnapLen, tc.expr)
+			if err != nil {
+				t.Fatalf("offline compile: %v", err)
+			}
+			prog, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, tc.expr, true)
+			if err != nil {
+				t.Fatalf("compileBPFForInterface: %v", err)
+			}
+			if len(prog) > len(offIns)+64 {
+				t.Fatalf("merged len = %d, offline len = %d (overhead > 64)", len(prog), len(offIns))
+			}
+			attachCheck(t, prog)
+		})
+	}
+}
