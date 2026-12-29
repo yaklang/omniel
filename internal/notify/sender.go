@@ -42,7 +42,7 @@ func isPermanent(err error) bool {
 
 func sendWithRetry(ctx context.Context, s Sender, n Notification, timeout time.Duration, retryMax int, backoff time.Duration, onRetry func()) error {
 	var lastErr error
-	wait := backoff
+	wait := min(backoff, maxRetryBackoff)
 	for attempt := 0; attempt <= retryMax; attempt++ {
 		if attempt > 0 {
 			if onRetry != nil {
@@ -55,10 +55,7 @@ func sendWithRetry(ctx context.Context, s Sender, n Notification, timeout time.D
 				return ctx.Err()
 			case <-timer.C:
 			}
-			wait *= 2
-			if wait > maxRetryBackoff {
-				wait = maxRetryBackoff
-			}
+			wait = min(wait*2, maxRetryBackoff)
 		}
 		callCtx, cancel := context.WithTimeout(ctx, timeout)
 		err := s.Send(callCtx, n)

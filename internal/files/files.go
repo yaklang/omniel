@@ -228,8 +228,8 @@ func (r *Recorder) Stats() Stats {
 	}
 }
 
-// Alert IDs. The intel ID follows 9200001-9200008 of internal/intel, the
-// rule ID follows detect.BuiltinRules.
+// IntelFileHash ends the intel range (9200001-9200009). Local Suricata
+// rules start at 9200010. The rule ID follows detect.BuiltinRules.
 const (
 	IntelFileHash          = 9200009
 	RuleExecutableDownload = 9100009

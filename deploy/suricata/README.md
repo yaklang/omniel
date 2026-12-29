@@ -42,10 +42,15 @@ any address there.
 
 - `omniel.rules`: gaps in the ET Open rules (time-based SQL injection with
   `SLEEP`/`pg_sleep`, `.git` and `.env` files actually handed out) and the
-  pass rule for the outer packets of VXLAN tunnels. SIDs 9200001-9200099.
+  pass rule for the outer packets of VXLAN tunnels. Local SIDs use 9200010-9200099.
+  Omniel reserves 9200001-9200009 for intel, including file hashes.
 - `modify.conf`: lowers hint rules (`ET INFO`) to low severity and limits the
   "suspicious inbound" database rules to outside addresses.
 - `disable.conf`: rules that fire on ordinary internal traffic.
+
+When replacing an older `omniel.rules`, update filters for local rules
+9200001-9200006 to 9200011-9200016 respectively. The VXLAN rule keeps
+9200010. Intel filters need no changes.
 
 VXLAN is decoded on ports 4789 and 8472, so traffic between Kubernetes nodes
 running Flannel is inspected as the pods' own connections. Add other ports to
