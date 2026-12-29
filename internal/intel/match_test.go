@@ -216,3 +216,35 @@ func TestCertAndFileHashes(t *testing.T) {
 		t.Fatal("certificate matched a file")
 	}
 }
+
+func TestPlatformFeedSwap(t *testing.T) {
+	r := new(recorder)
+	g, err := New(nil, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := g.AttachPlatform()
+	f := &pipeline.FlowRecord{SrcIP: "192.0.2.7"}
+	check := func(fields ...string) {
+		t.Helper()
+		r.alerts = nil
+		if err := g.WriteFlow(0, f); err != nil {
+			t.Fatal(err)
+		}
+		r.check(t, fields...)
+	}
+	check()
+	csv := []byte("type,value,source,confidence,tags,expires\nip,192.0.2.7,openxdr:manual,,severity:4,\n")
+	if n, err := p.Replace(csv); err != nil || n != 1 {
+		t.Fatal("platform snapshot rejected")
+	}
+	check("src_ip")
+	if _, err := p.Replace([]byte("malformed")); err == nil {
+		t.Fatal("accepted malformed snapshot")
+	}
+	check("src_ip")
+	if _, err := p.Replace(nil); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}

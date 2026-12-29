@@ -133,6 +133,9 @@ func New(sources []Source, sink detect.AlertSink) (*Engine, error) {
 func (g *Engine) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, f := range g.feeds {
+		if f.URL == "" && f.Path == "" {
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -387,4 +390,42 @@ func (g *Engine) LookupFileHash(algorithm, digest string) []Indicator {
 		}
 	}
 	return hits
+}
+
+// PlatformFeed is populated by the console or by the manager over mTLS.
+// Its name is reserved so that a local feed cannot impersonate it.
+type PlatformFeed struct{ f *feed }
+
+const PlatformName = "openxdr"
+
+func (g *Engine) AttachPlatform() *PlatformFeed {
+	for _, f := range g.feeds {
+		if f.Name == PlatformName {
+			return nil
+		}
+	}
+	f := &feed{Source: Source{Name: PlatformName, Format: "csv"}}
+	g.feeds = append(g.feeds, f)
+	return &PlatformFeed{f}
+}
+
+// Replace parses a complete snapshot before making it visible to capture.
+// A nil snapshot removes the link without changing manually configured feeds.
+func (p *PlatformFeed) Replace(data []byte) (int, error) {
+	if p == nil {
+		return 0, errors.New("platform feed name in use")
+	}
+	if data == nil {
+		p.f.current.Store(nil)
+		return 0, nil
+	}
+	if !bytes.HasPrefix(data, []byte("type,value,source,confidence,tags,expires\n")) {
+		return 0, errors.New("invalid platform feed")
+	}
+	x := &index{limit: maxRemoteIndex}
+	if err := x.readCSV(bytes.NewReader(data), Indicator{Feed: PlatformName}); err != nil {
+		return 0, err
+	}
+	p.f.current.Store(x)
+	return x.count, nil
 }

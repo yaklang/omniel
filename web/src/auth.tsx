@@ -59,7 +59,7 @@ export const FORBIDDEN_EVENT = 'omniel-forbidden';
 const ME_URL = '/api/v1/auth/me';
 const PASSWORD_URL = '/api/v1/auth/password';
 
-async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, {
     method,
     headers: {

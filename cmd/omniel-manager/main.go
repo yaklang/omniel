@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -27,7 +28,9 @@ import (
 
 	"github.com/yaklang/omniel/internal/api"
 	"github.com/yaklang/omniel/internal/auth"
+	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/manager"
+	"github.com/yaklang/omniel/internal/platform"
 	"github.com/yaklang/omniel/web"
 )
 
@@ -180,7 +183,12 @@ func run(ctx context.Context, cfg Config) error {
 	// Flows, logs, alerts and PCAP over the whole fleet: the sensor API on
 	// the federated tables, PCAPs fetched from the probe that holds them.
 	mux.Handle("/", api.NewServer(api.ServerConfig{Store: store, PCAP: m, Stats: m, WebFS: webFS, BackendName: "manager", Assets: store.AssetHandler()}))
-	admin := &http.Server{Handler: guard.Handler(mux), ReadHeaderTimeout: 10 * time.Second}
+	version := "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		version = info.Main.Version
+	}
+	link := platform.New(cfg.Auth.Dir, version, cfg.Auth.TLS != auth.TLSOff, store, new(intel.Engine).AttachPlatform(), m.PublishIndicators)
+	admin := &http.Server{Handler: link.Handler(guard, mux), ReadHeaderTimeout: 10 * time.Second}
 	agents := &http.Server{Handler: m.AgentHandler(), TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -189,6 +197,9 @@ func run(ctx context.Context, cfg Config) error {
 	go func() { errc <- fmt.Errorf("admin: %w", admin.Serve(adminLn)) }()
 	go func() { errc <- fmt.Errorf("agent endpoint: %w", agents.ServeTLS(agentLn, "", "")) }()
 	go m.Run(ctx)
+	linkDone := make(chan struct{})
+	go func() { defer close(linkDone); link.Run(ctx) }()
+	defer func() { cancel(); <-linkDone }()
 	slog.Info("omniel-manager started", "listen", adminLn.Addr().String(), "agent_listen", agentLn.Addr().String(),
 		"tls_names", cfg.TLSNames, "ca_sha256", m.CAFingerprint(), "clickhouse", chc.HTTP, "fleet_database", m.Fleet().Database)
 

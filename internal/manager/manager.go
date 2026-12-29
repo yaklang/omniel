@@ -6,8 +6,10 @@ package manager
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -36,10 +38,12 @@ type Manager struct {
 	path  string // state.json
 	fleet *fleet
 
-	mu    sync.Mutex
-	st    *state
-	live  map[string]*liveProbe
-	tasks map[string]*task
+	mu         sync.Mutex
+	st         *state
+	live       map[string]*liveProbe
+	tasks      map[string]*task
+	indicators []byte
+	revision   string
 }
 
 // liveProbe is what the manager knows about a probe since its own start.
@@ -118,6 +122,13 @@ func (m *Manager) AgentHandler() http.Handler {
 	mux.HandleFunc("POST "+agent.PathEnroll, m.handleEnroll)
 	mux.HandleFunc("POST "+agent.PathRenew, m.probeOnly(m.handleRenew))
 	mux.HandleFunc("POST "+agent.PathHeartbeat, m.probeOnly(m.handleHeartbeat))
+	mux.HandleFunc("GET "+agent.PathIndicators, m.probeOnly(func(w http.ResponseWriter, _ *http.Request, _ string) {
+		m.mu.Lock()
+		data := m.indicators
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "text/csv")
+		_, _ = w.Write(data)
+	}))
 	mux.HandleFunc("GET "+agent.PathConfig, m.probeOnly(m.handleConfig))
 	mux.HandleFunc("GET "+agent.PathTasks, m.probeOnly(m.handlePoll))
 	mux.HandleFunc("POST "+agent.PathTasks+"/{id}", m.probeOnly(m.handleTaskResult))
@@ -254,8 +265,9 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request, name s
 	}
 	lp.lastSeen, lp.remoteAddr, lp.hb = time.Now(), r.RemoteAddr, &hb
 	version := m.st.effective(name, m.fleet.database(name)).Version
+	revision := m.revision
 	m.mu.Unlock()
-	writeJSON(w, http.StatusOK, agent.HeartbeatResponse{ConfigVersion: version})
+	writeJSON(w, http.StatusOK, agent.HeartbeatResponse{ConfigVersion: version, Indicators: revision})
 }
 
 func (m *Manager) handleConfig(w http.ResponseWriter, _ *http.Request, name string) {
@@ -276,4 +288,16 @@ func (m *Manager) liveLocked(name string) *liveProbe {
 
 func (m *Manager) online(lp *liveProbe) bool {
 	return lp != nil && lp.hb != nil && time.Since(lp.lastSeen) < m.cfg.OfflineAfter
+}
+
+// PublishIndicators shares an immutable snapshot, never platform credentials.
+func (m *Manager) PublishIndicators(data []byte) {
+	var revision string
+	if data != nil {
+		sum := sha256.Sum256(data)
+		revision = hex.EncodeToString(sum[:])
+	}
+	m.mu.Lock()
+	m.indicators, m.revision = data, revision
+	m.mu.Unlock()
 }

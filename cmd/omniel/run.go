@@ -24,6 +24,7 @@ import (
 	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/notify"
 	"github.com/yaklang/omniel/internal/pcapstore"
+	"github.com/yaklang/omniel/internal/platform"
 	"github.com/yaklang/omniel/internal/sink/clickhouse"
 	"github.com/yaklang/omniel/web"
 )
@@ -48,6 +49,7 @@ type node struct {
 	ln       net.Listener
 	engine   *capture.Engine
 	intel    *intel.Engine
+	feed     *intel.PlatformFeed
 	auth     *auth.Service
 	rules    *ruleSwitch
 	mgr      *managed
@@ -158,13 +160,12 @@ func (n *node) open(ctx context.Context) error {
 	}
 	n.ln = n.auth.Listener(n.ln)
 
-	if len(cfg.Intel) > 0 {
-		n.intel, err = intel.New(cfg.Intel, n.alerts)
-		if err != nil {
-			return err
-		}
-		n.events = append(n.events, n.intel)
+	n.intel, err = intel.New(cfg.Intel, n.alerts)
+	if err != nil {
+		return err
 	}
+	n.feed = n.intel.AttachPlatform()
+	n.events = append(n.events, n.intel)
 	if err := n.openFiles(startCtx); err != nil {
 		return err
 	}
@@ -238,8 +239,19 @@ func (n *node) serve(ctx context.Context) error {
 		slog.Warn("web UI unavailable", "err", err)
 		webFS = nil
 	}
+	app := api.NewServer(api.ServerConfig{ManagedProbe: n.mgr != nil, Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI(), Files: n.filesAPI()})
+	var handler http.Handler
+	var bg sync.WaitGroup
+	if n.mgr == nil {
+		link := platform.New(n.cfg.Auth.Dir, buildVersion(), n.cfg.Auth.TLS != auth.TLSOff, n.store, n.feed, nil)
+		handler = link.Handler(n.auth, app)
+		bg.Add(1)
+		go func() { defer bg.Done(); link.Run(ctx) }()
+	} else {
+		handler = n.auth.Handler(app)
+	}
 	srv := &http.Server{
-		Handler:           n.auth.Handler(api.NewServer(api.ServerConfig{Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI(), Files: n.filesAPI()})),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	if n.cfg.API.DebugListen != "" {
@@ -265,7 +277,6 @@ func (n *node) serve(ctx context.Context) error {
 		}
 	}()
 
-	var bg sync.WaitGroup
 	if n.intel != nil {
 		bg.Add(1)
 		go func() {

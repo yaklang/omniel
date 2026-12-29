@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -65,11 +66,12 @@ type Agent struct {
 	base *url.URL
 	id   identity
 
-	mu     sync.Mutex
-	client *http.Client // mTLS, nil until enrolled
-	status ConfigStatus
-	tried  uint64 // last managed version fetched, applied or not
-	kick   chan struct{}
+	mu         sync.Mutex
+	client     *http.Client // mTLS, nil until enrolled
+	status     ConfigStatus
+	tried      uint64 // last managed version fetched, applied or not
+	kick       chan struct{}
+	indicators string
 }
 
 // New loads the identity in cfg.StateDir, if any.
@@ -196,6 +198,11 @@ func (a *Agent) beat(ctx context.Context, node Node) error {
 	var resp HeartbeatResponse
 	if err := a.call(ctx, http.MethodPost, PathHeartbeat, hb, &resp); err != nil {
 		return err
+	}
+	if target, ok := node.(interface{ ReplaceIndicators([]byte) error }); ok && resp.Indicators != a.indicators {
+		if err := a.syncIndicators(ctx, resp.Indicators, target.ReplaceIndicators); err != nil {
+			slog.Warn("manager indicators unavailable")
+		}
 	}
 	if resp.ConfigVersion == tried {
 		return nil
@@ -429,4 +436,35 @@ func errorClass(err error) string {
 		return ErrClassMixed
 	}
 	return ErrClassOther
+}
+
+func (a *Agent) syncIndicators(ctx context.Context, revision string, replace func([]byte) error) error {
+	var data []byte
+	if revision != "" {
+		a.mu.Lock()
+		c := *a.client
+		a.mu.Unlock()
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		req, err := http.NewRequestWithContext(ctx, "GET", a.base.JoinPath(PathIndicators).String(), nil)
+		if err != nil {
+			return err
+		}
+		res, err := c.Do(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			return errors.New("indicator request failed")
+		}
+		data, err = io.ReadAll(io.LimitReader(res.Body, (32<<20)+1))
+		if err != nil || len(data) > 32<<20 || fmt.Sprintf("%x", sha256.Sum256(data)) != revision {
+			return errors.New("incomplete indicator snapshot")
+		}
+	}
+	if err := replace(data); err != nil {
+		return err
+	}
+	a.indicators = revision
+	return nil
 }

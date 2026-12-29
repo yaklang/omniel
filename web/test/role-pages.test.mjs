@@ -437,3 +437,52 @@ test('password reset opens a masked form and discards input on cancel', async ()
   assert.equal(input.value, '');
   assert.ok(!sent.some((s) => s.startsWith('PATCH')));
 });
+
+const platform = 'GET /api/v1/platform';
+const inactive = { enabled: false, reporting: {}, queries: {}, lookupAvailable: true };
+
+test('/link: only admins see the settings or request status', async () => {
+  await open('analyst', '/link');
+  assert.ok(!button('产品对接'));
+  assert.equal(count(platform), 0);
+});
+
+test('/link: the manager owns the settings of enrolled probes', async () => {
+  await openAsAdmin('/link', { [HEALTH]: { status: 'ok', backend: 'local', managed_probe: true } });
+  assert.ok(!button('产品对接'));
+  assert.equal(count(platform), 0);
+});
+
+test('/link: preview the destination locally before sending anything', async () => {
+  await openAsAdmin('/link', { [platform]: inactive });
+  assert.equal(document.querySelectorAll('.link-lines tr').length, 4);
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  await click(button('接入 OpenXDR'));
+  const input = document.querySelector('dialog input[type=password]');
+  const enter = async (p) => {
+    const header = Buffer.from(JSON.stringify({ u: 'https://platform.example', p, c: ['alerts', 'lookup'] })).toString('base64url');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, 'oxl1.' + header + '.FAKE.FAKE');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  await enter('other');
+  assert.equal(button('确认接入').disabled, true);
+  await enter('ndr');
+  assert.equal(document.querySelector('dialog .origin').textContent, 'https://platform.example');
+  assert.equal(button('确认接入').disabled, false);
+  assert.equal(count('POST /api/v1/platform'), 0);
+  await click(button('取消'));
+  assert.equal(document.querySelector('dialog'), null);
+});
+
+test('/link: deployment overrides settings and foreign links are hidden', async () => {
+  const block = { state: 'active', point: { label: 'test' }, url: 'https://other.example/' };
+  await openAsAdmin('/link', { [platform]: {
+    ...inactive, enabled: true, managed: true, url: 'https://platform.example', alerts: true,
+    rows: [{ title: 'test', severity: 'high', result: { id: 'id', status: 'stored', block } }],
+  } });
+  assert.ok(!button('设置') && !button('重新接入') && !button('停用'));
+  assert.ok(!document.querySelector('main a'));
+  assert.match(document.querySelector('main').textContent, /已封锁/);
+});

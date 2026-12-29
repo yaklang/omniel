@@ -22,11 +22,12 @@ import (
 
 // ServerConfig wires the data backends and optional embedded web assets.
 type ServerConfig struct {
-	Store       Store
-	PCAP        PCAPExporter // Accepts *pcapstore.Store directly.
-	Stats       StatsProvider
-	WebFS       fs.FS  // Embedded SPA bundle (web.DistFS); nil disables UI serving.
-	BackendName string // Informational label exposed by /api/v1/health.
+	ManagedProbe bool
+	Store        Store
+	PCAP         PCAPExporter // Accepts *pcapstore.Store directly.
+	Stats        StatsProvider
+	WebFS        fs.FS  // Embedded SPA bundle (web.DistFS); nil disables UI serving.
+	BackendName  string // Informational label exposed by /api/v1/health.
 	// Assets serves /api/v1/assets (internal/asset); nil disables it, which
 	// /api/v1/health reports as assets_enabled.
 	Assets http.Handler
@@ -36,14 +37,15 @@ type ServerConfig struct {
 
 // Server serves Omniel's REST API and embedded single-page Web UI.
 type Server struct {
-	store       Store
-	pcap        PCAPExporter
-	stats       StatsProvider
-	webFS       fs.FS
-	backendName string
-	mux         *http.ServeMux
-	assets      http.Handler
-	files       http.Handler
+	managedProbe bool
+	store        Store
+	pcap         PCAPExporter
+	stats        StatsProvider
+	webFS        fs.FS
+	backendName  string
+	mux          *http.ServeMux
+	assets       http.Handler
+	files        http.Handler
 }
 
 // NewServer constructs an HTTP server handler from cfg.
@@ -72,14 +74,15 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 
 	s := &Server{
-		store:       store,
-		pcap:        pcapExporter,
-		stats:       cfg.Stats,
-		webFS:       cfg.WebFS,
-		backendName: backendName,
-		mux:         http.NewServeMux(),
-		assets:      cfg.Assets,
-		files:       cfg.Files,
+		managedProbe: cfg.ManagedProbe,
+		store:        store,
+		pcap:         pcapExporter,
+		stats:        cfg.Stats,
+		webFS:        cfg.WebFS,
+		backendName:  backendName,
+		mux:          http.NewServeMux(),
+		assets:       cfg.Assets,
+		files:        cfg.Files,
 	}
 	s.registerRoutes()
 	return s
@@ -134,20 +137,17 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.Health(r.Context()); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status":         "degraded",
-			"backend":        s.backendName,
-			"assets_enabled": s.assets != nil,
-			"error":          err.Error(),
-		})
-		return
+	result := map[string]any{"status": "ok", "backend": s.backendName, "assets_enabled": s.assets != nil}
+	if s.managedProbe {
+		result["managed_probe"] = true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"backend":        s.backendName,
-		"assets_enabled": s.assets != nil,
-	})
+	code := http.StatusOK
+	if err := s.store.Health(r.Context()); err != nil {
+		result["status"] = "degraded"
+		result["error"] = err.Error()
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, result)
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {

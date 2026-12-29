@@ -41,6 +41,8 @@ type rule struct {
 // apiRules covers the routes of internal/api, most specific first.
 // Unlisted /api/ routes default to analyst for GET and admin otherwise.
 var apiRules = []rule{
+	{http.MethodGet, "/api/v1/platform", RoleAdmin, ""},
+	{http.MethodPost, "/api/v1/platform", RoleAdmin, "platform_update"},
 	{http.MethodGet, "/api/v1/health", RoleViewer, ""},
 	{http.MethodGet, "/api/v1/overview", RoleViewer, ""},
 	{http.MethodGet, "/api/v1/alerts", RoleViewer, actionQuery},

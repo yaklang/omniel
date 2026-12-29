@@ -2,8 +2,8 @@
 
 The optional `intel` list in [omniel.example.yaml](../deploy/omniel.example.yaml)
 connects an EventSink to the existing ClickHouse alert sink, independently
-of `detect.rules`. With the list absent or empty the sensor installs no
-matcher and makes no requests.
+of `detect.rules`. Without configured sources or a [OpenXDR link](platform.md), the sensor performs no
+matching and makes no feed requests.
 
 Each entry needs a unique `name` and one of `path` or `url`. Local files
 must parse at startup. Replace them by atomic rename. Each source refreshes

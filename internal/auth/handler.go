@@ -103,7 +103,11 @@ func (s *Service) guard(next http.Handler) http.Handler {
 		}
 		sw := &statusWriter{ResponseWriter: w}
 		// Deferred: next aborts a failed download with a panic.
-		defer func() { s.record(r, p, rule.audit, r.URL.Path, r.URL.RawQuery, sw.code()) }()
+		detail := r.URL.RawQuery
+		if rule.audit == "platform_update" {
+			detail = ""
+		}
+		defer func() { s.record(r, p, rule.audit, r.URL.Path, detail, sw.code()) }()
 		next.ServeHTTP(sw, r)
 	})
 }

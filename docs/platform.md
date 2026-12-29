@@ -1,0 +1,101 @@
+# OpenXDR integration
+
+The integration is off by default. An unlinked installation makes no platform
+requests and creates no link files. Only administrators can view or change
+the link in **产品对接**. Configuration changes are audited. Omniel never
+executes a block.
+
+## Connect
+
+1. Create a one-time code for the NDR product on the platform. Choose the
+   group and the required capabilities there.
+2. In the console, choose **接入 OpenXDR**. Paste the code and verify the HTTPS
+   origin and capabilities before confirming. The preview is local. Only the
+   grants returned by the platform authorize operations.
+3. On a standalone HTTPS sensor, optionally enable **流量回查** and enter
+   the sensor's HTTPS origin without a path. For private PKI, enter the
+   **public** CA certificate in PEM format. The sensor generates a separate
+   read-only credential during exchange. Review and enable the source on the
+   platform before requesting traffic.
+
+The client checks certificates, dials public destinations directly and
+refuses redirects. Set `OMNIEL_OPENXDR_CA_FILE` to a PEM trust bundle to
+replace system roots for platform requests. A code is never saved. If an
+exchange times out, generate another code. Use **重新接入** to rotate
+credentials. **停用** stops the worker and closes traffic access locally.
+Revoke the corresponding grants on the platform as well when retiring a link.
+
+In a fleet, configure the manager once. It reads fleet alerts and distributes
+indicator snapshots to updated probes over the existing mTLS channel.
+Probes get no platform credentials. Traffic Query v1 is single-sensor only.
+
+## Data and delivery
+
+The worker reads stored alerts every 30 seconds and allows 15 seconds for
+connections to settle. It rereads a 15-minute overlap, including the first
+run. Alerts stored later than the overlap can be missed. On recovery it
+catches up from the last completed window, up to seven days less one hour.
+It saves the exact outstanding batch before posting and retries it unchanged
+after an outage. The platform deduplicates ambiguous acknowledgements. A
+rejected line is skipped only on explicit validation or size rejection.
+
+High, medium and low map to 4, 3 and 2. The default threshold is 3. Lower
+severities and anomalies are evidence. Repeated evidence for one rule,
+host pair, transport and service port is sent once per day. Direction is
+declared inbound only for public-to-nonpublic TCP with a consistent client
+endpoint and a server answer. Missing, incomplete or conflicting connection
+data leaves direction unknown. The worker queries dispositions for up to
+200 recent records no more than once per minute. Times are UTC.
+
+With indicator access enabled, a CSV snapshot is refreshed every minute.
+The last valid snapshot remains active during an outage. Reserve the feed
+name `openxdr` for this integration. Remove any manual source with that name
+before enabling built-in indicator updates. Manual and confirmed indicators
+use their severity tags. Hits on already blocked addresses remain evidence.
+
+The independent HTTPS endpoint `POST /v1/query` accepts only its own Bearer
+token. Supply version 1, a view (`sessions` or `records`), an address and
+inclusive RFC 3339 bounds `from` and `to`. Optional filters are `peer`,
+`communityId`, `protocol` and `limit`. Queries are limited to one hour,
+50 results, four concurrent calls, eight seconds and 1 MiB per response.
+Check `truncated` before interpreting a partial result. Only selected
+protocol fields are returned. Raw requests, headers such as Cookie and
+Authorization, query strings, SQL statements, bodies, summaries and
+packet data are excluded.
+
+## Storage and upgrades
+
+In `auth.dir`, `link.json` contains settings sealed with AES-256-GCM.
+`link-state.json` contains the cursor, pending sanitized events, counts and
+recent dispositions. Each deduplication map retains at most 100,000 keys.
+Recent rows expire after 24 hours. Treat this state as sensitive telemetry.
+Files are replaced atomically with mode 0600.
+
+By default a random 32-byte `link.key` is generated alongside the settings.
+This only protects against disclosure of `link.json` on its own. For
+separate storage, set `OMNIEL_LINK_KEY_FILE` to a file containing exactly
+32 raw bytes before linking. Back up the key separately. If it is missing
+or incorrect, capture continues with the integration disabled. Restore the
+key and restart, or explicitly link again with a new code.
+
+Stop any standalone forwarder before enabling built-in delivery. Its cursor
+is separate. Disable the link before reverting to a version without it.
+Older binaries ignore the additional files. User and capture schemas do not
+change. A later upgrade reuses the saved settings.
+
+## Deployment overrides
+
+Setting `OMNIEL_OPENXDR_URL` to the HTTPS origin selects deployment
+configuration exclusively. Provide at least one of the following token files.
+
+| Variable | Access |
+| --- | --- |
+| `OMNIEL_OPENXDR_ALERTS_TOKEN_FILE` | Event submission and dispositions |
+| `OMNIEL_OPENXDR_INTEL_TOKEN_FILE` | Indicator export |
+| `OMNIEL_OPENXDR_LOOKUP_TOKEN_FILE` | Dedicated read-only traffic token on a standalone HTTPS sensor |
+
+Use `OMNIEL_OPENXDR_LEAST` (1–5), `OMNIEL_OPENXDR_ALERTS_ONLY` (boolean)
+and `OMNIEL_OPENXDR_RULES` (a JSON object mapping rule IDs to strings
+`ignore`, `evidence` or `1` through `5`) to customize forwarding.
+Restart after changing deployment files. Existing manually configured
+intelligence sources continue to refresh independently.
