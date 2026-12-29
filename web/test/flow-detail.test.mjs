@@ -89,8 +89,13 @@ for (const [name, render, selector, text] of [
     assert.notEqual(button.innerHTML, idle);
     assert.doesNotMatch(button.textContent, /复制失败/);
 
+    const earlier = Promise.withResolvers();
+    navigator.clipboard.writeText = () => earlier.promise;
+    await click();
     navigator.clipboard.writeText = async () => { throw new Error('denied'); };
     await click();
+    assert.match(button.textContent, /复制失败/);
+    await act(async () => earlier.resolve());
     assert.match(button.textContent, /复制失败/);
   });
 }
