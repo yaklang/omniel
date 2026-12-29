@@ -96,8 +96,9 @@ notify:
     exclude_signatures: []     # regex denylist
     signature_ids: []          # exact SID allowlist; empty allows all
   channels: []
-  # Feishu and webhook URLs must accept the POST themselves: only 307/308
-  # redirects to the same host, never from https to http, are followed.
+  # Feishu and webhook POSTs follow only 307/308 redirects to the same host
+  # and port. HTTP to HTTPS may also upgrade from port 80 to 443.
+  # HTTPS to HTTP redirects are never followed.
   # Example channels (uncomment and configure as needed):
   # channels:
   #   - name: secops-feishu
