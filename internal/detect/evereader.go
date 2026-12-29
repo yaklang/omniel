@@ -264,6 +264,9 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 				if err := r.store(ctx, t, sink, batch, end); err != nil {
 					return err
 				}
+				if !t.pos.in(t.f) {
+					return r.drain(ctx, t) // truncated while waiting
+				}
 			}
 			// Leave a partial line for the next pass.
 			if _, err := t.f.Seek(t.pos.Offset, io.SeekStart); err != nil {
@@ -283,10 +286,11 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 				return err
 			}
 		}
-		end += int64(len(line))
-		if n := eveHeadSize - len(t.pos.Head); n > 0 {
-			t.pos.Head = append(t.pos.Head, line[:min(n, len(line))]...)
+		// Head may already cover a line that is read again.
+		if n := int64(len(t.pos.Head)) - end; n >= 0 && n < int64(len(line)) && len(t.pos.Head) < eveHeadSize {
+			t.pos.Head = append(t.pos.Head, line[n:min(eveHeadSize-end, int64(len(line)))]...)
 		}
+		end += int64(len(line))
 		full := len(batch) >= eveBatchAlerts || len(days) >= eveBatchDays
 		if t.pos.End > 0 {
 			full = end >= t.pos.End // repeat the batch as it was

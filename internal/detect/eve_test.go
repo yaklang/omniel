@@ -948,19 +948,31 @@ func TestEveReaderEndsDuringInsert(t *testing.T) {
 			}
 		},
 	}
+	logs := []struct {
+		name  string
+		read  string // before the batch
+		batch []int
+		want  []int
+	}{
+		{"first", "", []int{2, 2, 3}, []int{2, 2, 3}},
+		{"later", eveLine(1), []int{2, 2, 3}, []int{1, 2, 2, 3}},
+		// Shorter than eveHeadSize.
+		{"short", "", []int{2}, []int{2}},
+		{"short later", `{"event_type":"stats"}` + "\n", []int{2}, []int{2}},
+	}
 	for name, rotate := range rotations {
-		for _, first := range []bool{true, false} {
+		for _, log := range logs {
 			for _, stored := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/first=%v/stored=%v", name, first, stored), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/%s/stored=%v", name, log.name, stored), func(t *testing.T) {
 					h := newEveHarness(t)
 					db := &batchDB{}
-					var want []int
-					if !first {
-						h.append(eveLine(1))
+					if log.read != "" {
+						h.append(log.read)
 						h.read(db)
-						want = append(want, 1)
 					}
-					h.append(eveLine(2) + eveLine(2) + eveLine(3))
+					for _, sid := range log.batch {
+						h.append(eveLine(sid))
+					}
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
 					end := func() error { cancel(); return errors.New("ended") }
@@ -974,12 +986,13 @@ func TestEveReaderEndsDuringInsert(t *testing.T) {
 					}
 					db.before, db.after = nil, nil
 
-					h.append(eveLine(4))
+					// Unlike the lines before it from the first bytes on.
+					h.append(strings.Replace(eveLine(4), "2023-07-10", "2023-07-11", 1))
 					rotate(h)
 					h.append(eveLine(5))
 					h.read(db)
 					h.read(db)
-					h.waitSIDs(append(want, 2, 2, 3, 4, 5)...)
+					h.waitSIDs(append(slices.Clone(log.want), 4, 5)...)
 				})
 			}
 		}
@@ -1108,4 +1121,30 @@ func TestEveReaderRotatedWhileWaiting(t *testing.T) {
 			h.waitSIDs(want...)
 		})
 	}
+}
+
+// The same with a batch that ends at the end of the file, and with the copy of
+// the log gone by the time it is stored. The file rotated after it is still
+// read, although eve.json is newer.
+func TestEveReaderCopyTruncatedTwiceWhileWaiting(t *testing.T) {
+	h := newEveHarness(t)
+	now := time.Now()
+	h.append(eveLine(1) + eveLine(2))
+	if err := os.Chtimes(h.path, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	db := &batchDB{before: func() error {
+		if calls++; calls > 1 {
+			return nil
+		}
+		h.copyTruncate(h.path+".1", now.Add(-30*time.Minute))
+		h.append(eveLine(3))
+		h.copyTruncate(h.path+".1", now.Add(-10*time.Minute)) // replaces the first copy
+		h.append(eveLine(4))
+		return errors.New("unavailable")
+	}}
+	h.read(db)
+	h.read(db)
+	h.waitSIDs(1, 2, 3, 4)
 }
