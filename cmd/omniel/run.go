@@ -224,7 +224,7 @@ func (n *node) open(ctx context.Context) error {
 	if err != nil {
 		return &captureStartError{captureError(c, err)}
 	}
-	return nil
+	return n.settleTTL(ctx)
 }
 
 // captureStartError is a failure to open caused by the capture settings.
@@ -393,17 +393,35 @@ func (n *node) trimStored(ctx context.Context) {
 }
 
 // keepTTL reports whether opening leaves the TTL of existing tables alone and
-// that of new ones pending. A managed probe may still fail to start or fall
-// back to another configuration, so applyTTL sets it once the node opened.
+// that of new ones pending until capture opened. A managed probe may still
+// fail to start or fall back to another configuration.
 func (n *node) keepTTL() bool { return n.mgr != nil || n.cfg.ClickHouse.KeepTTL }
 
-// applyTTL sets clickhouse.ttl_days on the tables of a managed probe that
-// started, retrying until ctx is done. The local fallback only sets it on
-// tables whose TTL is still pending, because no configuration has started with
-// them yet or the last one that did stopped before it set theirs.
+// settleTTL sets the TTL of the tables where it is pending, once capture
+// opened and before anything is stored. Failing to is a failure to open, so a
+// table whose TTL is pending never holds logs, and any configuration that
+// opens can set its own there.
+func (n *node) settleTTL(ctx context.Context) error {
+	if !n.keepTTL() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	if err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, true); err != nil {
+		return fmt.Errorf("clickhouse.ttl_days of new tables: %w", err)
+	}
+	return nil
+}
+
+// applyTTL sets clickhouse.ttl_days on the existing tables of a managed probe
+// that started, retrying until ctx is done. The local fallback leaves them
+// alone.
 func (n *node) applyTTL(ctx context.Context) {
+	if n.cfg.ClickHouse.KeepTTL {
+		return
+	}
 	for {
-		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, n.cfg.ClickHouse.KeepTTL)
+		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, false)
 		if err == nil || ctx.Err() != nil {
 			return
 		}

@@ -1326,16 +1326,16 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 		t.Errorf("%s of 50 rows left", got)
 	}
 
-	// A probe that stopped before every table got its TTL has stored logs in
-	// the others: the local fallback goes on with the TTL it started with.
+	// New tables get the TTL of the config that captures before anything is
+	// stored in them, or the start fails. A later local fallback keeps it.
 	const early = "omniel_probe_ttl3"
 	query("DROP DATABASE IF EXISTS " + early)
 	t.Cleanup(func() { query("DROP DATABASE IF EXISTS " + early) })
 	stopped := base
 	stopped.Manager.Name, stopped.Manager.StateDir = "ttl3", t.TempDir()
 	stopped.ClickHouse.TTLDays = 30
-	// open is node.open without capture, which fails on up1 while down.
-	down := false
+	// open is node.open as if capture opened, except on up1 while down.
+	down, settleCtx := false, ctx
 	open := func(n *node, ctx context.Context) error {
 		if down && n.cfg.Capture.Interface == "up1" {
 			return &captureStartError{errors.New("down")}
@@ -1343,49 +1343,52 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 		err := n.open(ctx)
 		var capErr *captureStartError
 		if errors.As(err, &capErr) {
-			return nil
+			return n.settleTTL(settleCtx)
 		}
 		return err
 	}
-	startManaged := func() *node {
+	startManaged := func() (*node, error) {
 		t.Helper()
 		mgr, cfg, err := joinManager(ctx, stopped)
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, err := openNode(ctx, mgr, cfg, open)
+		return openNode(ctx, mgr, cfg, open)
+	}
+	save("up1", 365)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	settleCtx = canceled
+	if _, err := startManaged(); err == nil || !strings.Contains(err.Error(), "clickhouse.ttl_days") {
+		t.Fatalf("err = %v, want a failure to set the TTL of new tables", err)
+	}
+	if got := count(early, pending); got != all {
+		t.Fatalf("%s of %s tables wait for a TTL", got, all)
+	}
+	settleCtx = ctx
+	for i := range 3 {
+		n, err := startManaged()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return n
-	}
-	closeNode := func(n *node) {
-		t.Helper()
+		if local := n.mgr.boot.Version == 0; local != down {
+			t.Fatalf("start %d: managed version %d", i, n.mgr.boot.Version)
+		}
+		if got := count(early, ttl(365)); got != all || count(early, pending) != "0" {
+			t.Errorf("start %d: %s of %s tables have the TTL the probe first started with", i, got, all)
+		}
+		if down {
+			n.applyTTL(ctx)
+		} else {
+			query("INSERT INTO " + early + ".alerts (ts) SELECT now() - INTERVAL 60 DAY FROM numbers(50)")
+		}
 		if err := n.close(); err != nil {
 			t.Fatal(err)
 		}
+		down = true
 	}
-	save("up1", 365)
-	n := startManaged()
-	query("ALTER TABLE " + early + ".conn MODIFY TTL toDateTime(ts) + INTERVAL 365 DAY, MODIFY COMMENT ''")
-	query("INSERT INTO " + early + ".alerts (ts) SELECT now() - INTERVAL 60 DAY FROM numbers(50)")
-	closeNode(n)
-	down = true
-	for range 2 { // the fallback may stop early too
-		n = startManaged()
-		if n.mgr.boot.Version != 0 {
-			t.Fatalf("started with managed version %d, want the local config", n.mgr.boot.Version)
-		}
-		if got := count(early, pending); got == "0" {
-			t.Fatal("no table waits for a TTL")
-		}
-		closeNode(n)
-	}
-	n = startManaged()
-	n.applyTTL(ctx)
-	closeNode(n)
-	if got := count(early, ttl(365)); got != all || count(early, pending) != "0" {
-		t.Errorf("%s of %s tables have the TTL the probe started with", got, all)
+	if got := count(early, ttl(365)); got != all {
+		t.Errorf("%s of %s tables kept their TTL", got, all)
 	}
 	query("OPTIMIZE TABLE " + early + ".alerts FINAL")
 	if got := query("SELECT count() FROM " + early + ".alerts"); got != "50" {
@@ -1412,8 +1415,8 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 				t.Fatalf("%s of %s tables have a TTL of %d days", count(db, ttl(days)), all, days)
 			}
 		}
-		cancel()
-		if err := <-done; err != nil {
+		cancel() // may still be opening
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 	}

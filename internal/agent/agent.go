@@ -145,40 +145,6 @@ func (a *Agent) writeConfig(file string, mc ManagedConfig) {
 	}
 }
 
-// Retention returns the clickhouse.ttl_days the probe last started with in
-// database, or false if it never did.
-func (a *Agent) Retention(database string) (ttlDays int, ok bool) {
-	ttlDays, ok = a.retentions()[database]
-	return ttlDays, ok
-}
-
-// SaveRetention records that the node opened with ttlDays for database. Call
-// it before the node stores anything there: tables whose TTL is still pending
-// may hold logs from then on.
-func (a *Agent) SaveRetention(database string, ttlDays int) error {
-	all := a.retentions()
-	if old, ok := all[database]; ok && old == ttlDays {
-		return nil
-	}
-	all[database] = ttlDays
-	b, err := json.Marshal(all)
-	if err != nil {
-		return err
-	}
-	return writeFile(a.id.path("retention.json"), b)
-}
-
-func (a *Agent) retentions() map[string]int {
-	all := map[string]int{}
-	if b, err := os.ReadFile(a.id.path("retention.json")); err == nil {
-		json.Unmarshal(b, &all)
-	}
-	if all == nil { // null
-		all = map[string]int{}
-	}
-	return all
-}
-
 // Applied records the outcome of applying cfg, reported in heartbeats.
 func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 	if err == nil {
