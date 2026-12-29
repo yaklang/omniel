@@ -21,6 +21,7 @@ import (
 	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/detect"
+	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/pcapstore"
 	"github.com/yaklang/omniel/internal/pipeline"
 )
@@ -149,7 +150,13 @@ func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
 	if _, err := c.Log.parseLevel(); err != nil {
 		return base, err
 	}
-	return c, c.validate()
+	if err := c.validate(); err != nil {
+		return base, err
+	}
+	if err := intel.ValidateSources(c.Intel); err != nil {
+		return base, err
+	}
+	return c, nil
 }
 
 // changedKeys lists the YAML keys whose values differ between a and b.

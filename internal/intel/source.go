@@ -93,7 +93,22 @@ func New(sources []Source, sink detect.AlertSink) (*Engine, error) {
 	if sink == nil {
 		return nil, errors.New("intel: missing alert sink")
 	}
-	g := &Engine{sink: sink}
+	feeds, err := loadFeeds(sources, true)
+	if err != nil {
+		return nil, err
+	}
+	return &Engine{feeds: feeds, sink: sink}, nil
+}
+
+// ValidateSources checks the same files and settings as New without
+// retaining indexes or fetching remote feeds.
+func ValidateSources(sources []Source) error {
+	_, err := loadFeeds(sources, false)
+	return err
+}
+
+func loadFeeds(sources []Source, keep bool) ([]*feed, error) {
+	var feeds []*feed
 	names := make(map[string]bool)
 	for n, s := range sources {
 		if err := s.validate(); err != nil {
@@ -109,7 +124,7 @@ func New(sources []Source, sink detect.AlertSink) (*Engine, error) {
 		s.Tags = slices.Clone(s.Tags)
 		f := &feed{Source: s}
 		if s.Path != "" {
-			if err := f.local(); err != nil {
+			if err := f.loadLocal(keep); err != nil {
 				return nil, fmt.Errorf("intel %s: %w", s.Name, err)
 			}
 		}
@@ -123,9 +138,11 @@ func New(sources []Source, sink detect.AlertSink) (*Engine, error) {
 				return nil, fmt.Errorf("intel %s: no certificate in %s", s.Name, s.CAFile)
 			}
 		}
-		g.feeds = append(g.feeds, f)
+		if keep {
+			feeds = append(feeds, f)
+		}
 	}
-	return g, nil
+	return feeds, nil
 }
 
 // Run refreshes sources independently until cancellation. Only the refresh
@@ -252,7 +269,9 @@ func public(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !sharedNet.Contains(ip)
 }
 
-func (f *feed) local() error {
+func (f *feed) local() error { return f.loadLocal(true) }
+
+func (f *feed) loadLocal(keep bool) error {
 	file, err := os.Open(f.Path)
 	if err != nil {
 		return err
@@ -274,8 +293,10 @@ func (f *feed) local() error {
 	if err != nil {
 		return err
 	}
-	f.sum = [sha256.Size]byte(h.Sum(nil))
-	f.publish(x)
+	if keep {
+		f.sum = [sha256.Size]byte(h.Sum(nil))
+		f.publish(x)
+	}
 	return nil
 }
 

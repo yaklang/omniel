@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -48,6 +49,42 @@ func TestManagedOverlay(t *testing.T) {
 		if _, err := overlay(base, agent.ManagedConfig{YAML: doc}); err == nil {
 			t.Errorf("overlay accepted %q", doc)
 		}
+	}
+}
+
+func TestManagedIntel(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	path := filepath.Join(t.TempDir(), "feed")
+	if err := os.WriteFile(path, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const remote = "{name: feed, url: https://example.org/feed}"
+	for _, source := range []string{
+		"{name: feed, url: invalid}",
+		"{name: feed, url: https://example.org, format: invalid}",
+		"{name: feed, url: https://example.org, type: invalid}",
+		remote + ", " + remote,
+		fmt.Sprintf("{name: feed, path: %q}", path),
+		fmt.Sprintf("{name: feed, path: %q}", path+".missing"),
+		fmt.Sprintf("{name: feed, url: https://example.org, ca_file: %q}", path),
+		fmt.Sprintf("{name: feed, url: https://example.org, ca_file: %q}", path+".missing"),
+	} {
+		mc := agent.ManagedConfig{YAML: "detect: {rules: false}\nintel: [" + source + "]"}
+		m := &managed{base: base, run: base, n: &node{rules: &ruleSwitch{}}}
+		if _, err := m.Apply(mc); err == nil || !strings.Contains(err.Error(), "intel") || !m.run.Detect.Rules {
+			t.Errorf("source %s: rules = %v, err = %v", source, m.run.Detect.Rules, err)
+		}
+	}
+
+	if err := os.WriteFile(path, []byte("domain example.org"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := &managed{base: base, run: base}
+	doc := fmt.Sprintf("intel: [%s, {name: local, path: %q}]", remote, path)
+	pending, err := m.Apply(agent.ManagedConfig{YAML: doc})
+	if err != nil || !reflect.DeepEqual(pending, []string{"intel"}) {
+		t.Fatalf("pending = %v, err = %v", pending, err)
 	}
 }
 
@@ -222,8 +259,11 @@ func TestRestartWithRejectedManagedConfig(t *testing.T) {
 		t.Errorf("reported config %+v", c)
 	}
 
-	// Without the manager the outcome is the same.
 	stop()
+	save("intel: [{name: feed, url: invalid}]")
+	start("tcp", 365, false)
+
+	// Without the manager the outcome is the same.
 	srv.Close()
 	start("tcp", 365, false)
 }
