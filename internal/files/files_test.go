@@ -789,6 +789,93 @@ func TestVaultPutEvictsOnNoSpace(t *testing.T) {
 			t.Fatalf("state: %d files, %d bytes", n, used)
 		}
 	})
+
+	t.Run("target conflict before eviction preserves existing files", func(t *testing.T) {
+		v, err := OpenVault(t.TempDir(), 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := bytes.Repeat([]byte("a"), 32<<10)
+		b := bytes.Repeat([]byte("b"), 32<<10)
+		c := bytes.Repeat([]byte("c"), 32<<10)
+		_, shaA := hashes(a)
+		_, shaB := hashes(b)
+		_, shaC := hashes(c)
+		if _, err := v.Put(shaA, a); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Put(shaB, b); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(v.path(shaC), "block"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			_, used := v.Usage()
+			if used+int64(len(content)) > 64<<10 {
+				return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+			}
+			v.writeTempFn = nil
+			return v.writeTemp(hash, content)
+		}
+		if ok, err := v.Put(shaC, c); err == nil || ok {
+			t.Fatalf("Put succeeded despite blocked target: ok=%v err=%v", ok, err)
+		}
+		if n, used := v.Usage(); n != 2 || used != 64<<10 || !v.Has(shaA) || !v.Has(shaB) || v.Has(shaC) {
+			t.Fatalf("after conflict on full disk: %d files, %d bytes, hasA=%v hasB=%v hasC=%v", n, used, v.Has(shaA), v.Has(shaB), v.Has(shaC))
+		}
+		if got, err := os.ReadFile(v.path(shaA)); err != nil || !bytes.Equal(got, a) {
+			t.Fatalf("oldest file lost or corrupted: err=%v len=%d", err, len(got))
+		}
+	})
+
+	t.Run("rename failure after no-space eviction restores evicted files", func(t *testing.T) {
+		v, err := OpenVault(t.TempDir(), 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := bytes.Repeat([]byte("a"), 32<<10)
+		b := bytes.Repeat([]byte("b"), 32<<10)
+		c := bytes.Repeat([]byte("c"), 32<<10)
+		_, shaA := hashes(a)
+		_, shaB := hashes(b)
+		_, shaC := hashes(c)
+		if _, err := v.Put(shaA, a); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Put(shaB, b); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate disk full during initial write, then a target directory
+		// appearing right after the retry write succeeds so os.Rename fails.
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			_, used := v.Usage()
+			if used+int64(len(content)) > 64<<10 {
+				return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+			}
+			v.writeTempFn = nil
+			tmp, err := v.writeTemp(hash, content)
+			if err != nil {
+				return "", err
+			}
+			if err := os.MkdirAll(filepath.Join(v.path(hash), "block"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return tmp, nil
+		}
+		if ok, err := v.Put(shaC, c); err == nil || ok {
+			t.Fatalf("Put succeeded despite rename failure: ok=%v err=%v", ok, err)
+		}
+		if n, used := v.Usage(); n != 2 || used != 64<<10 || !v.Has(shaA) || !v.Has(shaB) || v.Has(shaC) {
+			t.Fatalf("after rename failure: %d files, %d bytes, hasA=%v hasB=%v hasC=%v", n, used, v.Has(shaA), v.Has(shaB), v.Has(shaC))
+		}
+		if got, err := os.ReadFile(v.path(shaA)); err != nil || !bytes.Equal(got, a) {
+			t.Fatalf("evicted file not restored: err=%v len=%d", err, len(got))
+		}
+		if order := v.Hashes(); !slices.Equal(order, []string{shaA, shaB}) {
+			t.Fatalf("restored order = %v, want [%s %s]", order, shaA, shaB)
+		}
+	})
 }
 
 func TestDownload(t *testing.T) {
