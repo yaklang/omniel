@@ -689,3 +689,74 @@ func TestBPFVLANPairsReplace(t *testing.T) {
 		}
 	}
 }
+
+// Replacing long VLAN filters under traffic must not lose offloaded frames
+// that both the old and the new filter match.
+func TestBPFVLANReplaceUnderTraffic(t *testing.T) {
+	tx, rx := newTestVeth(t)
+	send := rawSender(t, tx)
+	exprs := []string{vlanPairs(10, 15), vlanPairs(10, 16)}
+	filters := make([]bpfFilter, len(exprs))
+	for i, expr := range exprs {
+		f, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, expr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.step == nil {
+			t.Skip("net.core.optmem_max does not call for a step here")
+		}
+		filters[i] = f
+	}
+	col := &frameCollector{}
+	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28621, BPF: exprs[0], Options: Options{Packets: col}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+
+	replaced := make(chan error, 1)
+	go func() {
+		for i := 1; i <= 500; i++ {
+			if err := e.setFilters(filters[i%2]); err != nil {
+				replaced <- err
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		replaced <- nil
+	}()
+	frame := withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), 10)
+	sent := 0
+	// Never outrun the ring, so any missing frame was filtered.
+	drain := func(backlog int) {
+		for deadline := time.Now().Add(5 * time.Second); sent-col.count() > backlog; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("captured %d of %d frames, ring stats %+v", col.count(), sent, e.Stats())
+			}
+		}
+	}
+	for running := true; running; {
+		select {
+		case err := <-replaced:
+			if err != nil {
+				t.Fatal(err)
+			}
+			running = false
+		default:
+		}
+		for i := 0; i < 100; i++ {
+			send(frame)
+			sent++
+		}
+		drain(2000)
+	}
+	drain(0)
+}

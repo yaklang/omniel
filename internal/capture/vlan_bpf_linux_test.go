@@ -256,6 +256,7 @@ func TestMergeVLANFilterEquivalent(t *testing.T) {
 			if !kernelAccepts(merged) {
 				t.Errorf("kernel rejects the merged program")
 			}
+			step := acceptOffloaded(inline)
 			var passed int
 			for i := 0; i < 20000; i++ {
 				pkt, tagged := frame(), rng.Intn(2) == 0
@@ -267,6 +268,9 @@ func TestMergeVLANFilterEquivalent(t *testing.T) {
 				want := runBPF(t, ref, pkt, tagged, tci)
 				if got := runBPF(t, merged, pkt, tagged, tci); got != want {
 					t.Fatalf("tagged %v tci %#x frame %x: merged %v, want %v", tagged, tci, pkt, got, want)
+				}
+				if got := runBPF(t, step, pkt, tagged, tci); got != (want || tagged) {
+					t.Fatalf("tagged %v tci %#x frame %x: step %v, merged %v", tagged, tci, pkt, got, want)
 				}
 				if want {
 					passed++

@@ -24,8 +24,9 @@ var dropAll = bpfFilter{prog: []unix.SockFilter{{Code: unix.BPF_RET | unix.BPF_K
 type bpfFilter struct {
 	prog []unix.SockFilter
 	// step is set when prog is a merged VLAN program that takes more kernel
-	// memory than the offline one: it is that offline program. Either can
-	// replace the other on a socket, see ring.setFilter.
+	// memory than the offline one: a smaller program that accepts everything
+	// prog does, see acceptOffloaded. Either can replace the other on a
+	// socket, see ring.setFilter.
 	step []unix.SockFilter
 	// inlineOnly means prog could not cover offloaded VLAN tags as well.
 	inlineOnly bool
@@ -86,7 +87,7 @@ func compileBPFForInterface(iface string, link layers.LinkType, expr string, req
 // chooseVLANFilter returns merged unless using it could fail where inline
 // works. The kernel limits filter memory per socket (net.core.optmem_max) and
 // counts the old filter until the new one is in. So merged has to take no more
-// memory than inline, or leave room to swap the two for each other.
+// memory than its step, or leave room to swap the two for each other.
 func chooseVLANFilter(merged, inline []unix.SockFilter) bpfFilter {
 	fallback := bpfFilter{prog: inline, inlineOnly: true}
 	if len(merged) > unix.BPF_MAXINSNS {
@@ -97,6 +98,7 @@ func chooseVLANFilter(merged, inline []unix.SockFilter) bpfFilter {
 		return fallback
 	}
 	defer unix.Close(fd)
+	step := acceptOffloaded(inline)
 	if attachFilter(fd, merged) != nil {
 		return fallback
 	}
@@ -104,7 +106,7 @@ func chooseVLANFilter(merged, inline []unix.SockFilter) bpfFilter {
 	if err != nil {
 		return fallback
 	}
-	if attachFilter(fd, inline) != nil {
+	if attachFilter(fd, step) != nil {
 		// No room for both. Measure inline on its own.
 		if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DETACH_FILTER, 0) != nil {
 			return fallback
@@ -120,7 +122,17 @@ func chooseVLANFilter(merged, inline []unix.SockFilter) bpfFilter {
 	if mem, err := filterMemory(fd); err == nil && mergedMem <= mem {
 		return bpfFilter{prog: merged}
 	}
-	return bpfFilter{prog: merged, step: inline}
+	return bpfFilter{prog: merged, step: step}
+}
+
+// acceptOffloaded extends an offline program to accept every frame whose VLAN
+// tag was offloaded, which the program itself cannot judge.
+func acceptOffloaded(inline []unix.SockFilter) []unix.SockFilter {
+	return append([]unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTagPresent},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: 1, K: 1},
+		{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+	}, inline...)
 }
 
 // scratchSocket returns a socket for trying filters on.
@@ -269,8 +281,9 @@ func (r *ring) attach(f []unix.SockFilter) error {
 
 // setFilter replaces the filter, or keeps the current one on error. When the
 // old and the new program do not fit in the socket's memory together, it goes
-// through their smaller offline forms. Those are full filters too, only their
-// vlan terms miss offloaded tags for the moment.
+// through their smaller steps. A step accepts all its program does, so frames
+// both filters match are never missed; for the moment, frames with offloaded
+// tags that neither matches get through as well.
 func (r *ring) setFilter(f bpfFilter) error {
 	old := r.filter
 	err := r.attach(f.prog)
@@ -298,8 +311,10 @@ func (r *ring) setFilter(f bpfFilter) error {
 
 // SetBPF replaces the filter on every core's socket while capture runs;
 // an empty expression removes it. The kernel swaps each socket's filter
-// atomically, so no frame is seen unfiltered. If a core fails, the ones
-// already changed get their previous filter back. Calls must not overlap.
+// atomically, and frames that both the old and the new one match are captured
+// throughout; see ring.setFilter for what long VLAN filters may let through
+// meanwhile. If a core fails, the ones already changed get their previous
+// filter back. Calls must not overlap.
 func (e *Engine) SetBPF(expr string) error {
 	if len(e.rings) == 0 {
 		return errors.New("capture closed")
