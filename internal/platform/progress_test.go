@@ -343,3 +343,57 @@ func TestFleetReplaysAfterProbeCatchesUp(t *testing.T) {
 	offline = now
 	check(2)
 }
+
+func TestFleetReplayKeepsConversationAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	first := time.Now().Add(-27 * time.Hour)
+	alert := api.Alert{Probe: "west", Type: "alert", Source: "suricata", SeverityNum: 3, TimestampNs: first.UnixNano()}
+	store := &memoryStore{alerts: []api.Alert{alert}}
+	sink := &eventSink{seen: map[string]bool{}}
+	now := first.Add(time.Minute)
+	east := now
+	open := func() *Service {
+		s := New(dir, "test", true, store, nil, func([]byte) {})
+		s.ProbeAlertsUntil = func() map[string]time.Time {
+			return map[string]time.Time{"east": east, "west": now}
+		}
+		if err := s.activate(config{PlatformURL: testOrigin, Grants: []grant{testGrant(fakeToken, "alerts")}, Least: 5}); err != nil {
+			t.Fatal(err)
+		}
+		s.client = &http.Client{Transport: sink}
+		return s
+	}
+	s := open()
+	poll := func(wantErr error) {
+		t.Helper()
+		if err := s.report(context.Background(), &round{}, now); err != wantErr {
+			t.Fatalf("report: %v, want %v", err, wantErr)
+		}
+		if err := s.checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll(nil)
+	now = first.Add(time.Hour)
+	east = now
+	poll(nil)
+	now = first.Add(27 * time.Hour)
+	poll(nil)
+
+	// The first alert precedes the replay, but is within a day of the late one.
+	alert.Probe, alert.TimestampNs = "east", first.Add(2*time.Hour).UnixNano()
+	store.alerts = append(store.alerts, alert)
+	east = now
+	s.store = &busyStore{}
+	poll(errStore)
+	s = open()
+	if err := s.report(context.Background(), &round{}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.cur.Seen[identity(alert)]; !ok {
+		t.Fatal("late alert was not replayed")
+	}
+	if len(sink.seen) != 1 || !sink.seen[identity(store.alerts[0])] {
+		t.Fatalf("delivered %d alerts, want only the first", len(sink.seen))
+	}
+}

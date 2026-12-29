@@ -192,10 +192,12 @@ func (s *Service) saveCursor(c *cursor) error {
 	c.expire(time.Now())
 	// Never evict a timestamp while one of its pages is still in flight.
 	complete := c.Through
+	cut := c.Through - overlap
 	if c.Next > 0 {
 		complete = min(complete, c.Next-1)
+		// An unfinished replay still needs the preceding day of conversation keys.
+		cut = min(cut, c.Next)
 	}
-	cut := c.Through - overlap
 	for _, from := range c.ProbeReplay {
 		cut = min(cut, from)
 	}
