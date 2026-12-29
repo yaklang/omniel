@@ -238,21 +238,19 @@ func (m *msg) name(ip netip.Addr, name string) {
 	}
 }
 
-// Kerberos machine accounts (NAME$) name the client: the sender of a
-// request, the receiver of a reply.
+// Only a Kerberos request names its sender through a machine account (NAME$).
 func kerberos(m *msg) {
 	meta, _ := m.e.Metadata.(map[string]any)
 	s, _ := meta["Semantic Summary"].(map[string]any)
-	principal, _ := strings.CutSuffix(str(s["Client Principal"]), "$")
-	if principal == str(s["Client Principal"]) || strings.Contains(principal, "/") {
+	if !strings.HasSuffix(str(s["Message Name"]), "-REQ") {
+		return
+	}
+	principal, ok := strings.CutSuffix(str(s["Client Principal"]), "$")
+	if !ok || strings.Contains(principal, "/") {
 		return
 	}
 	principal, _, _ = strings.Cut(principal, "@")
-	ip := m.dst
-	if strings.HasSuffix(str(s["Message Name"]), "-REQ") {
-		ip = m.src
-	}
-	m.name(ip, principal)
+	m.name(m.src, principal)
 }
 
 // SMB carries NTLMSSP; SMB1 session setups carry the sender's native OS.

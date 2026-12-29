@@ -395,3 +395,20 @@ func TestTrackedLeavesOutBroadcast(t *testing.T) {
 		}
 	}
 }
+
+func TestKerberosMachineNameFromRequestOnly(t *testing.T) {
+	c := NewCollector(Config{})
+	for _, kind := range []string{"AS-REP", "TGS-REP", "KRB-ERROR"} {
+		c.WriteEvent(0, event("kerberos", "udp", "192.0.2.1:88", "192.0.2.2:50000", nil, nil,
+			map[string]any{"Semantic Summary": map[string]any{"Message Name": kind, "Client Principal": "workstation$"}}))
+	}
+	if hosts, _ := drain(t, c); len(hosts) != 0 {
+		t.Errorf("unexpected hosts from replies: %v", hosts)
+	}
+	c.WriteEvent(0, event("kerberos", "udp", "192.0.2.2:50000", "192.0.2.1:88", nil, nil,
+		map[string]any{"Semantic Summary": map[string]any{"Message Name": "AS-REQ", "Client Principal": "workstation$"}}))
+	hosts, _ := drain(t, c)
+	if h := hosts["192.0.2.2"]; h == nil || !slices.Equal(h.Hostnames, []string{"workstation"}) {
+		t.Fatalf("request sender: %+v", h)
+	}
+}
