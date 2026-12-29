@@ -4,9 +4,10 @@ import { formatBps, formatNumber, formatPps, formatShortTimeNs, formatTimeNs } f
 
 interface TrafficChartProps {
   points: TimelinePoint[];
+  showDrops: boolean;
 }
 
-export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
+export const TrafficChart: React.FC<TrafficChartProps> = ({ points, showDrops }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (!points || points.length === 0) {
@@ -23,7 +24,7 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
   const plotH = height - padT - padB;
 
   const maxBps = Math.max(...points.map((p) => p.bps), 1) * 1.15;
-  const maxDrops = Math.max(...points.map((p) => p.dropped_packets), 1);
+  const maxDrops = showDrops ? Math.max(...points.map((p) => p.dropped_packets), 1) : 1;
 
   const xOf = (i: number) =>
     padL + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
@@ -70,7 +71,7 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
         <path d={areaPath} fill="url(#omniel-bps-fill)" />
         <path d={linePath} fill="none" stroke="var(--viz-1)" strokeWidth="2" />
 
-        {points.map((p, i) => {
+        {showDrops && points.map((p, i) => {
           if (p.dropped_packets <= 0) return null;
           const barH = Math.max(4, (p.dropped_packets / maxDrops) * (plotH * 0.26));
           return (
@@ -145,19 +146,23 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
             <i className="dot dot-teal" />
             吞吐速率 (bps)
           </span>
-          <span>
-            <i className="dot dot-orange" />
-            丢包事件 (packets)
-          </span>
+          {showDrops && (
+            <span>
+              <i className="dot dot-orange" />
+              丢包事件 (packets)
+            </span>
+          )}
         </div>
         {active ? (
           <div className="chart-readout mono">
             <span>{formatTimeNs(active.ts_ns)}</span>
             <span className="text-teal">{formatBps(active.bps)}</span>
             <span>{formatPps(active.pps)}</span>
-            <span className={active.dropped_packets > 0 ? 'text-warn' : 'text-3'}>
-              丢包 {formatNumber(active.dropped_packets)}
-            </span>
+            {showDrops && (
+              <span className={active.dropped_packets > 0 ? 'text-warn' : 'text-3'}>
+                丢包 {formatNumber(active.dropped_packets)}
+              </span>
+            )}
           </div>
         ) : (
           <div className="chart-readout text-3">悬停曲线查看分桶明细</div>

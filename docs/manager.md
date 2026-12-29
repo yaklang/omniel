@@ -14,8 +14,10 @@ probe (omniel + internal/agent) ──mTLS, outbound only──► omniel-manage
 
 1. omniel-manager creates its CA in `state_dir` on first start and logs
    `ca_sha256`, the CA fingerprint (also on the web UI's 探针管理 page).
-2. A probe's `manager` section names the endpoint, the pre-shared
-   `enroll_token` and that fingerprint. On first start the probe generates
+2. A probe's `manager` section sets `url`, `token` and `ca_sha256`. Set
+   `token` to the manager's `enroll_token`. On either side,
+   `OMNIEL_ENROLL_TOKEN` overrides the configured value.
+   On first start the probe generates
    an ECDSA key (it never leaves the probe), sends the token and a CSR over
    TLS, and accepts the server only if its chain holds the pinned CA and
    the leaf is valid for the URL's host. The manager signs a one-year
