@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -22,8 +23,8 @@ type Vault struct {
 	dir      string
 	maxBytes int64
 
-	// writeTempFn overrides temporary file creation in tests.
-	writeTempFn func(hash string, content []byte) (string, error)
+	// write creates temporary files; tests replace it.
+	write func(hash string, content []byte) (name string, written int64, err error)
 
 	mu    sync.Mutex
 	used  int64
@@ -31,8 +32,8 @@ type Vault struct {
 	order []string // stored hashes, oldest first
 }
 
-// OpenVault indexes the files already in dir and removes leftovers of
-// interrupted writes.
+// OpenVault indexes the files already in dir, puts back files whose eviction
+// was interrupted and removes leftovers of interrupted writes.
 func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 	if maxBytes <= 0 {
 		return nil, errors.New("files: vault size must be positive")
@@ -46,6 +47,7 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 		return nil, err
 	}
 	v := &Vault{dir: dir, maxBytes: maxBytes, sizes: map[string]int64{}}
+	v.write = v.writeTemp
 	type found struct {
 		hash string
 		size int64
@@ -57,6 +59,15 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 			return err
 		}
 		name := d.Name()
+		if hash, ok := strings.CutPrefix(name, evictedPrefix); ok && validSHA256(hash) && filepath.Dir(path) == v.subdir(hash) {
+			if _, err := os.Lstat(v.path(hash)); errors.Is(err, fs.ErrNotExist) {
+				if err := os.Rename(path, v.path(hash)); err != nil {
+					slog.Warn("vault file not put back", "sha256", hash, "err", err)
+					return nil
+				}
+				name, path = hash, v.path(hash)
+			}
+		}
 		if strings.HasPrefix(name, ".tmp-") {
 			// Not part of the index, so it may stay until the next start.
 			if err := os.Remove(path); err != nil {
@@ -64,7 +75,7 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 			}
 			return nil
 		}
-		info, err := d.Info()
+		info, err := os.Lstat(path)
 		if err != nil || !validSHA256(name) || filepath.Dir(path) != v.subdir(name) {
 			return err
 		}
@@ -94,256 +105,214 @@ func (v *Vault) add(hash string, size int64) {
 	v.used += size
 }
 
-const maxRollbackBytes = 64 << 20
+// evictedPrefix marks a file that is about to be deleted. Its name starts like
+// a temporary file's, so it is never taken for stored content.
+const evictedPrefix = ".tmp-evicted-"
 
-type evictedFile struct {
-	hash      string
-	size      int64
-	mode      fs.FileMode
-	modTime   time.Time
-	content   []byte
-	afterHash string // last kept hash preceding this file in v.order, or ""
+// maxBackupBytes bounds the memory that holds files deleted to free disk space
+// until the new file is in place. When more would have to go, Put fails.
+const maxBackupBytes = 64 << 20
+
+func (v *Vault) evictedPath(hash string) string {
+	return filepath.Join(v.subdir(hash), evictedPrefix+hash)
 }
 
-func diskBytes(fi fs.FileInfo, fallback int64) int64 {
-	sz := fallback
-	if fi != nil {
-		if fi.Size() > sz {
-			sz = fi.Size()
-		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
-			if blocks := st.Blocks * 512; blocks > sz {
-				sz = blocks
-			}
-		}
-	}
-	return max(sz, 1)
-}
-
-// evictBytes deletes the oldest files until at least need bytes are freed or
-// every stored file has been tried. Files it cannot delete stay stored. It runs
-// under mu, or before the vault is shared.
-func (v *Vault) evictBytes(need int64) (removed int, failed error) {
-	if need <= 0 {
-		return 0, nil
-	}
-	kept := v.order[:0]
+// stage renames the oldest files out of the way until they add up to need
+// bytes. Files that cannot be moved stay. The caller must discard or unstage
+// the result, even when it is too small and stage fails.
+func (v *Vault) stage(need int64) (staged []string, err error) {
 	var freed int64
-	tried := 0
-	for ; freed < need && tried < len(v.order); tried++ {
-		hash := v.order[tried]
-		err := os.Remove(v.path(hash))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			kept, failed = append(kept, hash), err
-			continue
-		}
-		sz := v.sizes[hash]
-		v.used -= sz
-		freed += sz
-		removed++
-		delete(v.sizes, hash)
-	}
-	// Move the kept files up to the untried ones, without copying those.
-	tried -= len(kept)
-	copy(v.order[tried:], kept)
-	v.order = v.order[tried:]
-	return removed, failed
-}
-
-// evictForSpace deletes the oldest files until at least need bytes of disk
-// space are freed, every stored file has been tried, or the next file cannot
-// be backed up within backupBudget. Files that cannot be backed up or deleted
-// stay on disk and in the index. It runs under mu.
-func (v *Vault) evictForSpace(need int64, backupBudget int64) (removed int, backed []evictedFile, failed error) {
-	if need <= 0 {
-		return 0, nil, nil
-	}
-	kept := v.order[:0]
-	var freed, backedBytes int64
-	tried := 0
-	for ; freed < need && tried < len(v.order); tried++ {
-		hash := v.order[tried]
-		p := v.path(hash)
-		sz := v.sizes[hash]
-		fi, err := os.Stat(p)
-		if errors.Is(err, fs.ErrNotExist) {
-			v.used -= sz
-			delete(v.sizes, hash)
-			continue
-		}
-		if err != nil {
-			failed = err
+	var failed error
+	for _, hash := range v.order {
+		if freed >= need {
 			break
 		}
-		if !fi.Mode().IsRegular() {
-			failed = &os.PathError{Op: "read", Path: p, Err: syscall.EINVAL}
-			break
-		}
-		if backedBytes+max(sz, fi.Size()) > backupBudget {
-			break
-		}
-		data, err := os.ReadFile(p)
-		if errors.Is(err, fs.ErrNotExist) {
-			v.used -= sz
-			delete(v.sizes, hash)
-			continue
-		}
-		if err != nil {
-			failed = err
-			break
-		}
-		if backedBytes+int64(len(data)) > backupBudget {
-			break
-		}
-		err = os.Remove(p)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			kept, failed = append(kept, hash), err
-			continue
+		fi, err := os.Lstat(v.path(hash))
+		if err == nil && !fi.Mode().IsRegular() {
+			err = fmt.Errorf("%s is not a regular file", v.path(hash))
 		}
 		if err == nil {
-			var afterHash string
-			if len(kept) > 0 {
-				afterHash = kept[len(kept)-1]
-			}
-			backed = append(backed, evictedFile{
-				hash:      hash,
-				size:      sz,
-				mode:      fi.Mode().Perm(),
-				modTime:   fi.ModTime(),
-				content:   data,
-				afterHash: afterHash,
-			})
-			backedBytes += int64(len(data))
-			freed += diskBytes(fi, sz)
-			removed++
+			err = os.Rename(v.path(hash), v.evictedPath(hash))
 		}
-		v.used -= sz
-		delete(v.sizes, hash)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failed = err
+			continue
+		}
+		staged = append(staged, hash)
+		freed += v.sizes[hash]
 	}
-	// Move the kept files up to the untried ones, without copying those.
-	tried -= len(kept)
-	copy(v.order[tried:], kept)
-	v.order = v.order[tried:]
-	return removed, backed, failed
+	if freed < need {
+		return staged, fmt.Errorf("files: no room in the vault: %w", failed)
+	}
+	return staged, nil
 }
 
-// restoreEvicted writes backed-up files back to disk and restores them to the
-// vault index in their original order. It runs under mu.
-func (v *Vault) restoreEvicted(evicted []evictedFile) error {
-	if len(evicted) == 0 {
-		return nil
-	}
+// unstage moves staged files back.
+func (v *Vault) unstage(staged []string) error {
 	var errs []error
-	restored := make([]evictedFile, 0, len(evicted))
-	for _, e := range evicted {
-		if err := os.MkdirAll(v.subdir(e.hash), 0o700); err != nil {
+	for _, hash := range staged {
+		if err := os.Rename(v.evictedPath(hash), v.path(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
-			continue
-		}
-		p := v.path(e.hash)
-		perm := e.mode
-		if perm == 0 {
-			perm = 0o600
-		}
-		if err := os.WriteFile(p, e.content, perm); err != nil {
-			os.Remove(p)
-			errs = append(errs, err)
-			continue
-		}
-		if !e.modTime.IsZero() {
-			_ = os.Chtimes(p, e.modTime, e.modTime)
-		}
-		v.sizes[e.hash] = e.size
-		v.used += e.size
-		restored = append(restored, e)
-	}
-	if len(restored) > 0 {
-		allFront := true
-		for _, e := range restored {
-			if e.afterHash != "" {
-				allFront = false
-				break
-			}
-		}
-		if allFront {
-			front := make([]string, len(restored))
-			for i, e := range restored {
-				front[i] = e.hash
-			}
-			v.order = append(front, v.order...)
-		} else {
-			for i := len(restored) - 1; i >= 0; i-- {
-				e := restored[i]
-				idx := 0
-				if e.afterHash != "" {
-					if pos := slices.Index(v.order, e.afterHash); pos >= 0 {
-						idx = pos + 1
-					}
-				}
-				v.order = slices.Insert(v.order, idx, e.hash)
-			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// checkTarget verifies that the target path and its shard directory can hold
-// a regular file before any eviction occurs.
-func (v *Vault) checkTarget(hash string) error {
-	sub := v.subdir(hash)
-	if fi, err := os.Stat(sub); err == nil {
-		if !fi.IsDir() {
-			return &os.PathError{Op: "mkdir", Path: sub, Err: syscall.ENOTDIR}
+// discard deletes staged files.
+func (v *Vault) discard(staged []string) {
+	for _, hash := range staged {
+		if err := os.Remove(v.evictedPath(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("evicted vault file not removed", "sha256", hash, "err", err)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
 	}
-	dst := v.path(hash)
-	if fi, err := os.Lstat(dst); err == nil {
-		if fi.IsDir() {
-			return &os.PathError{Op: "rename", Path: dst, Err: syscall.EISDIR}
+	v.drop(staged)
+}
+
+// drop takes hashes, which must be in the order of v.order, out of the index.
+func (v *Vault) drop(hashes []string) {
+	kept := v.order[:0]
+	i := 0
+	for ; len(hashes) > 0; i++ {
+		hash := v.order[i]
+		if hash != hashes[0] {
+			kept = append(kept, hash)
+			continue
 		}
-		if !fi.Mode().IsRegular() {
-			return &os.PathError{Op: "rename", Path: dst, Err: syscall.EEXIST}
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
+		hashes = hashes[1:]
+		v.used -= v.sizes[hash]
+		delete(v.sizes, hash)
 	}
-	return nil
+	// Move the kept hashes up to the rest, without copying the rest.
+	i -= len(kept)
+	copy(v.order[i:], kept)
+	v.order = v.order[i:]
 }
 
 // evict deletes the oldest files until size more bytes fit. Files it cannot
 // delete stay stored; it fails when they leave too little room. It runs
 // under mu, or before the vault is shared.
 func (v *Vault) evict(size int64) error {
-	need := v.used + size - v.maxBytes
-	if need <= 0 {
+	staged, err := v.stage(v.used + size - v.maxBytes)
+	v.discard(staged)
+	return err
+}
+
+// backup is a deleted file that can be written again.
+type backup struct {
+	hash    string
+	content []byte
+	modTime time.Time
+}
+
+// freeDisk deletes the oldest files until need bytes of disk space are free or
+// their contents exceed budget. It skips files that cannot be read back or
+// deleted, and those being downloaded, which would keep their space. It runs
+// under mu.
+func (v *Vault) freeDisk(need, budget int64) (deleted []backup, err error) {
+	var gone []string
+	for _, hash := range v.order {
+		if need <= 0 || v.sizes[hash] > budget {
+			break
+		}
+		b, disk, rerr := v.removeIdle(hash)
+		if errors.Is(rerr, fs.ErrNotExist) {
+			gone = append(gone, hash)
+			continue
+		}
+		if rerr != nil {
+			err = rerr
+			continue
+		}
+		gone = append(gone, hash)
+		deleted = append(deleted, b)
+		need -= disk
+		budget -= int64(len(b.content))
+	}
+	v.drop(gone)
+	return deleted, err
+}
+
+// removeIdle reads and deletes a file no download has open. It returns the
+// disk space the file took.
+func (v *Vault) removeIdle(hash string) (b backup, disk int64, err error) {
+	f, err := os.Open(v.path(hash))
+	if err != nil {
+		return b, 0, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return b, 0, err
+	}
+	if fi.Size() != v.sizes[hash] {
+		return b, 0, fmt.Errorf("files: size of %s changed", hash)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); errors.Is(err, syscall.EWOULDBLOCK) {
+		return b, 0, fmt.Errorf("files: %s is being read", hash)
+	}
+	content := make([]byte, fi.Size())
+	if _, err := io.ReadFull(f, content); err != nil {
+		return b, 0, err
+	}
+	if err := os.Remove(v.path(hash)); err != nil {
+		return b, 0, err
+	}
+	disk = fi.Size()
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		disk = max(disk, st.Blocks*512)
+	}
+	return backup{hash, content, fi.ModTime()}, disk, nil
+}
+
+// restore writes deleted files again. order is the index before they were
+// deleted. It runs under mu.
+func (v *Vault) restore(order []string, deleted []backup) error {
+	if len(deleted) == 0 {
 		return nil
 	}
-	_, failed := v.evictBytes(need)
-	if v.used+size > v.maxBytes {
-		return fmt.Errorf("files: no room in the vault: %w", failed)
+	var errs []error
+	for _, b := range deleted {
+		tmp, _, err := v.writeTemp(b.hash, b.content)
+		if err == nil {
+			// The modification time orders the files after a restart.
+			err = os.Chtimes(tmp, b.modTime, b.modTime)
+			if err == nil {
+				err = os.Rename(tmp, v.path(b.hash))
+			}
+			if err != nil {
+				os.Remove(tmp)
+			}
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("files: %s not restored: %w", b.hash, err))
+			continue
+		}
+		v.sizes[b.hash] = int64(len(b.content))
+		v.used += int64(len(b.content))
 	}
-	return nil
+	v.order = slices.DeleteFunc(order, func(hash string) bool {
+		_, ok := v.sizes[hash]
+		return !ok
+	})
+	return errors.Join(errs...)
 }
 
-func (v *Vault) writeTemp(hash string, content []byte) (string, error) {
-	if v.writeTempFn != nil {
-		return v.writeTempFn(hash, content)
+// checkTarget reports what would keep a file from being renamed to hash, before
+// anything is deleted for it.
+func (v *Vault) checkTarget(hash string) error {
+	fi, err := os.Lstat(v.path(hash))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	name, _, err := v.writeTempFile(hash, content)
-	return name, err
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("files: %s is not a regular file", v.path(hash))
+	}
+	return err
 }
 
-func (v *Vault) writeTempProgress(hash string, content []byte) (string, int64, error) {
-	if v.writeTempFn != nil {
-		name, err := v.writeTempFn(hash, content)
-		return name, 0, err
-	}
-	return v.writeTempFile(hash, content)
-}
-
-func (v *Vault) writeTempFile(hash string, content []byte) (string, int64, error) {
+// writeTemp writes content to a temporary file next to where hash is stored.
+// When it fails, written tells how much fit.
+func (v *Vault) writeTemp(hash string, content []byte) (name string, written int64, err error) {
 	sub := v.subdir(hash)
 	if err := os.MkdirAll(sub, 0o700); err != nil {
 		return "", 0, err
@@ -352,16 +321,15 @@ func (v *Vault) writeTempFile(hash string, content []byte) (string, int64, error
 	if err != nil {
 		return "", 0, err
 	}
-	name := tmp.Name()
 	n, err := tmp.Write(content)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		os.Remove(name)
+		os.Remove(tmp.Name())
 		return "", int64(n), err
 	}
-	return name, int64(n), nil
+	return tmp.Name(), int64(n), nil
 }
 
 func isNoSpace(err error) bool {
@@ -369,7 +337,9 @@ func isNoSpace(err error) bool {
 }
 
 // Put stores content as hash, which must be its SHA-256. It reports false
-// when the vault already holds it. Calls must not overlap.
+// when the vault already holds it. The oldest files make room, also when the
+// disk is full; they are kept when the new file cannot be stored. Calls must
+// not overlap.
 func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	if !validSHA256(hash) {
 		return false, fmt.Errorf("files: invalid SHA-256 %q", hash)
@@ -384,49 +354,56 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	if err := v.checkTarget(hash); err != nil {
 		return false, err
 	}
-	var evicted []evictedFile
-	var backedBytes int64
-	var evictErr error
-	tmpPath, written, err := v.writeTempProgress(hash, content)
+	var order []string
+	var deleted []backup
+	budget := int64(maxBackupBytes)
+	tmp, written, err := v.write(hash, content)
 	for isNoSpace(err) {
-		need := int64(1)
+		if order == nil {
+			order = v.Hashes()
+		}
+		need := int64(1) // unknown, so one file at a time
 		if written > 0 && written < size {
 			need = size - written
 		}
 		v.mu.Lock()
-		removed, backed, failed := v.evictForSpace(need, max(maxRollbackBytes-backedBytes, 0))
+		more, ferr := v.freeDisk(need, budget)
 		v.mu.Unlock()
-		for _, e := range backed {
-			backedBytes += int64(len(e.content))
-		}
-		evicted = append(evicted, backed...)
-		if removed == 0 {
-			evictErr = failed
+		if len(more) == 0 {
+			err = errors.Join(err, ferr)
 			break
 		}
-		tmpPath, written, err = v.writeTempProgress(hash, content)
-	}
-	if err != nil {
-		var restoreErr error
-		if len(evicted) > 0 {
-			v.mu.Lock()
-			restoreErr = v.restoreEvicted(evicted)
-			v.mu.Unlock()
+		for _, b := range more {
+			budget -= int64(len(b.content))
 		}
-		return false, errors.Join(err, evictErr, restoreErr)
+		deleted = append(deleted, more...)
+		tmp, written, err = v.write(hash, content)
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if err := os.Rename(tmpPath, v.path(hash)); err != nil {
-		os.Remove(tmpPath)
-		return false, errors.Join(err, v.restoreEvicted(evicted))
+	if err == nil {
+		err = v.commit(tmp, hash, size)
 	}
-	if err := v.evict(size); err != nil {
-		os.Remove(v.path(hash))
-		return false, errors.Join(err, v.restoreEvicted(evicted))
+	if err != nil {
+		return false, errors.Join(err, v.restore(order, deleted))
 	}
-	v.add(hash, size)
 	return true, nil
+}
+
+// commit moves tmp into place and deletes the files that no longer fit. If it
+// fails, tmp is gone and every stored file is still there. It runs under mu.
+func (v *Vault) commit(tmp, hash string, size int64) error {
+	staged, err := v.stage(v.used + size - v.maxBytes)
+	if err == nil {
+		err = os.Rename(tmp, v.path(hash))
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return errors.Join(err, v.unstage(staged))
+	}
+	v.discard(staged)
+	v.add(hash, size)
+	return nil
 }
 
 // Has reports whether the vault holds hash.
@@ -449,10 +426,19 @@ func (v *Vault) Hashes() []string {
 
 // Open returns the stored content of hash, fs.ErrNotExist when absent.
 func (v *Vault) Open(hash string) (*os.File, error) {
-	if !validSHA256(hash) || !v.Has(hash) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, ok := v.sizes[hash]; !ok {
 		return nil, fs.ErrNotExist
 	}
-	return os.Open(v.path(hash))
+	f, err := os.Open(v.path(hash))
+	if err != nil {
+		return nil, err
+	}
+	// Released on close. Without it freeDisk may delete the file while it is
+	// open, which is safe but frees no space.
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	return f, nil
 }
 
 // Usage returns the stored files and their total size.

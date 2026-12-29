@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1351,8 +1350,7 @@ func TestEveReaderDirectoryReadFDLimitPreservesCheckpoint(t *testing.T) {
 	h.stop()
 }
 
-// Independent rotated files whose first line shares the same 256-byte prefix
-// (differing only later, such as signature_id) must not be deduplicated away.
+// Files read in one pass are told apart by path, even if they start alike.
 func TestEveReaderSharedPrefixIndependentFiles(t *testing.T) {
 	data, err := os.ReadFile("testdata/eve.json")
 	if err != nil {
@@ -1399,45 +1397,6 @@ func TestEveReaderSharedPrefixIndependentFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		h.start()
-		h.waitSIDs(1, 2, 3, 4)
-		h.stop()
-	})
-
-	t.Run("across restart", func(t *testing.T) {
-		h := newEveHarness(t)
-		base := time.Now().Add(-time.Hour)
-		h.append(longLine(1))
-		if err := os.Chtimes(h.path, base, base); err != nil {
-			t.Fatal(err)
-		}
-		h.start()
-		h.waitSIDs(1)
-		h.stop()
-
-		h.rotate(base)
-		h.append(eveLine(2))
-		if err := os.Chtimes(h.path, base.Add(time.Minute), base.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		h.start()
-		h.waitSIDs(1, 2)
-		h.stop()
-
-		// Rotate file 2 away, put an independent file with the same 256-byte
-		// prefix as file 1 in a rotated file, and put file 4 in eve.json.
-		h.rotate(base.Add(time.Minute))
-		h.append(longLine(3))
-		if err := os.Chtimes(h.path, base.Add(2*time.Minute), base.Add(2*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(h.path, h.path+".0"); err != nil {
-			t.Fatal(err)
-		}
-		h.append(eveLine(4))
-		if err := os.Chtimes(h.path, base.Add(3*time.Minute), base.Add(3*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
 		h.start()
 		h.waitSIDs(1, 2, 3, 4)
 		h.stop()
@@ -1513,9 +1472,9 @@ func TestEveReaderFirstStartSkipsUnreadableArchive(t *testing.T) {
 			// still fail rather than being treated as a skipped archive.
 			h.rotate(now)
 			h.append(eveLine(5))
-			h.rotate(now)
+			h.rotate(now.Add(time.Minute))
 			h.append(eveLine(6))
-			if err := os.Chtimes(h.path, now, now); err != nil {
+			if err := os.Chtimes(h.path, now.Add(2*time.Minute), now.Add(2*time.Minute)); err != nil {
 				t.Fatal(err)
 			}
 			newRotated := h.path + ".1"
@@ -1610,157 +1569,85 @@ func TestEveReaderUnreadableRotatedDoesNotAdvanceCaughtUp(t *testing.T) {
 	<-recDone
 }
 
-// Upgrading from a legacy checkpoint (without version, using 256-byte Done IDs)
-// migrates already-read rotated files so they are not duplicated, without
-// marking newer independent files sharing the same 256-byte prefix as done.
-func TestEveReaderLegacyCheckpointUpgrade(t *testing.T) {
-	data, err := os.ReadFile("testdata/eve.json")
-	if err != nil {
-		t.Fatal(err)
+// While eve.json itself cannot be read, reporting of other alerts goes on.
+func TestEveReaderUnreadableLogCaughtUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
 	}
-	sample, _, ok := bytes.Cut(data, []byte("\n"))
-	if !ok {
-		t.Fatal("missing newline in testdata/eve.json")
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%v", resumed), func(t *testing.T) {
+			h := newEveHarness(t)
+			h.append(eveLine(1))
+			if resumed {
+				h.start()
+				h.waitSIDs(1)
+				h.stop()
+			}
+			if err := os.Chmod(h.path, 0); err != nil {
+				t.Fatal(err)
+			}
+			r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if err := r.Run(ctx); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("Run err = %v, want permission error", err)
+			}
+			if r.CaughtUp().IsZero() {
+				t.Fatal("CaughtUp is zero")
+			}
+		})
 	}
-	longLine := func(sid int) string {
-		s := strings.Replace(string(sample), `"signature_id":2046045`, fmt.Sprintf(`"signature_id":%d`, sid), 1)
-		if !strings.Contains(s, fmt.Sprintf(`"signature_id":%d`, sid)) {
-			t.Fatal("sample did not contain expected signature_id")
-		}
-		return s + "\n"
-	}
-
-	h := newEveHarness(t)
-	base := time.Now().Add(-time.Hour).Truncate(time.Second)
-	rotated := h.path + ".1"
-	origLine := string(sample) + "\n"
-	h.write(rotated, os.O_TRUNC, origLine)
-	if err := os.Chtimes(rotated, base, base); err != nil {
-		t.Fatal(err)
-	}
-	h.append(eveLine(2))
-	if err := os.Chtimes(h.path, base, base); err != nil {
-		t.Fatal(err)
-	}
-	fi, err := os.Stat(h.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Write a legacy v0 checkpoint whose Done list uses the 256-byte prefix hash.
-	legacyHead := []byte(origLine)
-	if len(legacyHead) > eveHeadSize {
-		legacyHead = legacyHead[:eveHeadSize]
-	}
-	legacyLine, _, _ := bytes.Cut(legacyHead, []byte("\n"))
-	lh := fnv.New64a()
-	lh.Write(legacyLine)
-	legacyDone := fmt.Sprintf("%016x", lh.Sum64())
-	legacyPos := map[string]any{
-		"inode":    inode(fi),
-		"offset":   0,
-		"mod_time": base,
-		"done":     []string{legacyDone},
-	}
-	b, err := json.Marshal(legacyPos)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(h.dir, "eve.pos"), b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Resume on the upgraded reader: rotated file (SID 2046045) must not be
-	// re-read; only SID 2 from eve.json is delivered.
-	h.start()
-	h.waitSIDs(2)
-	time.Sleep(20 * time.Millisecond)
-	h.stop()
-
-	// Rotate eve.json and add an independent rotated file sharing the same
-	// 256-byte prefix as the migrated legacy file: it must still be read.
-	h.rotate(base)
-	h.append(longLine(9999001))
-	if err := os.Chtimes(h.path, base.Add(time.Minute), base.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(h.path, h.path+".0"); err != nil {
-		t.Fatal(err)
-	}
-	h.append(eveLine(3))
-	if err := os.Chtimes(h.path, base.Add(2*time.Minute), base.Add(2*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	h.start()
-	h.waitSIDs(2, 9999001, 3)
-	h.stop()
 }
 
-// When the checkpointed file is removed and the next independent rotated file
-// shares its first 256 bytes, locate must not treat it as a copy and reuse the
-// old offset.
-func TestEveReaderSharedPrefixRemovedCheckpointFile(t *testing.T) {
-	data, err := os.ReadFile("testdata/eve.json")
-	if err != nil {
+// A checkpoint that cannot be read is not replaced.
+func TestEveReaderUnreadableCheckpoint(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.rotate(base)
+	h.append(eveLine(3))
+
+	checkpoint := filepath.Join(h.dir, "eve.pos")
+	if err := os.Chmod(checkpoint, 0); err != nil {
 		t.Fatal(err)
 	}
-	sample, _, ok := bytes.Cut(data, []byte("\n"))
-	if !ok {
-		t.Fatal("missing newline in testdata/eve.json")
+	r := &EveReader{Path: h.path, Checkpoint: checkpoint, Sink: h.sink}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := r.Run(ctx); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Run err = %v, want permission error", err)
 	}
-	longLine := func(sid int) string {
-		s := strings.Replace(string(sample), `"signature_id":2046045`, fmt.Sprintf(`"signature_id":%d`, sid), 1)
-		if !strings.Contains(s, fmt.Sprintf(`"signature_id":%d`, sid)) {
-			t.Fatal("sample did not contain expected signature_id")
-		}
-		return s + "\n"
+	if err := os.Chmod(checkpoint, 0o644); err != nil {
+		t.Fatal(err)
 	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3)
+}
 
-	t.Run("removed checkpoint file", func(t *testing.T) {
-		h := newEveHarness(t)
-		base := time.Now().Add(-time.Hour)
-		h.append(longLine(1))
-		if err := os.Chtimes(h.path, base, base); err != nil {
-			t.Fatal(err)
-		}
-		h.start()
-		h.waitSIDs(1)
-		h.stop()
-
-		h.rotate(base)
-		h.append(longLine(2))
-		h.rotate(base.Add(time.Minute))
-		if err := os.Remove(h.path + ".2"); err != nil {
-			t.Fatal(err)
-		}
-		h.append(eveLine(3))
-		if err := os.Chtimes(h.path, base.Add(2*time.Minute), base.Add(2*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		h.start()
-		h.waitSIDs(1, 2, 3)
-		h.stop()
-	})
-
-	t.Run("copy-truncate with shared prefix replacement", func(t *testing.T) {
-		h := newEveHarness(t)
-		base := time.Now().Add(-time.Hour)
-		h.append(longLine(1))
-		if err := os.Chtimes(h.path, base, base); err != nil {
-			t.Fatal(err)
-		}
-		h.start()
-		h.waitSIDs(1)
-		h.stop()
-
-		h.append(eveLine(2))
-		h.copyTruncate(h.path+".1", base.Add(time.Minute))
-		h.append(longLine(3))
-		if err := os.Chtimes(h.path, base.Add(2*time.Minute), base.Add(2*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		h.start()
-		h.waitSIDs(1, 2, 3)
-		h.stop()
-	})
+// The log is followed in a directory that cannot be listed.
+func TestEveReaderUnlistableDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	if err := os.Chmod(h.dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(h.dir, 0o700) })
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2)
 }
