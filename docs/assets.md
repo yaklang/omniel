@@ -91,6 +91,9 @@ the identity facts on).
 - `GET /api/v1/assets/detail?ip=10.0.0.2` returns one asset with all its
   services.
 
+Both endpoints require the analyst or admin role and record a `query`
+event with the request path and query parameters.
+
 Each asset carries `os` and `os_source`, `domains`, `device` (the first
 claim per device attribute: `vendor`, `model`, `firmware`, `serial`,
 `device_name`, `device_type`, `device_id`, `location`, ...) and `claims`.

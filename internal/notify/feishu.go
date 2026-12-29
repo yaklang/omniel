@@ -115,6 +115,12 @@ func (s *feishuSender) buildPayload(n Notification) feishuPayload {
 	}
 
 	elements := []feishuElement{{Tag: "div", Fields: fields}}
+	if a.XFF != "" {
+		elements = append(elements, feishuElement{
+			Tag:  "div",
+			Text: &feishuText{Tag: "plain_text", Content: "Forwarded For: " + truncateRunes(a.XFF, maxDetailRunes)},
+		})
+	}
 
 	var notes []string
 	if a.Action != "" {

@@ -396,6 +396,9 @@ func (s *Service) handleCreateUser(w http.ResponseWriter, r *http.Request, p pri
 	if err == nil && !validName.MatchString(req.Name) {
 		err = errors.New("user name must be 1 to 64 letters, digits, '.', '_' or '-'")
 	}
+	if err == nil && (req.Name == "." || req.Name == "..") {
+		err = errors.New("user name cannot be '.' or '..'")
+	}
 	if err == nil {
 		err = validPassword(req.Password)
 	}

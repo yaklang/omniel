@@ -28,8 +28,13 @@ export const UsersPage: React.FC = () => {
 
   const create = (e: React.FormEvent) => {
     e.preventDefault();
+    const username = name.trim();
+    if (username === '.' || username === '..') {
+      setErr('用户名不能是 “.” 或 “..”');
+      return;
+    }
     run(
-      authApi.createUser(name.trim(), role, password).then(() => {
+      authApi.createUser(username, role, password).then(() => {
         setName('');
         setPassword('');
       }),
@@ -55,7 +60,8 @@ export const UsersPage: React.FC = () => {
         <div>
           <h1 className="page-title">用户管理</h1>
           <p className="page-sub">
-            只读观察员：总览与告警 · 分析师：另可检索会话、协议日志并下载 PCAP · 管理员：另可管理用户、查看审计
+            只读观察员：总览与告警 · 分析师：另可检索会话和协议日志、下载 PCAP、查看资产清单（启用时），在探针端使用文件还原并下载文件 ·
+            管理员：另可管理用户、查看审计，在管理端管理探针和下发配置
           </p>
         </div>
       </div>

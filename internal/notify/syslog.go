@@ -141,6 +141,9 @@ func (s *syslogSender) formatRFC5424(n Notification) string {
 	if a.SrcIP != "" {
 		appendSDParam(&sd, "src", formatEndpoint(a.SrcIP, a.SrcPort))
 	}
+	if a.XFF != "" {
+		appendSDParam(&sd, "forwarded_for", truncateRunes(a.XFF, maxDetailRunes))
+	}
 	if a.DstIP != "" {
 		appendSDParam(&sd, "dst", formatEndpoint(a.DstIP, a.DstPort))
 	}

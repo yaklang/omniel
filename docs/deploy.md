@@ -75,8 +75,8 @@ tokens), `audit.log` and the self-signed certificate.
   | Role | Can |
   | --- | --- |
   | `viewer` | overview, alerts |
-  | `analyst` | + flow and protocol queries, PCAP download |
-  | `admin` | + users, API tokens of others, audit log |
+  | `analyst` | + flow and protocol queries, PCAP downloads, asset inventory (when enabled), file reconstruction and downloads (on probes) |
+  | `admin` | + users, API tokens of others, audit log, probe management and configuration (on the manager) |
 
   The table is `apiRules` in `internal/auth/policy.go`; unlisted `/api/`
   routes need `analyst` for GET and `admin` for anything else.
@@ -91,9 +91,9 @@ tokens), `audit.log` and the self-signed certificate.
   A token has its owner's role.
 - **Audit log**: JSON Lines in `auth.dir/audit.log`: logins, failures and
   lockouts (one entry per lock and client address, not per refused login),
-  logouts, queries with their parameters, PCAP downloads, denied
-  requests, user and token changes. Admins read the newest entries under
-  审计日志 (`GET /api/v1/auth/audit?user=&action=&limit=`).
+  logouts, queries with their parameters, PCAP downloads, file downloads
+  (`file_download`), denied requests, user and token changes. Admins read
+  the newest entries under 审计日志 (`GET /api/v1/auth/audit?user=&action=&limit=`).
 
 ## Packages
 

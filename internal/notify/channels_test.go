@@ -784,3 +784,24 @@ func TestEndToEndPipeline(t *testing.T) {
 		t.Fatalf("syslog UDP received %d messages, want 3", sLen)
 	}
 }
+
+func TestForwardedForNotifications(t *testing.T) {
+	feishu := newFeishuSender(ChannelConfig{}, nil)
+	syslog := newSyslogSender(ChannelConfig{Hostname: "sensor"})
+	n := Notification{Alert: detect.Alert{SrcIP: "192.0.2.1", XFF: "198.51.100.7"}}
+
+	card := feishu.buildPayload(n).Card
+	if len(card.Elements) != 2 || card.Elements[1].Text == nil ||
+		*card.Elements[1].Text != (feishuText{Tag: "plain_text", Content: "Forwarded For: 198.51.100.7"}) {
+		t.Errorf("missing forwarded address in card: %+v", card.Elements)
+	}
+	msg := syslog.formatRFC5424(n)
+	if !strings.Contains(msg, `src="192.0.2.1"`) || !strings.Contains(msg, `forwarded_for="198.51.100.7"`) {
+		t.Errorf("missing source or forwarded address in %s", msg)
+	}
+
+	n.Alert.XFF = ""
+	if len(feishu.buildPayload(n).Card.Elements) != 1 || strings.Contains(syslog.formatRFC5424(n), "forwarded_for") {
+		t.Error("empty forwarded address should be omitted")
+	}
+}

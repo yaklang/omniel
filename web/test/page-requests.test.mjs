@@ -179,6 +179,15 @@ test('OverviewPage: a hovered bucket missing from the next window is no longer m
 
 const auditEvent = (target) => ({ ts_ns: 1, ip: '192.0.2.1', action: 'query', target, status: 200 });
 
+test('File downloads have a label and an action filter', async () => {
+  await render(AuditPage);
+  assert.equal(document.querySelector('option[value="file_download"]')?.textContent, '文件下载');
+  await select('file_download');
+  assert.equal(requests[1].query.get('action'), 'file_download');
+  await requests[1].reply([{ ...auditEvent('file'), action: 'file_download' }]);
+  assert.match(document.querySelector('tbody').textContent, /文件下载/);
+});
+
 test('AuditPage: a superseded response is ignored', async () => {
   await render(AuditPage);
   await requests[0].reply([]);
