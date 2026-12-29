@@ -368,6 +368,13 @@ const assertAnalystMenu = () => {
   for (const name of ['用户与权限', '审计日志', '探针管理']) assert.equal(button(name), undefined);
 };
 
+test('/users: role descriptions cover inventory, files and probe management', async () => {
+  await openAsAdmin('/users', { [USERS]: [] });
+  const summary = document.querySelector('.page-sub').textContent;
+  assert.match(summary, /分析师[^·]*资产清单[^·]*文件还原[^·]*下载/);
+  assert.match(summary, /管理员[^·]*管理端[^·]*探针/);
+});
+
 test('/users: changing the own role updates the menu', async () => {
   const user = { name: 'user_a', role: 'admin', disabled: false, created_ns: 1, tokens: [] };
   await openAsAdmin('/users', {

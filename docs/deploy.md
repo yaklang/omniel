@@ -75,8 +75,8 @@ tokens), `audit.log` and the self-signed certificate.
   | Role | Can |
   | --- | --- |
   | `viewer` | overview, alerts |
-  | `analyst` | + flow and protocol queries, PCAP download |
-  | `admin` | + users, API tokens of others, audit log |
+  | `analyst` | + flow and protocol queries, PCAP downloads, asset inventory (when enabled), file reconstruction and downloads (on probes) |
+  | `admin` | + users, API tokens of others, audit log, probe management and configuration (on the manager) |
 
   The table is `apiRules` in `internal/auth/policy.go`; unlisted `/api/`
   routes need `analyst` for GET and `admin` for anything else.
