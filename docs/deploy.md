@@ -28,6 +28,8 @@ Flow table limits (`capture.max_tcp_flows`, `capture.max_other_flows`) are
 totals split evenly across cores. Alerts go to the ClickHouse
 `alerts` table and are served by `/api/v1/alerts`. With `notify.channels`
 set, those that pass the `notify` filters and limits are also sent there.
+While ClickHouse is away, eve.json is not read beyond the batch being retried
+and alerts after it are stored and notified when ClickHouse is back.
 
 ## Lifecycle
 
@@ -44,7 +46,9 @@ flows are written as conn rows with `close_reason` `ctx-canceled`. Then the
 eve reader and the API stop, the PCAP store seals its open blocks, and the
 ClickHouse sink flushes its buffers and closes. If ClickHouse does not take
 the logs within 30 seconds, the remaining rows are given up and counted in
-`failed` of the `clickhouse closed` log line. On restart the store reopens
+`failed` of the `clickhouse closed` log line. Suricata alerts not stored by
+then are read from eve.json again at the next start, so keep rotated files
+for as long as ClickHouse may be away. On restart the store reopens
 the sealed blocks and they stay retrievable.
 
 ## Privileges

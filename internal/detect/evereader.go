@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -21,12 +24,29 @@ import (
 // EveReader follows Suricata's eve.json and passes alerts and anomalies to
 // Sink. It survives rename and copy-truncate rotation and resumes from
 // Checkpoint after a restart. Delivery is at least once.
+//
+// With a BatchSink the position only moves past alerts that are stored. While
+// they cannot be, reading waits with at most one batch in memory. The
+// checkpoint names the batch being stored, so that a restart repeats exactly
+// that one and the sink can recognize it. If the checkpoint cannot be written,
+// a restart may store alerts again.
 type EveReader struct {
 	Path       string        // eve.json
 	Checkpoint string        // position file; empty keeps no state
 	Poll       time.Duration // wait at end of file; default 500ms
 	Sink       AlertSink
+
+	caughtUp atomic.Int64 // Unix nanoseconds, see CaughtUp
 }
+
+// A batch ends at the end of the file or at one of these limits. ClickHouse
+// refuses an insert into more than 100 partitions, which are days.
+const (
+	eveBatchAlerts = 1000
+	eveBatchDays   = 100
+)
+
+const maxStoreRetry = 10 * time.Second
 
 // eveHeadSize covers the timestamp and flow of the first record.
 const eveHeadSize = 256
@@ -35,12 +55,15 @@ const eveHeadSize = 256
 // file, up to eveHeadSize, and tells when the file was rewritten in place.
 // ModTime is when the file was last written, as of the last read; files rotated
 // at that time or later follow it, except those in Done, which were read before.
+// End is set while the alerts from Offset to End are being stored under Token.
 type evePosition struct {
 	Inode   uint64    `json:"inode"`
 	Offset  int64     `json:"offset"`
 	Head    []byte    `json:"head,omitempty"`
 	ModTime time.Time `json:"mod_time,omitzero"`
 	Done    []string  `json:"done,omitempty"` // eveID of each file
+	End     int64     `json:"end,omitempty"`
+	Token   string    `json:"token,omitempty"`
 }
 
 type eveTail struct {
@@ -52,18 +75,41 @@ type eveTail struct {
 	unsaved bool // the last checkpoint write failed
 }
 
-// Run reads until ctx is done or the sink fails. A malformed line is skipped.
-func (r *EveReader) Run(ctx context.Context) error {
-	poll := r.Poll
-	if poll <= 0 {
-		poll = 500 * time.Millisecond
+// CaughtUp returns a time before which everything written to the log has been
+// delivered: about now, unless the reader is behind. It is zero until the
+// reader has caught up once. A log that cannot be read does not count.
+func (r *EveReader) CaughtUp() time.Time {
+	if ns := r.caughtUp.Load(); ns != 0 {
+		return time.Unix(0, ns)
 	}
+	return time.Time{}
+}
+
+func (r *EveReader) poll() time.Duration {
+	if r.Poll > 0 {
+		return r.Poll
+	}
+	return 500 * time.Millisecond
+}
+
+// Run reads until ctx is done or the sink fails. A malformed line is skipped.
+// A BatchSink that fails is retried instead.
+func (r *EveReader) Run(ctx context.Context) error {
+	err := r.run(ctx)
+	if ctx.Err() == nil {
+		r.caughtUp.Store(time.Now().UnixNano())
+	}
+	return err
+}
+
+func (r *EveReader) run(ctx context.Context) error {
 	t := &eveTail{}
 	defer t.close()
 	if err := r.resume(t); err != nil {
 		return err
 	}
 	for {
+		start := time.Now()
 		if err := r.drain(ctx, t); err != nil {
 			return err
 		}
@@ -74,10 +120,13 @@ func (r *EveReader) Run(ctx context.Context) error {
 		if switched {
 			continue
 		}
+		if ctx.Err() == nil {
+			r.caughtUp.Store(start.UnixNano())
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(poll):
+		case <-time.After(r.poll()):
 		}
 	}
 }
@@ -181,7 +230,8 @@ func (r *EveReader) unread(t *eveTail) (bool, error) {
 }
 
 // drain delivers every complete line and checkpoints the new position. If the
-// file was truncated since the last pass, it first finishes the copy.
+// file was truncated since the last pass, it first finishes the copy. If ctx
+// ends, lines not yet stored are left for the next start.
 func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 	if t.f == nil {
 		return nil
@@ -191,7 +241,7 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 			return err
 		}
 	}
-	if t.pos.Offset == 0 {
+	if t.pos.Offset == 0 && t.pos.End == 0 {
 		// Fill the buffer before looking for a copy, so that none is made
 		// unnoticed in between.
 		_, empty := t.br.Peek(1)
@@ -203,10 +253,21 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 			return r.save(t)
 		}
 	}
-	start := t.pos.Offset
+	start, end := t.pos.Offset, t.pos.Offset
+	sink, _ := r.Sink.(BatchSink)
+	var batch []*Alert
+	days := map[int64]bool{}
 	for ctx.Err() == nil {
 		line, err := t.br.ReadBytes('\n')
 		if err == io.EOF {
+			if len(batch) > 0 || t.pos.End > 0 {
+				if err := r.store(ctx, t, sink, batch, end); err != nil {
+					return err
+				}
+				if !t.pos.in(t.f) {
+					return r.drain(ctx, t) // truncated while waiting
+				}
+			}
 			// Leave a partial line for the next pass.
 			if _, err := t.f.Seek(t.pos.Offset, io.SeekStart); err != nil {
 				return err
@@ -218,13 +279,33 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 			return err
 		}
 		if a, err := ParseEve(line); err == nil && a != nil {
-			if err := r.Sink.WriteAlert(a); err != nil {
+			if sink != nil {
+				batch = append(batch, a)
+				days[a.TsNs/int64(24*time.Hour)] = true
+			} else if err := r.Sink.WriteAlert(a); err != nil {
 				return err
 			}
 		}
-		t.pos.Offset += int64(len(line))
-		if n := eveHeadSize - len(t.pos.Head); n > 0 {
-			t.pos.Head = append(t.pos.Head, line[:min(n, len(line))]...)
+		// Head may already cover a line that is read again.
+		if n := int64(len(t.pos.Head)) - end; n >= 0 && n < int64(len(line)) && len(t.pos.Head) < eveHeadSize {
+			t.pos.Head = append(t.pos.Head, line[n:min(eveHeadSize-end, int64(len(line)))]...)
+		}
+		end += int64(len(line))
+		full := len(batch) >= eveBatchAlerts || len(days) >= eveBatchDays
+		if t.pos.End > 0 {
+			full = end >= t.pos.End // repeat the batch as it was
+		}
+		if full {
+			if err := r.store(ctx, t, sink, batch, end); err != nil {
+				return err
+			}
+			if !t.pos.in(t.f) {
+				return r.drain(ctx, t) // truncated while waiting
+			}
+			batch = nil
+			clear(days)
+		} else if len(batch) == 0 && t.pos.End == 0 {
+			t.pos.Offset = end
 		}
 	}
 	if t.pos.Offset != start {
@@ -233,6 +314,46 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 		}
 	}
 	return r.save(t)
+}
+
+// store moves the position to end once the alerts before it are stored. It
+// retries until ctx is done.
+func (r *EveReader) store(ctx context.Context, t *eveTail, sink BatchSink, batch []*Alert, end int64) error {
+	if len(batch) > 0 && sink != nil {
+		if t.pos.End == 0 {
+			id := make([]byte, 16)
+			rand.Read(id)
+			t.pos.Token = hex.EncodeToString(id)
+		}
+		t.pos.End = end
+		if err := r.save(t); err != nil {
+			return err
+		}
+		failed := false
+		for wait := r.poll(); ; wait = min(2*wait, maxStoreRetry) {
+			err := sink.WriteAlerts(ctx, t.pos.Token, batch)
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !failed {
+				slog.Error("eve alerts not stored, retrying", "path", r.Path, "alerts", len(batch), "err", err)
+			}
+			failed = true
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		if failed {
+			slog.Info("eve alerts stored again", "path", r.Path)
+		}
+	}
+	t.pos.Offset, t.pos.End, t.pos.Token = end, 0, ""
+	return nil
 }
 
 // follow is called at end of file. After rotation it finishes the old file
@@ -262,8 +383,13 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 		return false, err
 	}
 	for i, f := range files {
-		// Pick up lines written to the old file just before the rename.
-		err := r.drain(ctx, t)
+		// Pick up lines written to the old file just before the rename, or
+		// after it while waiting for the sink.
+		var err error
+		for at := int64(-1); err == nil && t.f != nil && t.pos.Offset != at; {
+			at = t.pos.Offset
+			err = r.drain(ctx, t)
+		}
 		if err == nil {
 			err = ctx.Err() // the checkpoint stays on an unfinished file
 		}

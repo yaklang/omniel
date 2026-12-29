@@ -3,6 +3,8 @@
 // metadata rules run inside the capture pipeline through Engine.
 package detect
 
+import "context"
+
 // Severity follows the Suricata convention: lower is more severe.
 const (
 	SeverityHigh   uint8 = 1
@@ -55,4 +57,13 @@ type Alert struct {
 // reader concurrently and owns the alert after WriteAlert returns.
 type AlertSink interface {
 	WriteAlert(a *Alert) error
+}
+
+// BatchSink is an AlertSink that confirms storage. EveReader prefers it.
+type BatchSink interface {
+	AlertSink
+	// WriteAlerts returns nil once every alert is stored. Repeating a call
+	// with the same token and alerts, after an error or a restart, stores
+	// them once. It is called serially and keeps none of the alerts.
+	WriteAlerts(ctx context.Context, token string, alerts []*Alert) error
 }

@@ -242,8 +242,15 @@ func (n *node) serve(ctx context.Context) error {
 	app := api.NewServer(api.ServerConfig{ManagedProbe: n.mgr != nil, Store: n.store, PCAP: n.pcaps, Stats: stats, WebFS: webFS, Assets: n.assetAPI(), Files: n.filesAPI()})
 	var handler http.Handler
 	var bg sync.WaitGroup
+	var eve *detect.EveReader
+	if n.cfg.Detect.Eve != "" {
+		eve = &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: n.alerts}
+	}
 	if n.mgr == nil {
 		link := platform.New(n.cfg.Auth.Dir, buildVersion(), n.cfg.Auth.TLS != auth.TLSOff, n.store, n.feed, nil)
+		if eve != nil {
+			link.AlertsUntil = eve.CaughtUp
+		}
 		handler = link.Handler(n.auth, app)
 		bg.Add(1)
 		go func() { defer bg.Done(); link.Run(ctx) }()
@@ -284,11 +291,11 @@ func (n *node) serve(ctx context.Context) error {
 			n.intel.Run(ctx)
 		}()
 	}
-	if n.cfg.Detect.Eve != "" {
+	if eve != nil {
 		bg.Add(1)
 		go func() {
 			defer bg.Done()
-			n.followEve(ctx)
+			followEve(ctx, eve)
 		}()
 	}
 	bg.Add(1)
@@ -318,8 +325,7 @@ func (n *node) serve(ctx context.Context) error {
 }
 
 // followEve restarts the reader after errors; alerts are delivered at least once.
-func (n *node) followEve(ctx context.Context) {
-	r := &detect.EveReader{Path: n.cfg.Detect.Eve, Checkpoint: n.cfg.Detect.Checkpoint, Sink: n.alerts}
+func followEve(ctx context.Context, r *detect.EveReader) {
 	for {
 		err := r.Run(ctx)
 		if ctx.Err() != nil {

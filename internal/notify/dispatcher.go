@@ -399,9 +399,10 @@ func (d *Dispatcher) CloseContext(ctx context.Context) error {
 type FanoutSink struct {
 	primary     detect.AlertSink
 	secondaries []detect.AlertSink
+	batch       string // token of the last WriteAlerts
 }
 
-var _ detect.AlertSink = (*FanoutSink)(nil)
+var _ detect.BatchSink = (*FanoutSink)(nil)
 
 // TeeSink wraps primary with one or more non-nil secondary AlertSinks. If no
 // non-nil secondary is provided, primary is returned directly.
@@ -428,11 +429,39 @@ func (f *FanoutSink) WriteAlert(a *detect.Alert) error {
 	if f.primary != nil {
 		primaryErr = f.primary.WriteAlert(a)
 	}
+	f.copy(&cp)
+	return primaryErr
+}
+
+func (f *FanoutSink) copy(a *detect.Alert) {
 	for _, s := range f.secondaries {
-		sc := cp
+		sc := *a
 		if err := s.WriteAlert(&sc); err != nil {
 			slog.Warn("secondary alert sink error", "err", err)
 		}
 	}
-	return primaryErr
+}
+
+// WriteAlerts copies the alerts to the secondary sinks at the first call with
+// token, whether or not the primary can store them yet.
+func (f *FanoutSink) WriteAlerts(ctx context.Context, token string, alerts []*detect.Alert) error {
+	if token != f.batch {
+		f.batch = token
+		for _, a := range alerts {
+			f.copy(a)
+		}
+	}
+	if p, ok := f.primary.(detect.BatchSink); ok {
+		return p.WriteAlerts(ctx, token, alerts)
+	}
+	if f.primary == nil {
+		return nil
+	}
+	for _, a := range alerts {
+		cp := *a
+		if err := f.primary.WriteAlert(&cp); err != nil {
+			return err
+		}
+	}
+	return nil
 }

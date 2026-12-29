@@ -169,7 +169,7 @@ func TestEveryTableAcceptsRows(t *testing.T) {
 			}
 		}
 		fill(v.Elem())
-		if err := s.send(batch{tbl.Name, []schema.Row{v.Interface().(schema.Row)}}, tbl.Name); err != nil {
+		if err := s.send(ctx, batch{tbl.Name, []schema.Row{v.Interface().(schema.Row)}}, tbl.Name); err != nil {
 			t.Errorf("%s: %v", tbl.Name, err)
 		}
 	}

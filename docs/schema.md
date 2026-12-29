@@ -89,6 +89,12 @@ batch although the reply was lost, so every attempt carries the batch's
 blocks (`non_replicated_deduplication_window`): the batch is stored once. Every
 start sets the window on tables without one and keeps a value set by hand.
 
+Suricata alerts are inserted in batches of their own. The eve checkpoint moves
+past a batch only once ClickHouse has stored it, and a failed insert is
+retried until it succeeds; meanwhile the reader waits. The checkpoint names the
+batch and its token before the insert, so a restart repeats the same batch and
+it is stored once.
+
 | table | sort key | extra skip indexes |
 | --- | --- | --- |
 | conn | src_ip, dst_ip | dst_port |
