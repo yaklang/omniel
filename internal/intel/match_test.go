@@ -265,3 +265,19 @@ func TestHTTP3RequestHeaders(t *testing.T) {
 	}})
 	r.check(t, "host", "url")
 }
+
+func TestHTTP2RequestHosts(t *testing.T) {
+	g, r := engine(t, "domain", "one.test", "domain", "two.test", "url", "https://two.test/p")
+	g.WriteEvent(0, &shark.Event{Protocol: "http2", Status: "decoded", Session: map[string]any{
+		"Header Kind": "request",
+		"Headers": []map[string]any{
+			{"Name": ":authority", "Value": "one.test"},
+			{"Name": ":scheme", "Value": "https"},
+			{"Name": ":path", "Value": "/p"},
+			{"Name": "host", "Value": "two.test"},
+			{"Name": "host", "Value": "ONE.test:443"},
+			{"Name": "host", "Value": ""},
+		},
+	}})
+	r.check(t, "host", "host", "url")
+}

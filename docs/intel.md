@@ -118,7 +118,8 @@ url,http://example.test/path?q=1
   wildcard.
 - `url` matches HTTP request targets. Origin form uses http and Host.
   Absolute form carries its own http or https scheme. Decoded HTTP/2,
-  gRPC and HTTP/3 requests use `:scheme`, `:authority` (or Host) and `:path`.
+  gRPC and HTTP/3 requests match each distinct `:authority` and Host value
+  with the request’s `:scheme` and `:path`.
   Default ports are normalized. The escaped path and query are case-sensitive.
   HTTPS paths inside encrypted TLS records are unavailable.
 - `ja3`, `ja4` and `ja3s` match TLS and QUIC hellos, `cert_sha256` visible

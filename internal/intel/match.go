@@ -228,25 +228,39 @@ func (g *Engine) requestHeaders(m *match, frame map[string]any) {
 	if frame["Header Kind"] != "request" {
 		return
 	}
-	var scheme, host, target, fallback string
-	for _, h := range list(frame["Headers"]) {
+	var scheme, target string
+	headers := list(frame["Headers"])
+	for _, h := range headers {
 		switch h["Name"] {
 		case ":scheme":
 			scheme = strings.ToLower(str(h["Value"]))
-		case ":authority":
-			host = str(h["Value"])
 		case ":path":
 			target = str(h["Value"])
-		case "host":
-			fallback = str(h["Value"])
 		}
 	}
-	if host == "" {
-		host = fallback
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, h := range headers {
+		if h["Name"] != ":authority" && h["Name"] != "host" {
+			continue
+		}
+		host := strings.TrimSpace(str(h["Value"]))
+		if key := authority(host, scheme); key != "" && !seen[key] {
+			seen[key] = true
+			hosts = append(hosts, host)
+		}
 	}
 	for _, f := range g.feeds {
 		if x := f.current.Load(); x != nil && (x.hasDomains || x.urls != nil) {
-			m.request(x, scheme, host, target)
+			path := target
+			if !strings.HasPrefix(path, "/") {
+				// An absolute URL supplies its own authority. Match it once.
+				m.request(x, scheme, "", path)
+				path = ""
+			}
+			for _, host := range hosts {
+				m.request(x, scheme, host, path)
+			}
 		}
 	}
 }
