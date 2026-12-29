@@ -41,6 +41,7 @@ type Config struct {
 
 // Engine is a live AF_PACKET capture with one ring and one analyzer per core.
 type Engine struct {
+	iface   string
 	rings   []*ring
 	workers []*Worker
 	filter  []unix.SockFilter // in effect on every ring
@@ -60,11 +61,11 @@ func Open(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	filter, err := compileBPF(link, cfg.BPF)
+	filter, err := compileBPFForInterface(cfg.Interface, link, cfg.BPF, true)
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{filter: filter}
+	e := &Engine{iface: cfg.Interface, filter: filter}
 	rc := ringConfig{ifindex: iface.Index, link: link, blockSize: cfg.BlockSize, blocks: cfg.Blocks, blockTimeout: cfg.BlockTimeout, fanoutID: cfg.FanoutID, promisc: cfg.Promisc}
 	for core := 0; core < cfg.Cores; core++ {
 		w, err := NewWorker(core, cfg.Options)
