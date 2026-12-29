@@ -1,0 +1,1093 @@
+{
+  "events": [
+    {
+      "alert": {
+        "id": "8E2B5A0C6D1F4E37",
+        "ts_ns": 1790000000123456789,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "source": "rule",
+        "type": "alert",
+        "signature_id": 9100005,
+        "signature": "OMNIEL SMB PsExec-style service pipe opened",
+        "category": "Lateral movement",
+        "severity": "high",
+        "severity_num": 1,
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 445,
+        "app_proto": "smb2",
+        "detail": "pipe=svcctl"
+      },
+      "logs": [
+        {
+          "id": "AABBCCDDEEFF0011",
+          "ts_ns": 1790000005000000000,
+          "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+          "protocol": "http",
+          "transport": "tcp",
+          "src_ip": "192.0.2.5",
+          "src_port": 51544,
+          "dst_ip": "192.0.2.9",
+          "dst_port": 443,
+          "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+          "fields": {
+            "host": "shop.example",
+            "status_code": 404,
+            "method": "GET",
+            "uri": "/?private=discard"
+          }
+        }
+      ],
+      "expected": {
+        "metadata": {
+          "uid": "omniel:52c557a947eee8e83b63b3f2a35e0d99",
+          "version": "1.10.0",
+          "product": {
+            "name": "Omniel",
+            "vendor_name": "Yaklang"
+          },
+          "log_name": "rule"
+        },
+        "class_uid": 2004,
+        "category_uid": 2,
+        "activity_id": 1,
+        "type_uid": 200401,
+        "severity_id": 4,
+        "time": 1790000000123,
+        "is_alert": true,
+        "message": "Lateral movement | smb2 | pipe=svcctl",
+        "finding_info": {
+          "uid": "omniel:52c557a947eee8e83b63b3f2a35e0d99",
+          "title": "OMNIEL SMB PsExec-style service pipe opened",
+          "analytic": {
+            "uid": "rule:9100005",
+            "name": "OMNIEL SMB PsExec-style service pipe opened",
+            "type_id": 1
+          }
+        },
+        "evidences": [
+          {
+            "src_endpoint": {
+              "ip": "192.0.2.5",
+              "port": 51544
+            },
+            "dst_endpoint": {
+              "ip": "192.0.2.9",
+              "port": 445
+            },
+            "connection_info": {
+              "protocol_name": "tcp",
+              "direction_id": 0,
+              "community_uid": "1:wCb3OG7yAFWelaUydu0D+125CLM="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "alert": {
+        "id": "8E2B5A0C6D1F4E37",
+        "ts_ns": 1790000000123456789,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "source": "rule",
+        "type": "alert",
+        "signature_id": 9100005,
+        "signature": "OMNIEL SMB PsExec-style service pipe opened",
+        "category": "Lateral movement",
+        "severity": "high",
+        "severity_num": 3,
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 445,
+        "app_proto": "smb2",
+        "detail": "pipe=svcctl",
+        "forwarded_for": "203.0.113.7"
+      },
+      "logs": [
+        {
+          "id": "AABBCCDDEEFF0011",
+          "ts_ns": 1790000005000000000,
+          "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+          "protocol": "http",
+          "transport": "tcp",
+          "src_ip": "192.0.2.5",
+          "src_port": 51544,
+          "dst_ip": "192.0.2.9",
+          "dst_port": 443,
+          "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+          "fields": {
+            "host": "shop.example",
+            "status_code": 404,
+            "method": "GET",
+            "uri": "/?private=discard"
+          }
+        }
+      ],
+      "expected": {
+        "metadata": {
+          "uid": "omniel:52c557a947eee8e83b63b3f2a35e0d99",
+          "version": "1.10.0",
+          "product": {
+            "name": "Omniel",
+            "vendor_name": "Yaklang"
+          },
+          "log_name": "rule"
+        },
+        "class_uid": 2004,
+        "category_uid": 2,
+        "activity_id": 1,
+        "type_uid": 200401,
+        "severity_id": 2,
+        "time": 1790000000123,
+        "is_alert": false,
+        "message": "Lateral movement | smb2 | pipe=svcctl",
+        "finding_info": {
+          "uid": "omniel:52c557a947eee8e83b63b3f2a35e0d99",
+          "title": "OMNIEL SMB PsExec-style service pipe opened",
+          "analytic": {
+            "uid": "rule:9100005",
+            "name": "OMNIEL SMB PsExec-style service pipe opened",
+            "type_id": 1
+          }
+        },
+        "evidences": [
+          {
+            "src_endpoint": {
+              "ip": "192.0.2.5",
+              "port": 51544
+            },
+            "dst_endpoint": {
+              "ip": "192.0.2.9",
+              "port": 445
+            },
+            "connection_info": {
+              "protocol_name": "tcp",
+              "direction_id": 0,
+              "community_uid": "1:wCb3OG7yAFWelaUydu0D+125CLM="
+            },
+            "http_request": {
+              "x_forwarded_for": [
+                "203.0.113.7"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "alert": {
+        "id": "8E2B5A0C6D1F4E37",
+        "ts_ns": 1790000000123456789,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "source": "rule",
+        "type": "anomaly",
+        "signature_id": 0,
+        "signature": "测试 🚩&<>",
+        "category": "Lateral movement",
+        "severity": "high",
+        "severity_num": 1,
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 445,
+        "app_proto": "smb2",
+        "detail": "pipe=svcctl"
+      },
+      "logs": [
+        {
+          "id": "AABBCCDDEEFF0011",
+          "ts_ns": 1790000005000000000,
+          "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+          "protocol": "http",
+          "transport": "tcp",
+          "src_ip": "192.0.2.5",
+          "src_port": 51544,
+          "dst_ip": "192.0.2.9",
+          "dst_port": 443,
+          "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+          "fields": {
+            "host": "shop.example",
+            "status_code": 404,
+            "method": "GET",
+            "uri": "/?private=discard"
+          }
+        }
+      ],
+      "expected": {
+        "metadata": {
+          "uid": "omniel:7c478b3a74d2bddc7d4e129c743ac4ec",
+          "version": "1.10.0",
+          "product": {
+            "name": "Omniel",
+            "vendor_name": "Yaklang"
+          },
+          "log_name": "rule"
+        },
+        "class_uid": 2004,
+        "category_uid": 2,
+        "activity_id": 1,
+        "type_uid": 200401,
+        "severity_id": 4,
+        "time": 1790000000123,
+        "is_alert": false,
+        "message": "Lateral movement | smb2 | pipe=svcctl",
+        "finding_info": {
+          "uid": "omniel:7c478b3a74d2bddc7d4e129c743ac4ec",
+          "title": "测试 🚩&<>",
+          "analytic": {
+            "uid": "rule:测试 🚩&<>",
+            "name": "测试 🚩&<>",
+            "type_id": 1
+          }
+        },
+        "evidences": [
+          {
+            "src_endpoint": {
+              "ip": "192.0.2.5",
+              "port": 51544
+            },
+            "dst_endpoint": {
+              "ip": "192.0.2.9",
+              "port": 445
+            },
+            "connection_info": {
+              "protocol_name": "tcp",
+              "direction_id": 0,
+              "community_uid": "1:wCb3OG7yAFWelaUydu0D+125CLM="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "alert": {
+        "id": "8E2B5A0C6D1F4E37",
+        "ts_ns": 1790000000123456789,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "source": "rule",
+        "type": "alert",
+        "signature_id": 9100005,
+        "signature": "OMNIEL SMB PsExec-style service pipe opened",
+        "category": "Lateral movement",
+        "severity": "high",
+        "severity_num": 1,
+        "transport": "icmp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 445,
+        "app_proto": "smb2",
+        "detail": "pipe=svcctl"
+      },
+      "logs": [
+        {
+          "id": "AABBCCDDEEFF0011",
+          "ts_ns": 1790000005000000000,
+          "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+          "protocol": "http",
+          "transport": "tcp",
+          "src_ip": "192.0.2.5",
+          "src_port": 51544,
+          "dst_ip": "192.0.2.9",
+          "dst_port": 443,
+          "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+          "fields": {
+            "host": "shop.example",
+            "status_code": 404,
+            "method": "GET",
+            "uri": "/?private=discard"
+          }
+        }
+      ],
+      "expected": {
+        "metadata": {
+          "uid": "omniel:e66d9e84e9ca70693ef756d9747c040c",
+          "version": "1.10.0",
+          "product": {
+            "name": "Omniel",
+            "vendor_name": "Yaklang"
+          },
+          "log_name": "rule"
+        },
+        "class_uid": 2004,
+        "category_uid": 2,
+        "activity_id": 1,
+        "type_uid": 200401,
+        "severity_id": 4,
+        "time": 1790000000123,
+        "is_alert": true,
+        "message": "Lateral movement | smb2 | pipe=svcctl",
+        "finding_info": {
+          "uid": "omniel:e66d9e84e9ca70693ef756d9747c040c",
+          "title": "OMNIEL SMB PsExec-style service pipe opened",
+          "analytic": {
+            "uid": "rule:9100005",
+            "name": "OMNIEL SMB PsExec-style service pipe opened",
+            "type_id": 1
+          }
+        },
+        "evidences": [
+          {
+            "src_endpoint": {
+              "ip": "192.0.2.5"
+            },
+            "dst_endpoint": {
+              "ip": "192.0.2.9"
+            },
+            "connection_info": {
+              "protocol_name": "icmp",
+              "direction_id": 0,
+              "community_uid": "1:wCb3OG7yAFWelaUydu0D+125CLM="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "alert": {
+        "id": "8E2B5A0C6D1F4E37",
+        "ts_ns": 1790000000123456789,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "source": "rule",
+        "type": "alert",
+        "signature_id": 9100005,
+        "signature": "OMNIEL SMB PsExec-style service pipe opened",
+        "category": "Lateral movement",
+        "severity": "high",
+        "severity_num": 1,
+        "transport": "tcp",
+        "src_ip": "8.8.8.8",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 80,
+        "app_proto": "smb2",
+        "detail": "pipe=svcctl"
+      },
+      "logs": [
+        {
+          "id": "AABBCCDDEEFF0011",
+          "ts_ns": 1790000005000000000,
+          "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+          "protocol": "http",
+          "transport": "tcp",
+          "src_ip": "8.8.8.8",
+          "src_port": 51544,
+          "dst_ip": "192.0.2.9",
+          "dst_port": 443,
+          "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+          "fields": {
+            "host": "shop.example",
+            "status_code": 404,
+            "method": "GET",
+            "uri": "/?private=discard"
+          }
+        }
+      ],
+      "expected": {
+        "metadata": {
+          "uid": "omniel:94687072a754f720cb80437606a5f1ea",
+          "version": "1.10.0",
+          "product": {
+            "name": "Omniel",
+            "vendor_name": "Yaklang"
+          },
+          "log_name": "rule"
+        },
+        "class_uid": 2004,
+        "category_uid": 2,
+        "activity_id": 1,
+        "type_uid": 200401,
+        "severity_id": 4,
+        "time": 1790000000123,
+        "is_alert": true,
+        "message": "Lateral movement | smb2 | GET answered 404 | pipe=svcctl",
+        "finding_info": {
+          "uid": "omniel:94687072a754f720cb80437606a5f1ea",
+          "title": "OMNIEL SMB PsExec-style service pipe opened",
+          "analytic": {
+            "uid": "rule:9100005",
+            "name": "OMNIEL SMB PsExec-style service pipe opened",
+            "type_id": 1
+          }
+        },
+        "evidences": [
+          {
+            "src_endpoint": {
+              "ip": "8.8.8.8",
+              "port": 51544
+            },
+            "dst_endpoint": {
+              "ip": "192.0.2.9",
+              "port": 80
+            },
+            "connection_info": {
+              "protocol_name": "tcp",
+              "direction_id": 1,
+              "community_uid": "1:wCb3OG7yAFWelaUydu0D+125CLM="
+            },
+            "http_request": {
+              "url": {
+                "hostname": "shop.example"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "query": {
+    "version": 1,
+    "view": "records",
+    "address": "192.0.2.5",
+    "from": "2026-09-21T14:13:20Z",
+    "to": "2026-09-21T14:13:30Z"
+  },
+  "records": [
+    {
+      "input": {
+        "id": "r-dns",
+        "ts_ns": 1790000010000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "dns",
+        "transport": "udp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 53,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "query": "c2.example.test",
+          "qtype": 1,
+          "rcode": 3,
+          "answered": true,
+          "answers": [
+            "198.51.100.7"
+          ],
+          "trans_id": 999,
+          "ttls": [
+            60
+          ]
+        }
+      },
+      "expected": {
+        "id": "r-dns",
+        "time": "2026-09-21T14:13:30Z",
+        "protocol": "dns",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 53
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "udp",
+        "fields": {
+          "query": "c2.example.test",
+          "type": "A",
+          "answers": [
+            "198.51.100.7"
+          ],
+          "rcode": "NXDOMAIN"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-dns-unans",
+        "ts_ns": 1790000009000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "dns",
+        "transport": "udp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 53,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "query": "unanswered.test",
+          "qtype": 28,
+          "rcode": 0,
+          "answered": false
+        }
+      },
+      "expected": {
+        "id": "r-dns-unans",
+        "time": "2026-09-21T14:13:29Z",
+        "protocol": "dns",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 53
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "udp",
+        "fields": {
+          "query": "unanswered.test",
+          "type": "AAAA"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-http",
+        "ts_ns": 1790000008000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "http",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "method": "POST",
+          "host": "api.example.test",
+          "uri": "/v1/login?password=FAKE&token=FAKE#frag",
+          "status_code": 200,
+          "user_agent": "curl/8.5",
+          "req_body_len": "128",
+          "resp_body_len": 512,
+          "referrer": "https://secret.local/?k=v",
+          "location": "/next?sid=1"
+        }
+      },
+      "expected": {
+        "id": "r-http",
+        "time": "2026-09-21T14:13:28Z",
+        "protocol": "http",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "method": "POST",
+          "host": "api.example.test",
+          "path": "/v1/login",
+          "status": 200,
+          "userAgent": "curl/8.5",
+          "requestBytes": 128,
+          "responseBytes": 512
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-http-abs",
+        "ts_ns": 1790000007000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "http",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "method": "GET",
+          "host": "proxy.example.test",
+          "uri": "http://admin:FAKE@target.test/secret/path?api_key=FAKE",
+          "status_code": 403
+        }
+      },
+      "expected": {
+        "id": "r-http-abs",
+        "time": "2026-09-21T14:13:27Z",
+        "protocol": "http",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "method": "GET",
+          "host": "proxy.example.test",
+          "path": "/secret/path",
+          "status": 403
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-tls",
+        "ts_ns": 1790000006000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "tls",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "sni": "evil.example.test",
+          "version": 772,
+          "ja3": "aaa",
+          "ja4": "bbb",
+          "ja3s": "ccc",
+          "subject": "CN=evil.example.test",
+          "issuer": "CN=CA",
+          "serial": "999",
+          "san": [
+            "a"
+          ]
+        }
+      },
+      "expected": {
+        "id": "r-tls",
+        "time": "2026-09-21T14:13:26Z",
+        "protocol": "tls",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "serverName": "evil.example.test",
+          "version": "TLS 1.3",
+          "ja3": "aaa",
+          "ja4": "bbb",
+          "ja3s": "ccc",
+          "certificateSubject": "CN=evil.example.test",
+          "certificateIssuer": "CN=CA"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-ssh",
+        "ts_ns": 1790000005000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "ssh",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "client": "SSH-2.0-OpenSSH_9.0",
+          "server": "SSH-2.0-OpenSSH_8.9",
+          "host_key_fp": "SHA256:deadbeef",
+          "kex_alg": "curve25519"
+        }
+      },
+      "expected": {
+        "id": "r-ssh",
+        "time": "2026-09-21T14:13:25Z",
+        "protocol": "ssh",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "clientVersion": "SSH-2.0-OpenSSH_9.0",
+          "serverVersion": "SSH-2.0-OpenSSH_8.9",
+          "hostKeyFingerprint": "SHA256:deadbeef"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-smb",
+        "ts_ns": 1790000004000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "smb",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "command": "CREATE",
+          "operation": "file.create",
+          "resource": "\\\\srv\\IPC$",
+          "file_name": "svcctl",
+          "status": "STATUS_SUCCESS",
+          "file_id": "should-drop"
+        }
+      },
+      "expected": {
+        "id": "r-smb",
+        "time": "2026-09-21T14:13:24Z",
+        "protocol": "smb",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "operation": "file.create",
+          "share": "\\\\srv\\IPC$",
+          "fileName": "svcctl",
+          "status": "STATUS_SUCCESS"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-smb-cmd",
+        "ts_ns": 1790000003999999999,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "smb",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "command": "SESSION_SETUP",
+          "operation": "",
+          "status": "STATUS_LOGON_FAILURE"
+        }
+      },
+      "expected": {
+        "id": "r-smb-cmd",
+        "time": "2026-09-21T14:13:23.999999999Z",
+        "protocol": "smb",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "operation": "SESSION_SETUP",
+          "status": "STATUS_LOGON_FAILURE"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-krb",
+        "ts_ns": 1790000003000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "kerberos",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "request": "TGS-REQ",
+          "reply": "KRB-ERROR",
+          "client": "alice",
+          "service": "cifs/dc1",
+          "error_code": 24,
+          "req_etypes": [
+            18
+          ]
+        }
+      },
+      "expected": {
+        "id": "r-krb",
+        "time": "2026-09-21T14:13:23Z",
+        "protocol": "kerberos",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "messageType": "TGS-REQ/KRB-ERROR",
+          "client": "alice",
+          "service": "cifs/dc1",
+          "error": 24
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-krb-ok",
+        "ts_ns": 1790000002999999999,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "kerberos",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "request": "AS-REQ",
+          "reply": "AS-REP",
+          "client": "alice",
+          "service": "krbtgt/CORP",
+          "error_code": 0
+        }
+      },
+      "expected": {
+        "id": "r-krb-ok",
+        "time": "2026-09-21T14:13:22.999999999Z",
+        "protocol": "kerberos",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "messageType": "AS-REQ/AS-REP",
+          "client": "alice",
+          "service": "krbtgt/CORP"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-ntlm",
+        "ts_ns": 1790000002000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "ntlm",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "user": "bob",
+          "domain": "CORP",
+          "workstation": "WKSTN-1",
+          "target_name": "CORP",
+          "challenge": "0123456789abcdef",
+          "flags": 12345,
+          "msg_type": "AUTHENTICATE"
+        }
+      },
+      "expected": {
+        "id": "r-ntlm",
+        "time": "2026-09-21T14:13:22Z",
+        "protocol": "ntlm",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "fields": {
+          "user": "bob",
+          "domain": "CORP",
+          "workstation": "WKSTN-1",
+          "targetName": "CORP"
+        }
+      }
+    },
+    {
+      "input": {
+        "id": "r-pg",
+        "ts_ns": 1790000001000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "postgresql",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "message": "Query",
+          "user": "postgres",
+          "database": "prod",
+          "query": "SELECT hash FROM secrets WHERE id=1"
+        }
+      },
+      "expected": {
+        "id": "r-pg",
+        "time": "2026-09-21T14:13:21Z",
+        "protocol": "postgresql",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp"
+      }
+    },
+    {
+      "input": {
+        "id": "r-mysql",
+        "ts_ns": 1790000000000000000,
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "protocol": "mysql",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "src_port": 51544,
+        "dst_ip": "192.0.2.9",
+        "dst_port": 443,
+        "summary": "LEAKED_SUMMARY_DO_NOT_SEND ?secret=1 SELECT * FROM passwords",
+        "fields": {
+          "command": "Query",
+          "arg": "SELECT secret_column FROM vault"
+        }
+      },
+      "expected": {
+        "id": "r-mysql",
+        "time": "2026-09-21T14:13:20Z",
+        "protocol": "mysql",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 443
+        },
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp"
+      }
+    }
+  ],
+  "sessions": [
+    {
+      "input": {
+        "probe": "",
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "dst_ip": "192.0.2.9",
+        "src_port": 51544,
+        "dst_port": 445,
+        "vlan": 0,
+        "first_seen_ns": 1790000000000000000,
+        "last_seen_ns": 1790000010000000000,
+        "duration_ns": 10000000000,
+        "packets_c2s": 12,
+        "packets_s2c": 10,
+        "total_packets": 22,
+        "bytes_c2s": 1200,
+        "bytes_s2c": 3400,
+        "total_bytes": 4600,
+        "close_reason": "fin",
+        "application_protocol": "smb",
+        "alert_count": 1
+      },
+      "expected": {
+        "id": "s:16f5f43fbaf42fb15f4fc93c69932682",
+        "transport": "tcp",
+        "protocol": "smb",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 445
+        },
+        "start": "2026-09-21T14:13:20Z",
+        "end": "2026-09-21T14:13:30Z",
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "bytesToDestination": 1200,
+        "bytesToSource": 3400,
+        "packetsToDestination": 12,
+        "packetsToSource": 10,
+        "closeReason": "fin"
+      }
+    },
+    {
+      "input": {
+        "probe": "",
+        "community_id": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "transport": "tcp",
+        "src_ip": "192.0.2.5",
+        "dst_ip": "192.0.2.9",
+        "src_port": 51544,
+        "dst_port": 445,
+        "vlan": 8,
+        "first_seen_ns": 1790000000000000000,
+        "last_seen_ns": 1790000010000000000,
+        "duration_ns": 10000000000,
+        "packets_c2s": 12,
+        "packets_s2c": 10,
+        "total_packets": 22,
+        "bytes_c2s": 1200,
+        "bytes_s2c": 3400,
+        "total_bytes": 4600,
+        "close_reason": "fin",
+        "application_protocol": "",
+        "alert_count": 1
+      },
+      "expected": {
+        "id": "s:a3a8bdc8bc9fe96eb06d2c141c3d71ad",
+        "transport": "tcp",
+        "protocol": "tcp",
+        "source": {
+          "ip": "192.0.2.5",
+          "port": 51544
+        },
+        "destination": {
+          "ip": "192.0.2.9",
+          "port": 445
+        },
+        "start": "2026-09-21T14:13:20Z",
+        "end": "2026-09-21T14:13:30Z",
+        "communityId": "1:wCb3OG7yAFWelaUydu0D+125CLM=",
+        "bytesToDestination": 1200,
+        "bytesToSource": 3400,
+        "packetsToDestination": 12,
+        "packetsToSource": 10,
+        "closeReason": "fin"
+      }
+    }
+  ]
+}

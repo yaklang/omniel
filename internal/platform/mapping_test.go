@@ -1,0 +1,188 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yaklang/omniel/internal/api"
+)
+
+type memoryStore struct {
+	api.Store
+	alerts []api.Alert
+	flows  []api.Flow
+	logs   []api.ProtocolLog
+}
+
+func (m *memoryStore) QueryAlerts(_ context.Context, f api.AlertFilter) (api.AlertPageResult, error) {
+	var rows []api.Alert
+	for _, a := range m.alerts {
+		if a.TimestampNs >= f.StartNs && a.TimestampNs <= f.EndNs {
+			rows = append(rows, a)
+		}
+	}
+	lo := min(len(rows), (f.Page-1)*f.PageSize)
+	return api.AlertPageResult{PageResult: api.PageResult[api.Alert]{Total: len(rows), Items: rows[lo:min(len(rows), lo+f.PageSize)]}}, nil
+}
+func (m *memoryStore) QueryFlows(context.Context, api.FlowFilter) (api.PageResult[api.Flow], error) {
+	return api.PageResult[api.Flow]{Items: m.flows, Total: len(m.flows)}, nil
+}
+func (m *memoryStore) QueryProtocols(context.Context, api.ProtocolFilter) (api.PageResult[api.ProtocolLog], error) {
+	return api.PageResult[api.ProtocolLog]{Items: m.logs, Total: len(m.logs)}, nil
+}
+
+func equalJSON(t *testing.T, got, want object) {
+	t.Helper()
+	b, _ := json.Marshal(got)
+	var normalized object
+	if json.Unmarshal(b, &normalized) != nil || !reflect.DeepEqual(normalized, want) {
+		t.Fatalf("got %s, want %v", b, want)
+	}
+}
+
+// Expected objects were generated from these inputs with the Python
+// finding, map_session and map_record functions, using documentation IPs.
+func TestForwarderParity(t *testing.T) {
+	b, err := os.ReadFile("testdata/forwarder.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Query  json.RawMessage
+		Events []struct {
+			Alert    api.Alert
+			Logs     []api.ProtocolLog
+			Expected object
+		}
+		Sessions []struct {
+			Input    api.Flow
+			Expected object
+		}
+		Records []struct {
+			Input    api.ProtocolLog
+			Expected object
+		}
+	}
+	if err = json.Unmarshal(b, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	q, err := parseQuery(fixture.Query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range fixture.Events {
+		a := v.Alert
+		n, raise := level(a, config{Least: 3})
+		r := round{store: &memoryStore{logs: v.Logs}, cache: map[lookupKey]connection{}}
+		equalJSON(t, r.finding(context.Background(), a, identity(a), n, raise), v.Expected)
+	}
+	for _, v := range fixture.Sessions {
+		equalJSON(t, q.session(v.Input), v.Expected)
+	}
+	for _, v := range fixture.Records {
+		equalJSON(t, q.record(v.Input), v.Expected)
+	}
+}
+
+func TestDirectionAndPrivacy(t *testing.T) {
+	a := api.Alert{Source: "rule", Type: "alert", Signature: "rule", SrcIP: "8.8.8.8", DstIP: "192.0.2.2", SrcPort: 34444, Transport: "tcp", CommunityID: "cid", Detail: "Cookie: FAKE; SELECT FAKE; ?token=FAKE"}
+	log := api.ProtocolLog{SrcIP: a.SrcIP, SrcPort: a.SrcPort, Protocol: "http", Fields: object{"status_code": 200, "host": "example.org", "uri": "/?token=FAKE", "body": "FAKE", "cookie": "FAKE", "authorization": "FAKE"}}
+	flow := api.Flow{SrcIP: a.SrcIP, SrcPort: a.SrcPort, TCPFlagsS2C: 0x1a}
+	for i, tc := range []struct {
+		logs      []api.ProtocolLog
+		flows     []api.Flow
+		direction int
+	}{
+		{nil, nil, 0}, {[]api.ProtocolLog{log}, nil, 1}, {nil, []api.Flow{flow}, 1}, {[]api.ProtocolLog{log}, []api.Flow{{SrcIP: a.DstIP}}, 0},
+		{nil, []api.Flow{{SrcIP: a.SrcIP, SrcPort: a.SrcPort, TCPFlagsS2C: 0x12}}, 0},
+	} {
+		r := round{store: &memoryStore{logs: tc.logs, flows: tc.flows}, cache: map[lookupKey]connection{}}
+		v := r.finding(context.Background(), a, identity(a), 4, true)
+		b, _ := json.Marshal(v)
+		if strings.Contains(string(b), "FAKE") || v["evidences"].([]object)[0]["connection_info"].(object)["direction_id"] != tc.direction {
+			t.Fatalf("case %d", i)
+		}
+	}
+	for _, transport := range []string{"udp", "icmp"} {
+		a.Transport = transport
+		r := round{}
+		_ = r.finding(context.Background(), a, identity(a), 4, true)
+	}
+}
+
+func TestIndicatorPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		feed, origin string
+		raised       bool
+		level        int
+	}{
+		{feedName, "manual", true, 4}, {feedName, "confirmed", true, 4}, {feedName, "blocked", false, 3}, {"other", "manual", false, 3},
+	} {
+		detail, _ := json.Marshal(object{"feed": tc.feed, "source": "openxdr:" + tc.origin, "tags": []string{"severity:4"}})
+		a := api.Alert{Source: "intel", Type: "alert", SeverityNum: 2, Detail: string(detail)}
+		n, raised := level(a, config{Least: 5})
+		if n != tc.level || raised != tc.raised {
+			t.Error(tc)
+		}
+	}
+}
+
+func TestTrafficContract(t *testing.T) {
+	store := &memoryStore{}
+	s := New(t.TempDir(), "test", true, store, nil, nil)
+	input := "{\"version\":1,\"address\":\"192.0.2.5\",\"view\":\"sessions\",\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2026-01-01T01:00:00Z\"}"
+	token := "FAKE-read-only"
+	call := func(auth, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "https://sensor.example/v1/query", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		w := httptest.NewRecorder()
+		s.traffic(w, req)
+		if w.Code != want || strings.Contains(w.Body.String(), token) {
+			t.Fatalf("traffic status %d, want %d", w.Code, want)
+		}
+	}
+	call(token, input, 404)
+	s.lookup.Store(&token)
+	call("FAKE-other", input, 401)
+	call(token, input, 200)
+	for _, bad := range []string{input + "{}", strings.Replace(input, "01:00:00", "01:00:00.000000001", 1), strings.Replace(input, "{", "{\"version\":1,", 1), strings.Replace(input, "{", "{\"unknown\":1,", 1), strings.Replace(input, "{", "{\"limit\":null,", 1)} {
+		call(token, bad, 400)
+	}
+	store.flows = []api.Flow{{Probe: "a"}, {Probe: "b"}}
+	call(token, input, 503)
+	for i := 0; i < 4; i++ {
+		s.slots <- struct{}{}
+	}
+	call(token, input, 429)
+	call("FAKE-other", input, 401)
+	if len(answer("records", []object{{"v": strings.Repeat("x", 1<<20)}}, false)) >= 1<<20 {
+		t.Fatal("answer too large")
+	}
+}
+
+func TestActivityExpires(t *testing.T) {
+	a := activity{}
+	now := time.Now()
+	a.add(now, 1)
+	a.add(now.Add(-25*time.Hour), 2)
+	if a.view(now).Count != 1 {
+		t.Fatal("old activity counted")
+	}
+}
+
+func TestOnlyTrustedIndicatorSourcesOverrideThreshold(t *testing.T) {
+	for _, source := range []string{"other:manual", "openxdr:unrecognized", "other:blocked"} {
+		raw, _ := json.Marshal(object{"feed": feedName, "source": source, "tags": []string{"severity:5"}})
+		a := api.Alert{Source: "intel", Type: "alert", SeverityNum: 2, Detail: string(raw)}
+		if n, raise := level(a, config{Least: 4}); n != 3 || raise {
+			t.Errorf("untrusted indicator source %q", source)
+		}
+	}
+}

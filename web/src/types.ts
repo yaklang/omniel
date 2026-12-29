@@ -124,5 +124,6 @@ export interface HealthStatus {
   status: string;
   backend: string;
   assets_enabled?: boolean;
+  managed_probe?: boolean;
   error?: string;
 }

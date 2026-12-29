@@ -16,11 +16,12 @@ import (
 // Paths of the manager's probe endpoint. Everything but PathEnroll requires
 // the probe's client certificate.
 const (
-	PathEnroll    = "/agent/v1/enroll"
-	PathRenew     = "/agent/v1/renew"
-	PathHeartbeat = "/agent/v1/heartbeat"
-	PathConfig    = "/agent/v1/config"
-	PathTasks     = "/agent/v1/tasks" // GET long-polls a task, POST PathTasks/{id} streams its result
+	PathEnroll     = "/agent/v1/enroll"
+	PathRenew      = "/agent/v1/renew"
+	PathIndicators = "/agent/v1/indicators"
+	PathHeartbeat  = "/agent/v1/heartbeat"
+	PathConfig     = "/agent/v1/config"
+	PathTasks      = "/agent/v1/tasks" // GET long-polls a task, POST PathTasks/{id} streams its result
 )
 
 // HeaderError carries a failed task's error class on the result upload;
@@ -108,7 +109,8 @@ type ConfigStatus struct {
 }
 
 type HeartbeatResponse struct {
-	ConfigVersion uint64 `json:"config_version"`
+	Indicators    *string `json:"indicators,omitempty"`
+	ConfigVersion uint64  `json:"config_version"`
 }
 
 // ManagedConfig is the probe's effective managed configuration: a YAML

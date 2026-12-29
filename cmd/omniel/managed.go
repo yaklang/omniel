@@ -310,3 +310,8 @@ func (s *ruleSwitch) WriteFlow(core int, r *pipeline.FlowRecord) error {
 }
 
 func (s *ruleSwitch) Close() error { return s.engine.Close() }
+
+func (m *managed) ReplaceIndicators(data []byte) error {
+	_, err := m.n.feed.Replace(data)
+	return err
+}

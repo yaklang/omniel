@@ -209,7 +209,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
         )}
         <input
           className="input input-md mono"
-          placeholder="网段，如 10.0.0.0/8"
+          placeholder="网段，如 192.0.2.0/24"
           value={net}
           onChange={(e) => setNet(e.target.value)}
         />

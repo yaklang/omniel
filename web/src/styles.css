@@ -1396,3 +1396,15 @@ table.data-table {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.link-lines td:first-child { width: 150px; font-weight: 500; }
+.link-lines td:nth-child(2) { width: 230px; }
+.link-lines td:last-child { text-align: right; }
+.link-form { display: grid; gap: 12px; }
+.link-form label { display: grid; gap: 6px; }
+.link-form label:has([type=checkbox]) { display: flex; align-items: center; }
+.link-form input[type=checkbox] { accent-color: var(--brand); }
+.link-form .input { width: 100%; }
+.link-form textarea.input { height: 64px; resize: vertical; }
+.link-form .origin { overflow-wrap: anywhere; color: var(--brand-text); }
+dialog.dialog:has(.link-form) { top: 10vh; max-height: 80vh; overflow: auto; }

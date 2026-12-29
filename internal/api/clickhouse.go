@@ -302,12 +302,18 @@ func (s *ClickHouseStore) QueryAlerts(ctx context.Context, f AlertFilter) (Alert
 	params["limit"] = strconv.Itoa(pageSize)
 	params["offset"] = strconv.Itoa(pageOffset(page, pageSize))
 	var raw []chAlertRow
+	// A timestamp burst may span pages. Keep the order of distinct
+	// alert identities stable when the caller cannot bisect further.
+	order := "ts DESC"
+	if f.StartNs > 0 && f.StartNs == f.EndNs {
+		order += ", id, src_addr, dst_addr, transport"
+	}
 	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail)) AS id,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, source, type, signature_id, signature, category, severity,
 	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail,
 	JSONExtractString(`+alertJSON+`, 'forwarded_for') AS xff, JSONExtractString(`+alertJSON+`, 'encapsulation') AS encap`+s.probeColumn()+`
 FROM `+alerts+` `+where+`
-ORDER BY ts DESC
+ORDER BY `+order+`
 LIMIT {limit:UInt32} OFFSET {offset:UInt64}
 FORMAT JSONEachRow`, params, &raw)
 	if err != nil {

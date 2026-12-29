@@ -9,6 +9,7 @@ const ACTIONS: Record<string, string> = {
   login_locked: '登录被锁定',
   logout: '退出登录',
   query: '查询',
+  platform_update: '配置产品对接',
   pcap_download: 'PCAP 下载',
   file_download: '文件下载',
   access_denied: '越权拒绝',
