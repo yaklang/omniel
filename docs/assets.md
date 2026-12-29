@@ -21,6 +21,13 @@ shark events carry no VLAN and TCP flow records report 0.
 | ICS | `<protocol> server` / `<protocol> client` for industrial application protocols; Modbus unit IDs; DNP3 outstation/master link addresses; IEC 104 common address; S7 rack/slot from the COTP called TSAP; BACnet I-Am senders; BACnet routers and BBMDs |
 | Counters | First/last seen (capture time), flows, packets and bytes sent and received |
 
+For DHCP, a client can identify its own source address directly. Otherwise,
+the collector pairs a REQUEST and ACK within 30 seconds by client MAC,
+transaction ID, requested address, server and relay. Broadcast requests
+select the server with option 54. For relayed requests the forwarding
+destination identifies the server. Only the client's options supply names
+and fingerprints.
+
 ### Identity facts and claims
 
 | Protocol | Fields | Sent by |

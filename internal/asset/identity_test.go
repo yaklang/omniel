@@ -18,11 +18,12 @@ func TestIdentityFacts(t *testing.T) {
 		"DNS Computer Name": "01566s-win16-ir.threebeesco.com", "DNS Domain Name": "threebeesco.com", "DNS Tree Name": "threebeesco.com"}}
 	events := []*shark.Event{
 		// The REQUEST's FQDN and request list wait for the ACK on another core.
-		event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "CHADDR": mac, "Client IP": "0.0.0.0",
+		event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{"Message Type": uint8(3), "Xid": uint32(1), "CHADDR": mac, "Client IP": "0.0.0.0",
+			"Requested IP": "192.0.2.47", "Server Identifier": "192.0.2.9",
 			"Hostname": []byte("DESKTOP-9PEA63H"), "Client FQDN": "DESKTOP-9PEA63H.coolweathercoat.com",
 			"Parameter Request List String": "1,3,6,15,31,33,43,44,46,47,119,121,249,252"}, nil, nil),
-		event("dhcp", "udp", "10.7.10.9:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "CHADDR": mac, "Client IP": "0.0.0.0",
-			"Offered IP": "10.7.10.47"}, nil, nil),
+		event("dhcp", "udp", "192.0.2.9:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac, "Client IP": "0.0.0.0",
+			"Offered IP": "192.0.2.47"}, nil, nil),
 		// SMB2: the server's CHALLENGE, the client's AUTHENTICATE.
 		event("smb2", "tcp", "172.16.66.36:445", "172.16.66.1:52445", nil, map[string]any{"Authentication": map[string]any{
 			"Protocol": "SPNEGO", "Mechanism": challenge}}, nil),
@@ -67,7 +68,7 @@ func TestIdentityFacts(t *testing.T) {
 		os              string
 		claims          map[string][]string
 	}{
-		"10.7.10.47": {
+		"192.0.2.47": {
 			names:    []string{"DESKTOP-9PEA63H", "DESKTOP-9PEA63H.coolweathercoat.com"},
 			identity: []string{"dhcp Client FQDN: DESKTOP-9PEA63H.coolweathercoat.com", "dhcp Parameter Request List: 1,3,6,15,31,33,43,44,46,47,119,121,249,252"},
 			os:       "Windows 10/11",

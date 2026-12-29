@@ -85,15 +85,17 @@ type dhcpKey struct {
 // dhcpTTL is how long a client's message waits for the server's ACK.
 const dhcpTTL = 30 * time.Second
 
+type dhcpLease struct {
+	ip, server, relay netip.Addr
+}
+
 type dhcpClient struct {
+	lease                   dhcpLease
 	name, vendor, fqdn, prl string
 	seen                    time.Time
 }
 
 func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
-	if v == (dhcpClient{}) {
-		return
-	}
 	v.name, v.vendor, v.fqdn, v.prl = strings.Clone(v.name), strings.Clone(v.vendor), strings.Clone(v.fqdn), strings.Clone(v.prl)
 	v.seen = time.Now()
 	c.dhcpMu.Lock()
@@ -103,12 +105,15 @@ func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
 	c.dhcpMu.Unlock()
 }
 
-func (c *Collector) dhcpTake(k dhcpKey) dhcpClient {
+func (c *Collector) dhcpTake(k dhcpKey, lease dhcpLease) (dhcpClient, bool) {
 	c.dhcpMu.Lock()
 	defer c.dhcpMu.Unlock()
-	v := c.dhcp[k]
+	v, ok := c.dhcp[k]
+	if !ok || v.lease != lease {
+		return dhcpClient{}, false
+	}
 	delete(c.dhcp, k)
-	return v
+	return v, time.Since(v.seen) <= dhcpTTL
 }
 
 type shard struct {

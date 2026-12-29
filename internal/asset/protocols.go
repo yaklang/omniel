@@ -90,38 +90,62 @@ func arp(m *msg) {
 	})
 }
 
-// DHCP names a client by the address it sends from, or by the address the
-// server acknowledges. Client messages from elsewhere (no address yet, or
-// relayed) leave their name, vendor class, FQDN and parameter request list
-// pending under their MAC and transaction for the ACK, which may arrive on
-// another core. An ACK's own options are the server's and do not describe
-// the client. The request list is the client's DHCP fingerprint.
+// Learn directly from a client's own address. Otherwise keep its options
+// until the selected server acknowledges the same lease, possibly on another core.
 func dhcp(m *msg) {
 	m.fields(func(f map[string]any) {
 		typ, _ := num(f["Message Type"])
 		chaddr, _ := f["CHADDR"].([]byte)
-		if len(chaddr) != 6 {
+		if len(chaddr) != 6 || m.e.Transport != "udp" {
 			return
 		}
-		xid, _ := num(f["Xid"])
+		xid, hasXID := num(f["Xid"])
 		key := dhcpKey{[6]byte(chaddr), uint32(xid)}
-		client := dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
-			fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
 		ip := dhcpAddr(f["Client IP"])
+		var client dhcpClient
 		switch typ {
 		case 1, 3, 4, 7, 8: // DISCOVER, REQUEST, DECLINE, RELEASE, INFORM
-			if !ip.IsValid() || ip != m.src.Unmap() {
-				m.c.dhcpPending(key, client)
+			if m.dport != 67 {
 				return
 			}
+			client = dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
+				fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
+			if m.sport == 68 && ip.IsValid() && ip == m.src {
+				break
+			}
+			if typ == 3 && hasXID {
+				if lease, ok := m.dhcpRequest(f, ip); ok {
+					client.lease = lease
+					m.c.dhcpPending(key, client)
+				}
+			}
+			return
 		case 5: // ACK
-			if m.sport != 67 {
+			if m.sport != 67 || !hasXID {
 				return
 			}
-			if !ip.IsValid() {
-				ip = dhcpAddr(f["Offered IP"])
+			if offered := dhcpAddr(f["Offered IP"]); offered.IsValid() {
+				if ip.IsValid() && ip != offered {
+					return
+				}
+				ip = offered
 			}
-			client = m.c.dhcpTake(key)
+			if server := dhcpAddr(f["Server Identifier"]); server.IsValid() && server != m.src {
+				return
+			}
+			relay := dhcpAddr(f["Relay IP"])
+			if relay.IsValid() {
+				if m.dport != 67 || m.dst != relay {
+					return
+				}
+			} else if m.dport != 68 || (m.dst != ip && m.dst != broadcast) {
+				return
+			}
+			var ok bool
+			client, ok = m.c.dhcpTake(key, dhcpLease{ip, m.src, relay})
+			if !ok {
+				return
+			}
 		default:
 			return
 		}
@@ -138,6 +162,27 @@ func dhcp(m *msg) {
 			h.OSHints = add(h.OSHints, "dhcp vendor: "+client.vendor)
 		}
 	})
+}
+
+// A broadcast REQUEST selects a server by option 54. A relay also
+// identifies the server by the unicast destination of its forwarded request.
+func (m *msg) dhcpRequest(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
+	server, relay := dhcpAddr(f["Server Identifier"]), dhcpAddr(f["Relay IP"])
+	if relay.IsValid() {
+		if m.sport != 67 || m.src != relay || m.dst == relay || (server.IsValid() && server != m.dst) {
+			return dhcpLease{}, false
+		}
+		server = m.dst
+	} else if m.sport != 68 || m.src != netip.IPv4Unspecified() || m.dst != broadcast || ip.IsValid() {
+		return dhcpLease{}, false
+	}
+	if requested := dhcpAddr(f["Requested IP"]); requested.IsValid() {
+		if ip.IsValid() && ip != requested {
+			return dhcpLease{}, false
+		}
+		ip = requested
+	}
+	return dhcpLease{ip, server, relay}, ip.IsGlobalUnicast() && server.IsGlobalUnicast()
 }
 
 func dhcpAddr(v any) netip.Addr {
