@@ -25,6 +25,7 @@ const feedName = intel.PlatformName
 type status struct {
 	through         int64
 	limited         bool
+	incomplete      bool
 	URL             string            `json:"url"`
 	Group           string            `json:"group"`
 	Name            string            `json:"name"`
@@ -223,6 +224,7 @@ func (s *Service) poll(ctx context.Context) {
 			err := s.report(ctx, r, now)
 			s.mu.Lock()
 			s.status.limited = r.limited
+			s.status.incomplete = r.incomplete
 			s.mu.Unlock()
 			record(err)
 			if err == nil && ctx.Err() == nil {
@@ -330,6 +332,8 @@ func (st status) warnings(now time.Time, recovered bool) string {
 		}
 		if st.limited {
 			messages = append(messages, "方向查询时间已用完，部分告警方向未知")
+		} else if st.incomplete {
+			messages = append(messages, "部分会话不完整，方向未知")
 		}
 	}
 	return strings.Join(messages, "。")

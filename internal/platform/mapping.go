@@ -174,6 +174,7 @@ type round struct {
 	warning       string
 	directionTime time.Duration
 	limited       bool
+	incomplete    bool
 }
 
 func (r *round) connection(ctx context.Context, a api.Alert) connection {
@@ -223,10 +224,10 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 				c.logs = append(c.logs, v)
 			}
 		} else {
-			r.warning = "部分会话不完整，方向未知"
+			r.incomplete = true
 		}
 	} else {
-		r.warning = "部分会话不完整，方向未知"
+		r.incomplete = true
 	}
 	r.cache[key] = c
 	return c

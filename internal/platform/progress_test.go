@@ -254,3 +254,28 @@ func TestResumeInsideTimestampAndSevenDayBoundary(t *testing.T) {
 		t.Fatalf("timestamp replay: %v, delivered %d", err, len(sink.seen))
 	}
 }
+
+type incompleteSessions struct{ *memoryStore }
+
+func (m incompleteSessions) QueryProtocols(context.Context, api.ProtocolFilter) (api.PageResult[api.ProtocolLog], error) {
+	return api.PageResult[api.ProtocolLog]{Total: 1}, nil
+}
+
+func TestUnknownDirectionIsOnlyAWarning(t *testing.T) {
+	alert := api.Alert{TimestampNs: time.Now().Add(-time.Minute).UnixNano(), Type: "alert", SeverityNum: 1,
+		Transport: "tcp", CommunityID: "example", SrcIP: "8.8.8.8", DstIP: "192.0.2.1"}
+	store := incompleteSessions{&memoryStore{alerts: []api.Alert{alert}}}
+	s := New(t.TempDir(), "test", true, store, nil, nil)
+	if err := s.activate(config{PlatformURL: testOrigin, Grants: []grant{testGrant(fakeToken, "alerts")}, Least: 3}); err != nil {
+		t.Fatal(err)
+	}
+	s.client = fakeClient(t, &fakePlatform{t: t})
+	s.poll(context.Background())
+	if s.status.Error != "" || s.status.Reporting.Count != 1 || !strings.Contains(s.status.warnings(time.Now(), false), "方向未知") {
+		t.Fatalf("unexpected delivery status: %q, %q", s.status.Error, s.status.warnings(time.Now(), false))
+	}
+	s.poll(context.Background())
+	if s.status.warnings(time.Now(), false) != "" {
+		t.Fatal("direction warning persisted into a clean round")
+	}
+}
