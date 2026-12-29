@@ -70,7 +70,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
     <>
       <div className="page-head">
         <div>
-          <h1 className="page-title">协议日志查询</h1>
+          <h1 className="page-title">协议日志</h1>
           <p className="page-sub">
             检索 shark 解析的各协议事件，支持在字段树内容中全文过滤（如 SNI、JA3、URI、SQL、QNAME）
           </p>
@@ -152,7 +152,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
                         className="clickable"
                         onClick={() => setExpandedId(isOpen ? null : pl.id)}
                       >
-                        <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                        <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                           {formatTimeNs(pl.ts_ns).replace(' UTC', '')}
                         </td>
                         <td>
@@ -187,7 +187,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
                       </tr>
                       {isOpen && (
                         <tr>
-                          <td colSpan={5} style={{ background: '#0e141d', padding: 12 }}>
+                          <td colSpan={5} style={{ background: 'var(--surface-2)', padding: 12 }}>
                             <ProtocolTree fields={pl.fields} defaultExpandDepth={2} />
                           </td>
                         </tr>

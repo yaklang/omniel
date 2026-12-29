@@ -49,8 +49,8 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
       >
         <defs>
           <linearGradient id="omniel-bps-fill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#2da697" stopOpacity="0.32" />
-            <stop offset="100%" stopColor="#2da697" stopOpacity="0.02" />
+            <stop offset="0%" stopColor="var(--viz-1)" stopOpacity="0.32" />
+            <stop offset="100%" stopColor="var(--viz-1)" stopOpacity="0.02" />
           </linearGradient>
         </defs>
 
@@ -68,7 +68,7 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
         })}
 
         <path d={areaPath} fill="url(#omniel-bps-fill)" />
-        <path d={linePath} fill="none" stroke="#38c4b3" strokeWidth="2" />
+        <path d={linePath} fill="none" stroke="var(--viz-1)" strokeWidth="2" />
 
         {points.map((p, i) => {
           if (p.dropped_packets <= 0) return null;
@@ -81,7 +81,7 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
               width={6}
               height={barH}
               rx={1}
-              fill="#f97316"
+              fill="var(--viz-2)"
               opacity={0.85}
             />
           );
@@ -109,15 +109,15 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
               y1={padT}
               x2={xOf(hoverIdx)}
               y2={padT + plotH}
-              stroke="#52627a"
+              stroke="var(--border-strong)"
               strokeDasharray="3 3"
             />
             <circle
               cx={xOf(hoverIdx)}
               cy={yOfBps(active.bps)}
               r={4}
-              fill="#38c4b3"
-              stroke="#0b0f14"
+              fill="var(--viz-1)"
+              stroke="var(--surface)"
               strokeWidth={2}
             />
           </g>
@@ -155,12 +155,12 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({ points }) => {
             <span>{formatTimeNs(active.ts_ns)}</span>
             <span className="text-teal">{formatBps(active.bps)}</span>
             <span>{formatPps(active.pps)}</span>
-            <span className={active.dropped_packets > 0 ? 'text-warn' : 'text-muted'}>
+            <span className={active.dropped_packets > 0 ? 'text-warn' : 'text-3'}>
               丢包 {formatNumber(active.dropped_packets)}
             </span>
           </div>
         ) : (
-          <div className="chart-readout text-muted">悬停曲线查看分桶明细</div>
+          <div className="chart-readout text-3">悬停曲线查看分桶明细</div>
         )}
       </div>
     </div>

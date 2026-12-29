@@ -188,7 +188,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
     <>
       <div className="page-head">
         <div>
-          <h1 className="page-title">资产清单</h1>
+          <h1 className="page-title">资产</h1>
           <p className="page-sub">
             从流量被动识别的主机：MAC、主机名、操作系统线索、开放服务、工控设备角色与身份
           </p>
@@ -290,11 +290,11 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
                     </td>
                     <td>
                       <div style={{ fontWeight: 500 }}>{a.hostnames.join(', ') || '—'}</div>
-                      <div className="mono text-muted" style={{ fontSize: 11 }}>
+                      <div className="mono text-3" style={{ fontSize: 11 }}>
                         {a.macs.join(', ')}
                       </div>
                     </td>
-                    <td title={a.os_source}>{a.os || <span className="text-muted">—</span>}</td>
+                    <td title={a.os_source}>{a.os || <span className="text-3">—</span>}</td>
                     <td>
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                         {a.services.slice(0, 6).map((s) => (
@@ -303,7 +303,7 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
                           </span>
                         ))}
                         {a.services.length > 6 && (
-                          <span className="text-muted">+{a.services.length - 6}</span>
+                          <span className="text-3">+{a.services.length - 6}</span>
                         )}
                       </div>
                     </td>
@@ -317,15 +317,15 @@ export const AssetsPage: React.FC<{ manager: boolean }> = ({ manager }) => {
                           {a.ics.length > 1 ? ` +${a.ics.length - 1}` : ''}
                         </span>
                       ) : (
-                        <span className="text-muted">—</span>
+                        <span className="text-3">—</span>
                       )}
                       {a.subdevices.length > 0 && (
-                        <div className="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
+                        <div className="text-3" style={{ fontSize: 11, marginTop: 2 }}>
                           路由后 {a.subdevices_total} 台设备
                         </div>
                       )}
                     </td>
-                    <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                    <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(a.last_seen_ns, true).replace(' UTC', '')}
                     </td>
                     <td className="mono" style={{ whiteSpace: 'nowrap' }}>
@@ -400,7 +400,7 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
       <div className="meta-cell">
         <span className="meta-k">操作系统</span>
         <span className="meta-v">{a.os || '—'}</span>
-        {a.os_source && <span className="mono text-muted" style={{ fontSize: 11 }}>依据 {a.os_source}</span>}
+        {a.os_source && <span className="mono text-3" style={{ fontSize: 11 }}>依据 {a.os_source}</span>}
       </div>
       {a.domains.length > 0 && (
         <div className="meta-cell">
@@ -448,8 +448,8 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
               <tr key={`${c.attribute}|${c.source}|${c.value}`}>
                 <td>{CLAIM_LABELS[c.attribute] || c.attribute}</td>
                 <td className="mono">{c.value}</td>
-                <td className="mono text-dim">{c.source}</td>
-                <td className="mono text-dim">{c.evidence}</td>
+                <td className="mono text-2">{c.source}</td>
+                <td className="mono text-2">{c.evidence}</td>
               </tr>
             ))}
           </tbody>
@@ -482,7 +482,7 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
                 <td>{d.device.model || '—'}</td>
                 <td className="mono">{d.device.firmware || '—'}</td>
                 <td>{d.device.device_name || '—'}</td>
-                <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                   {formatTimeNs(d.last_seen_ns, true).replace(' UTC', '')}
                 </td>
               </tr>
@@ -490,7 +490,7 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
           </tbody>
         </table>
         {a.subdevices_total > a.subdevices.length && (
-          <div className="text-muted" style={{ fontSize: 12, marginTop: 4 }}>
+          <div className="text-3" style={{ fontSize: 12, marginTop: 4 }}>
             共 {a.subdevices_total} 台设备，仅显示前 {a.subdevices.length} 台
           </div>
         )}
@@ -524,7 +524,7 @@ const AssetDetail: React.FC<{ asset: Asset; onClose: () => void }> = ({ asset: a
                 <td>{s.protocols.join(', ') || '—'}</td>
                 <td className="mono">{s.software.join(' | ') || '—'}</td>
                 <td className="mono">{formatNumber(s.flows)}</td>
-                <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                   {formatTimeNs(s.first_seen_ns, true).replace(' UTC', '')} /{' '}
                   {formatTimeNs(s.last_seen_ns, true).replace(' UTC', '')}
                 </td>

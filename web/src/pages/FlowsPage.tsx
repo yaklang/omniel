@@ -13,6 +13,7 @@ import type { Flow, PageResult } from '../types';
 
 interface FlowsPageProps {
   initialProtocol?: string;
+  initialIp?: string;
   manager: boolean;
   onOpenFlow: (cid: string, probe?: string) => void;
 }
@@ -26,8 +27,8 @@ const TIME_PRESETS = [
   { label: '近 24h', ms: 24 * 60 * 60 * 1000 },
 ];
 
-export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol = '', onOpenFlow }) => {
-  const [ip, setIp] = useState('');
+export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol = '', initialIp = '', onOpenFlow }) => {
+  const [ip, setIp] = useState(initialIp);
   const [port, setPort] = useState('');
   const [protocol, setProtocol] = useState(initialProtocol);
   const [transport, setTransport] = useState('');
@@ -45,8 +46,9 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
 
   useEffect(() => {
     setProtocol(initialProtocol);
+    setIp(initialIp);
     setPage(1);
-  }, [initialProtocol]);
+  }, [initialProtocol, initialIp]);
 
   const load = useCallback(
     (signal: AbortSignal) => {
@@ -242,7 +244,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
                       className="clickable"
                       onClick={() => onOpenFlow(fl.community_id, fl.probe)}
                     >
-                      <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                      <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                         {formatTimeNs(fl.last_seen_ns).replace(' UTC', '')}
                       </td>
                       {manager && <td className="mono">{fl.probe}</td>}
@@ -267,7 +269,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
                       </td>
                       <td className="mono" style={{ whiteSpace: 'nowrap' }}>
                         <div>{formatBytes(fl.total_bytes)}</div>
-                        <div className="text-muted" style={{ fontSize: 11 }}>
+                        <div className="text-3" style={{ fontSize: 11 }}>
                           ↑{formatNumber(fl.packets_c2s)} / ↓{formatNumber(fl.packets_s2c)} pkts
                         </div>
                       </td>
@@ -300,7 +302,7 @@ export const FlowsPage: React.FC<FlowsPageProps> = ({ manager, initialProtocol =
                         {fl.alert_count > 0 ? (
                           <span className="badge badge-critical">{fl.alert_count} 条告警</span>
                         ) : (
-                          <span className="text-muted">—</span>
+                          <span className="text-3">—</span>
                         )}
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>

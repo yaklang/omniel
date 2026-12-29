@@ -7,7 +7,7 @@ const ACTIONS: Record<string, string> = {
   login: '登录',
   login_failed: '登录失败',
   login_locked: '登录被锁定',
-  logout: '退出',
+  logout: '退出登录',
   query: '查询',
   pcap_download: 'PCAP 下载',
   file_download: '文件下载',
@@ -106,12 +106,12 @@ export const AuditPage: React.FC = () => {
               ) : (
                 events.map((ev, i) => (
                   <tr key={`${ev.ts_ns}-${i}`}>
-                    <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                    <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(ev.ts_ns).replace(' UTC', '')}
                     </td>
                     <td>
                       {ev.user || '—'}
-                      {ev.via && ev.via !== 'session' && <div className="text-muted mono">{ev.via}</div>}
+                      {ev.via && ev.via !== 'session' && <div className="text-3 mono">{ev.via}</div>}
                     </td>
                     <td className="mono">{ev.ip}</td>
                     <td className={ALERTING.has(ev.action) ? 'text-danger' : ''}>
@@ -119,7 +119,7 @@ export const AuditPage: React.FC = () => {
                     </td>
                     <td className="mono">{ev.target}</td>
                     <td className="mono audit-detail">{ev.detail}</td>
-                    <td className={`mono ${ev.status >= 400 ? 'text-warn' : 'text-dim'}`}>{ev.status}</td>
+                    <td className={`mono ${ev.status >= 400 ? 'text-warn' : 'text-2'}`}>{ev.status}</td>
                   </tr>
                 ))
               )}

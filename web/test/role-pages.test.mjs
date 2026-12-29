@@ -162,6 +162,42 @@ const open = async (role, path, overview = {}) => {
 };
 const row = (text) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(text));
 
+const enterText = (input, value) => act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new window.Event('input', { bubbles: true }));
+});
+const search = async (text) => {
+  const input = document.querySelector('.topbar-search input');
+  await enterText(input, text);
+  await act(async () => {
+    input.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+  });
+};
+const ipFilter = () => document.querySelector('input[placeholder^="IP 地址"]');
+
+test('topbar distinguishes a full IPv6 address from a Community ID v1', async () => {
+  await open('analyst', '/');
+  const ip = '2001:db8:1:2:3:4:5:6789';
+  await search(ip);
+  assert.equal(window.location.pathname, '/flows');
+  assert.equal(ipFilter().value, ip);
+  await search('1:abcdefghijklmnopqrstuvwxy+/=');
+  assert.equal(window.location.pathname, '/flows/detail');
+});
+
+test('repeating a topbar search reapplies the IP and reloads flows', async () => {
+  await open('analyst', '/');
+  await search(endpoints.src_ip);
+  for (const edit of [() => click(button('重置')), () => enterText(ipFilter(), endpoints.dst_ip), () => {}]) {
+    await edit();
+    const before = count('GET /api/v1/flows');
+    await search(endpoints.src_ip);
+    assert.equal(ipFilter().value, endpoints.src_ip);
+    assert.equal(count('GET /api/v1/flows'), before + 1);
+  }
+});
+
 // [page, element, the page it leads an analyst to]
 const LINKS = [
   ['/', 'recent alert', () => row('signature_a'), '/flows/detail'],
@@ -244,7 +280,7 @@ const openWithHealth = async (t, health) => {
 
 test('App: a degraded manager keeps its name and the probe page', async (t) => {
   await openWithHealth(t, degraded);
-  assert.equal(document.querySelector(PILL).textContent, '后端 manager (degraded)');
+  assert.equal(document.querySelector(PILL).title, '后端 manager (degraded)');
   assert.ok(button('探针管理'));
 });
 
@@ -255,7 +291,7 @@ for (const [name, health] of [
 ]) {
   test(`App: ${name} shows the backend as offline`, async (t) => {
     await openWithHealth(t, health);
-    assert.equal(document.querySelector(PILL).textContent, '后端 offline (degraded)');
+    assert.equal(document.querySelector(PILL).title, '后端 offline (degraded)');
     assert.equal(button('探针管理'), undefined);
   });
 }
@@ -264,10 +300,10 @@ test('App: the backend status follows later health checks', async (t) => {
   const check = await openWithHealth(t, () => Promise.reject(new TypeError('failed')));
   api[HEALTH] = degraded;
   await check();
-  assert.equal(document.querySelector(PILL).textContent, '后端 manager (degraded)');
+  assert.equal(document.querySelector(PILL).title, '后端 manager (degraded)');
   api[HEALTH] = { status: 'ok', backend: 'manager' };
   await check();
-  assert.equal(document.querySelector(PILL).textContent, '后端 manager (ok)');
+  assert.equal(document.querySelector(PILL).title, '后端 manager (ok)');
   assert.ok(button('探针管理'));
   assert.equal(count(HEALTH), 3);
 });
@@ -322,13 +358,13 @@ const openAssets = async (health) => {
 
 test('App: a backend with an asset inventory lists its assets', async () => {
   await openAssets(Response.json({ status: 'ok', backend: 'local', assets_enabled: true }));
-  assert.ok(button('资产清单'));
+  assert.ok(button('资产'));
   assert.ok(count(ASSETS) > 0);
 });
 
 test('App: without an asset inventory there is no entry and no request', async () => {
   await openAssets(Response.json({ status: 'ok', backend: 'local', assets_enabled: false }));
-  assert.ok(!button('资产清单'));
+  assert.ok(!button('资产'));
   assert.equal(count(ASSETS), 0);
   assert.match(document.querySelector('main').textContent, /资产采集未启用/);
 });
@@ -336,13 +372,13 @@ test('App: without an asset inventory there is no entry and no request', async (
 test('App: the assets entry waits for the backend', async () => {
   let reply;
   await openAssets(new Promise((r) => { reply = r; }));
-  assert.ok(!button('资产清单'));
+  assert.ok(!button('资产'));
   assert.equal(count(ASSETS), 0);
   await act(async () => {
     reply(Response.json({ status: 'ok', backend: 'local', assets_enabled: true }));
     await settle();
   });
-  assert.ok(button('资产清单'));
+  assert.ok(button('资产'));
   assert.ok(count(ASSETS) > 0);
 });
 
@@ -388,10 +424,11 @@ const openAsAdmin = async (path, extra) => {
   await render(App);
   assert.ok(button('审计日志'));
 };
+const account = () => document.querySelector('.account > button').getAttribute('aria-label');
 const assertAnalystMenu = () => {
-  assert.ok(button('user_a · 分析师'));
+  assert.equal(account(), '账户：user_a · 分析师');
   assert.ok(button('会话检索'));
-  for (const name of ['用户与权限', '审计日志', '探针管理']) assert.equal(button(name), undefined);
+  for (const name of ['用户管理', '审计日志', '探针管理']) assert.equal(button(name), undefined);
 };
 
 test('/users: role descriptions cover inventory, files and probe management', async () => {
@@ -422,7 +459,7 @@ test('/users: changing the own role updates the menu', async () => {
 
 // Each page requests its data through a different API helper.
 for (const [name, key] of [
-  ['用户与权限', USERS],
+  ['用户管理', USERS],
   ['探针管理', 'GET /api/v1/fleet/probes'],
   ['会话检索', 'GET /api/v1/flows'],
 ]) {
@@ -438,7 +475,34 @@ for (const [name, key] of [
 test('a refused request for the current user is not repeated', async () => {
   await openAsAdmin('/', {});
   api[ME] = forbidden;
-  await click(button('用户与权限'));
+  await click(button('用户管理'));
   assert.equal(count(ME), 2);
-  assert.ok(button('user_a · 管理员'));
+  assert.equal(account(), '账户：user_a · 管理员');
+});
+
+test('theme selection updates the document and stored preference', async () => {
+  await openAsAdmin('/', {});
+  await click(document.querySelector('.avatar'));
+  for (const [label, theme] of [['深色', 'dark'], ['浅色', 'light']]) {
+    await click(button(label));
+    assert.equal(document.documentElement.dataset.theme, theme);
+    assert.equal(window.localStorage.getItem('omniel-theme'), theme);
+  }
+  window.localStorage.clear();
+});
+
+test('password reset opens a masked form and discards input on cancel', async () => {
+  await openAsAdmin('/users', { [USERS]: [{ name: 'user_b', role: 'viewer', created_ns: 1, tokens: [] }] });
+  const dialog = document.querySelector('dialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event('close')); };
+  await click(button('重置密码'));
+  assert.ok(dialog.open);
+  assert.match(dialog.textContent, /user_b/);
+  const input = dialog.querySelector('input[type=password]');
+  assert.equal(input.minLength, 10);
+  input.value = 'discard';
+  await click(button('取消'));
+  assert.equal(input.value, '');
+  assert.ok(!sent.some((s) => s.startsWith('PATCH')));
 });

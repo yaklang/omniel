@@ -9,6 +9,7 @@ interface AlertsPageProps {
 }
 
 const SEVERITIES: Severity[] = ['high', 'medium', 'low'];
+const SOURCE_LABEL: Record<string, string> = { suricata: 'Suricata', rule: '内置规则', intel: '威胁情报' };
 
 export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
   const [severity, setSeverity] = useState('');
@@ -73,33 +74,27 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
     <>
       <div className="page-head">
         <div>
-          <h1 className="page-title">威胁告警列表</h1>
-          <p className="page-sub">
-            汇总 Suricata 检测、Omniel 元数据规则与威胁情报告警{onOpenFlow && '，点击任意告警直达会话协议字段树与原始 PCAP'}
-          </p>
+          <h1 className="page-title">告警</h1>
+          <p className="page-sub">检测规则与威胁情报在流量中的命中</p>
         </div>
       </div>
 
-      <div className="sev-strip">
-        {SEVERITIES.map((s) => (
-          <button
-            key={s}
-            type="button"
-            className={`sev-card ${severity === s ? 'active' : ''}`}
-            onClick={() => toggleSeverity(s)}
-          >
-            <div>
-              <span className={`badge badge-${s}`}>{severityLabel(s)}</span>
-              <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
-                {s.toUpperCase()}
-              </div>
-            </div>
-            <span className="sev-count mono">{data?.severity_counts?.[s] ?? 0}</span>
-          </button>
-        ))}
-      </div>
-
       <form className="filter-bar" onSubmit={handleSubmit}>
+        <div className="sev-strip">
+          {SEVERITIES.map((s) => (
+            <button
+              key={s}
+              type="button"
+              className={`sev-card ${severity === s ? 'active' : ''}`}
+              aria-pressed={severity === s}
+              onClick={() => toggleSeverity(s)}
+            >
+              <span className={`sev-dot sev-${s}`} />
+              {severityLabel(s)}
+              <span className="sev-count">{data?.severity_counts?.[s] ?? 0}</span>
+            </button>
+          ))}
+        </div>
         <select
           className="select"
           value={source}
@@ -108,20 +103,20 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
             setPage(1);
           }}
         >
-          <option value="">全部检测引擎</option>
+          <option value="">全部引擎</option>
           <option value="suricata">Suricata</option>
-          <option value="rule">Omniel 元数据规则</option>
+          <option value="rule">内置规则</option>
           <option value="intel">威胁情报</option>
         </select>
         <input
-          className="input input-md mono"
+          className="input input-sm"
           placeholder="IP 地址"
           value={ip}
           onChange={(e) => setIp(e.target.value)}
         />
         <input
           className="input input-lg"
-          placeholder="搜索签名、分类或 Community ID"
+          placeholder="搜索告警、分类或 Community ID"
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
@@ -153,17 +148,18 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
               <tr>
                 <th>时间 (UTC)</th>
                 <th>等级</th>
-                <th>告警签名 / SID</th>
-                <th>分类 / 引擎</th>
-                <th>源 → 目的</th>
-                {onOpenFlow && <th>操作</th>}
+                <th>告警</th>
+                <th>分类</th>
+                <th>来源地址</th>
+                <th>目的地址</th>
+                {onOpenFlow && <th />}
               </tr>
             </thead>
             <tbody>
               {!data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={onOpenFlow ? 6 : 5} className="empty-inline">
-                    {loading ? '正在加载告警…' : '暂无匹配告警'}
+                  <td colSpan={onOpenFlow ? 7 : 6} className="empty-inline">
+                    {loading ? '加载中' : '没有符合条件的告警'}
                   </td>
                 </tr>
               ) : (
@@ -173,7 +169,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                     className={onOpenFlow ? 'clickable' : ''}
                     onClick={() => onOpenFlow?.(al.community_id)}
                   >
-                    <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                    <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(al.ts_ns).replace(' UTC', '')}
                     </td>
                     <td>
@@ -183,27 +179,30 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                     </td>
                     <td>
                       <div style={{ fontWeight: 500 }}>{al.signature}</div>
-                      <div className="mono text-muted" style={{ fontSize: 11 }}>
+                      <div className="mono text-3" style={{ fontSize: 11 }}>
                         SID {al.signature_id} · {(al.app_proto || al.type).toUpperCase()}
                       </div>
                     </td>
                     <td>
                       <div>{al.category}</div>
-                      <div className="text-muted" style={{ fontSize: 11 }}>
-                        {al.source}
+                      <div className="text-3" style={{ fontSize: 11 }}>
+                        {SOURCE_LABEL[al.source] ?? al.source}
                       </div>
                     </td>
                     <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                      {al.src_ip}:{al.src_port} → {al.dst_ip}:{al.dst_port}
+                      {al.src_ip}:{al.src_port}
                       {al.forwarded_for && (
-                        <div className="text-muted" style={{ fontSize: 11 }}>
+                        <div className="text-3" style={{ fontSize: 11 }}>
                           转发自 {al.forwarded_for}
                         </div>
                       )}
                     </td>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                      {al.dst_ip}:{al.dst_port}
+                    </td>
                     {onOpenFlow && (
                       <td style={{ whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'flex', gap: 6 }}>
+                        <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
                           <button
                             type="button"
                             className="btn-ghost-xs"
@@ -234,8 +233,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
 
         <div className="pager">
           <span>
-            共 <strong className="mono">{data?.total ?? 0}</strong> 条告警 · 第{' '}
-            <strong className="mono">{page}</strong> / {totalPages} 页
+            共 <strong>{data?.total ?? 0}</strong> 条 · 第 {page} / {totalPages} 页
           </span>
           <div className="pager-controls">
             <button

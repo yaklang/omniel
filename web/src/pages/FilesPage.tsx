@@ -247,20 +247,20 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
                     className={f.sha256 ? 'clickable' : ''}
                     onClick={() => f.sha256 && setOpened({ sha256: f.sha256 })}
                   >
-                    <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                    <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(f.ts_ns, true).replace(' UTC', '')}
                     </td>
                     <td>
                       <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{fileName(f)}</div>
                       {f.host && (
-                        <div className="mono text-muted" style={{ fontSize: 11 }}>
+                        <div className="mono text-3" style={{ fontSize: 11 }}>
                           {f.host}
                         </div>
                       )}
                     </td>
                     <td>
                       <span className="badge badge-proto">{f.protocol}</span>{' '}
-                      <span className="text-muted">{DIRECTION_LABEL[f.direction] ?? f.direction}</span>
+                      <span className="text-3">{DIRECTION_LABEL[f.direction] ?? f.direction}</span>
                     </td>
                     <td className="mono" style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
                       {endpoint(f.src_ip, f.src_port)} → {endpoint(f.dst_ip, f.dst_port)}
@@ -276,7 +276,7 @@ export const FilesPage: React.FC<{ onOpenFlow: (cid: string) => void }> = ({ onO
                         </span>
                       )}
                     </td>
-                    <td className="mono text-dim" style={{ fontSize: 11 }} title={f.sha256}>
+                    <td className="mono text-2" style={{ fontSize: 11 }} title={f.sha256}>
                       {f.sha256 ? `${f.sha256.slice(0, 16)}…` : '—'}
                     </td>
                     <td>{STORAGE_LABEL[f.storage] ?? f.storage}</td>
@@ -388,12 +388,12 @@ const FileDetailView: React.FC<{
           <tbody>
             {d.sightings.map((s, i) => (
               <tr key={`${s.community_id}-${s.ts_ns}-${i}`}>
-                <td className="mono text-dim" style={{ whiteSpace: 'nowrap' }}>
+                <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                   {formatTimeNs(s.ts_ns, true).replace(' UTC', '')}
                 </td>
                 <td style={{ wordBreak: 'break-all' }}>
                   <div>{s.filename || '—'}</div>
-                  <div className="mono text-muted" style={{ fontSize: 11 }}>
+                  <div className="mono text-3" style={{ fontSize: 11 }}>
                     {s.host}
                     {s.uri}
                   </div>

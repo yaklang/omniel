@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { confirmDanger } from '../components/Confirm';
 import { authApi, ROLE_LABEL, useAuth, type ApiToken } from '../auth';
 import { formatTimeNs } from '../format';
 
@@ -55,8 +56,8 @@ export const AccountPage: React.FC = () => {
       });
   };
 
-  const revoke = (id: string) => {
-    if (!window.confirm('吊销后使用该 Token 的脚本将立即失效，确定？')) return;
+  const revoke = async (id: string) => {
+    if (!(await confirmDanger({ title: '吊销这个 Token？', body: '使用它的脚本会立即失效。', confirm: '吊销' }))) return;
     authApi.deleteToken(id).then(load, (e: Error) => setErr(e.message));
   };
 
@@ -97,7 +98,7 @@ export const AccountPage: React.FC = () => {
                 onChange={(e) => setNext(e.target.value)}
               />
             </label>
-            {pwMsg && <div className="text-dim">{pwMsg}</div>}
+            {pwMsg && <div className="text-2">{pwMsg}</div>}
             <button type="submit" className="btn btn-primary" disabled={!current || next.length < 10}>
               修改密码
             </button>
@@ -107,7 +108,7 @@ export const AccountPage: React.FC = () => {
         <section className="panel">
           <div className="panel-head">
             <h2 className="panel-title">API Token</h2>
-            <span className="text-muted">脚本用 Authorization: Bearer &lt;token&gt;，权限与本账户相同</span>
+            <span className="text-3">脚本用 Authorization: Bearer &lt;token&gt;，权限与本账户相同</span>
           </div>
           <form className="panel-body filter-bar" onSubmit={createToken}>
             <input
@@ -171,8 +172,8 @@ export const TokenTable: React.FC<{ tokens: ApiToken[]; onRevoke: (id: string) =
             <tr key={t.id}>
               <td>{t.name}</td>
               <td className="mono">{t.id}</td>
-              <td className="mono text-dim">{formatTimeNs(t.created_ns).replace(' UTC', '')}</td>
-              <td className="mono text-dim">
+              <td className="mono text-2">{formatTimeNs(t.created_ns).replace(' UTC', '')}</td>
+              <td className="mono text-2">
                 {t.expires_ns ? formatTimeNs(t.expires_ns).replace(' UTC', '') : '永不'}
               </td>
               <td>
