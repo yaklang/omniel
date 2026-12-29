@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -20,6 +21,9 @@ import (
 type Vault struct {
 	dir      string
 	maxBytes int64
+
+	// writeTempFn overrides temporary file creation in tests.
+	writeTempFn func(hash string, content []byte) (string, error)
 
 	mu    sync.Mutex
 	used  int64
@@ -90,30 +94,76 @@ func (v *Vault) add(hash string, size int64) {
 	v.used += size
 }
 
-// evict deletes the oldest files until size more bytes fit. Files it cannot
-// delete stay stored; it fails when they leave too little room. It runs
+// evictBytes deletes the oldest files until at least need bytes are freed or
+// every stored file has been tried. Files it cannot delete stay stored. It runs
 // under mu, or before the vault is shared.
-func (v *Vault) evict(size int64) error {
+func (v *Vault) evictBytes(need int64) (removed int, failed error) {
+	if need <= 0 {
+		return 0, nil
+	}
 	kept := v.order[:0]
-	var failed error
+	var freed int64
 	tried := 0
-	for ; v.used+size > v.maxBytes && tried < len(v.order); tried++ {
+	for ; freed < need && tried < len(v.order); tried++ {
 		hash := v.order[tried]
 		if err := os.Remove(v.path(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			kept, failed = append(kept, hash), err
 			continue
 		}
-		v.used -= v.sizes[hash]
+		sz := v.sizes[hash]
+		v.used -= sz
+		freed += sz
+		removed++
 		delete(v.sizes, hash)
 	}
 	// Move the kept files up to the untried ones, without copying those.
 	tried -= len(kept)
 	copy(v.order[tried:], kept)
 	v.order = v.order[tried:]
+	return removed, failed
+}
+
+// evict deletes the oldest files until size more bytes fit. Files it cannot
+// delete stay stored; it fails when they leave too little room. It runs
+// under mu, or before the vault is shared.
+func (v *Vault) evict(size int64) error {
+	need := v.used + size - v.maxBytes
+	if need <= 0 {
+		return nil
+	}
+	_, failed := v.evictBytes(need)
 	if v.used+size > v.maxBytes {
 		return fmt.Errorf("files: no room in the vault: %w", failed)
 	}
 	return nil
+}
+
+func (v *Vault) writeTemp(hash string, content []byte) (string, error) {
+	if v.writeTempFn != nil {
+		return v.writeTempFn(hash, content)
+	}
+	sub := v.subdir(hash)
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(sub, ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
+	_, err = tmp.Write(content)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
+func isNoSpace(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
 // Put stores content as hash, which must be its SHA-256. It reports false
@@ -122,36 +172,38 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	if !validSHA256(hash) {
 		return false, fmt.Errorf("files: invalid SHA-256 %q", hash)
 	}
-	if int64(len(content)) > v.maxBytes {
+	size := int64(len(content))
+	if size > v.maxBytes {
 		return false, fmt.Errorf("files: %d bytes exceed the vault size", len(content))
 	}
 	if v.Has(hash) {
 		return false, nil
 	}
-	if err := os.MkdirAll(v.subdir(hash), 0o700); err != nil {
-		return false, err
+	tmpPath, err := v.writeTemp(hash, content)
+	for isNoSpace(err) {
+		v.mu.Lock()
+		need := max(v.used+size-v.maxBytes, max(size, 1))
+		removed, _ := v.evictBytes(need)
+		v.mu.Unlock()
+		if removed == 0 {
+			break
+		}
+		tmpPath, err = v.writeTemp(hash, content)
 	}
-	tmp, err := os.CreateTemp(v.subdir(hash), ".tmp-*")
 	if err != nil {
 		return false, err
-	}
-	_, err = tmp.Write(content)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if err == nil {
-		err = v.evict(int64(len(content)))
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), v.path(hash))
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
+	if err := os.Rename(tmpPath, v.path(hash)); err != nil {
+		os.Remove(tmpPath)
 		return false, err
 	}
-	v.add(hash, int64(len(content)))
+	if err := v.evict(size); err != nil {
+		os.Remove(v.path(hash))
+		return false, err
+	}
+	v.add(hash, size)
 	return true, nil
 }
 

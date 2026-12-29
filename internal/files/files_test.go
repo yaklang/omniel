@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -656,6 +658,137 @@ func TestVaultUndeletableTemporaryFile(t *testing.T) {
 	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(sha) {
 		t.Fatalf("reopened: %d files, %d bytes", n, used)
 	}
+}
+
+// A failed rename does not evict existing files or leave temporary files behind.
+func TestVaultPutRenameFailurePreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	v, err := OpenVault(dir, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := bytes.Repeat([]byte("a"), 10), bytes.Repeat([]byte("b"), 10), bytes.Repeat([]byte("c"), 10)
+	_, shaA := hashes(a)
+	_, shaB := hashes(b)
+	_, shaC := hashes(c)
+	if _, err := v.Put(shaA, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Put(shaB, b); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory at the target path makes Rename fail for any user.
+	if err := os.MkdirAll(filepath.Join(v.path(shaC), "block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := v.Put(shaC, c); err == nil || ok {
+		t.Fatalf("Put succeeded despite blocked target: ok=%v err=%v", ok, err)
+	}
+	if n, used := v.Usage(); n != 2 || used != 20 || !v.Has(shaA) || !v.Has(shaB) || v.Has(shaC) {
+		t.Fatalf("after failed rename: %d files, %d bytes, hasA=%v hasB=%v hasC=%v", n, used, v.Has(shaA), v.Has(shaB), v.Has(shaC))
+	}
+	f, err := v.Open(shaA)
+	if err != nil {
+		t.Fatalf("existing oldest file missing after failed rename: %v", err)
+	}
+	f.Close()
+	entries, err := os.ReadDir(v.subdir(shaC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("leftover temporary file %s", e.Name())
+		}
+	}
+}
+
+// Temporary write failures due to ENOSPC or EDQUOT evict the oldest files and retry.
+func TestVaultPutEvictsOnNoSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"enospc", syscall.ENOSPC},
+		{"edquot", syscall.EDQUOT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := OpenVault(t.TempDir(), 25)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b, c := bytes.Repeat([]byte("a"), 10), bytes.Repeat([]byte("b"), 10), bytes.Repeat([]byte("c"), 10)
+			_, shaA := hashes(a)
+			_, shaB := hashes(b)
+			_, shaC := hashes(c)
+			if _, err := v.Put(shaA, a); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := v.Put(shaB, b); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate a disk that has room for 20 bytes total: writing c fails
+			// until at least 10 bytes are evicted.
+			attempts := 0
+			v.writeTempFn = func(hash string, content []byte) (string, error) {
+				attempts++
+				_, used := v.Usage()
+				if used+int64(len(content)) > 20 {
+					return "", &os.PathError{Op: "write", Path: hash, Err: tc.err}
+				}
+				v.writeTempFn = nil
+				return v.writeTemp(hash, content)
+			}
+
+			ok, err := v.Put(shaC, c)
+			if err != nil || !ok {
+				t.Fatalf("Put after eviction: ok=%v err=%v", ok, err)
+			}
+			if attempts != 2 {
+				t.Fatalf("write attempts = %d, want 2", attempts)
+			}
+			if n, used := v.Usage(); n != 2 || used != 20 || v.Has(shaA) || !v.Has(shaB) || !v.Has(shaC) {
+				t.Fatalf("state: %d files, %d bytes, hasA=%v hasB=%v hasC=%v", n, used, v.Has(shaA), v.Has(shaB), v.Has(shaC))
+			}
+			if _, err := os.Stat(v.path(shaA)); !os.IsNotExist(err) {
+				t.Fatalf("evicted file still on disk: %v", err)
+			}
+			f, err := v.Open(shaC)
+			if err != nil {
+				t.Fatalf("stored file unreadable: %v", err)
+			}
+			f.Close()
+		})
+	}
+
+	t.Run("stops when nothing left to evict", func(t *testing.T) {
+		v, err := OpenVault(t.TempDir(), 25)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := bytes.Repeat([]byte("a"), 10), bytes.Repeat([]byte("b"), 10)
+		_, shaA := hashes(a)
+		_, shaB := hashes(b)
+		if _, err := v.Put(shaA, a); err != nil {
+			t.Fatal(err)
+		}
+		attempts := 0
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			attempts++
+			return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+		}
+		ok, err := v.Put(shaB, b)
+		if !errors.Is(err, syscall.ENOSPC) || ok {
+			t.Fatalf("got ok=%v err=%v, want ENOSPC", ok, err)
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts)
+		}
+		if n, used := v.Usage(); n != 0 || used != 0 {
+			t.Fatalf("state: %d files, %d bytes", n, used)
+		}
+	})
 }
 
 func TestDownload(t *testing.T) {
