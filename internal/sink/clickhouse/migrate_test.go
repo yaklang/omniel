@@ -313,6 +313,39 @@ func (c hookConn) Exec(ctx context.Context, stmt string, args ...any) error {
 	return c.Conn.Exec(ctx, stmt, args...)
 }
 
+func TestMigrateRemoveTTLConcurrently(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	conn, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer conn.Close()
+	other, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer other.Close()
+	const db = "omniel_test_remove_ttl"
+	must(t, conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	defer conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+	must(t, migrate(ctx, conn, db, 7, false))
+
+	// Let the other instance finish after this one has read the old TTL.
+	removed := false
+	hooked := hookConn{conn, func(stmt string) {
+		if !removed && strings.HasSuffix(stmt, " REMOVE TTL") {
+			must(t, migrate(ctx, other, db, 0, false))
+			removed = true
+		}
+	}}
+	must(t, migrate(ctx, hooked, db, 0, false))
+	if !removed {
+		t.Fatal("expected concurrent TTL removal")
+	}
+	for table, engine := range engines(t, conn, db) {
+		if strings.Contains(engine, " TTL ") {
+			t.Errorf("%s still has a TTL: %s", table, engine)
+		}
+	}
+}
+
 // A start without pending migrations that finds an expired lock leaves the
 // lock alone that another instance replaces it with in the meantime.
 func TestMigrateKeepsLockTakenOverWithoutPending(t *testing.T) {
