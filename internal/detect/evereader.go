@@ -55,19 +55,43 @@ const eveHeadSize = 256
 // maxEveIDLine caps the first-line bytes hashed by eveID.
 const maxEveIDLine = 64 << 10
 
-// evePosition is a read position. Head holds the first bytes read from the
-// file, up to eveHeadSize, and tells when the file was rewritten in place.
-// ModTime is when the file was last written, as of the last read; files rotated
-// at that time or later follow it, except those in Done, which were read before.
-// End is set while the alerts from Offset to End are being stored under Token.
-type evePosition struct {
+const eveCheckpointVersion = 1
+
+type eveSkipped struct {
 	Inode   uint64    `json:"inode"`
-	Offset  int64     `json:"offset"`
-	Head    []byte    `json:"head,omitempty"`
-	ModTime time.Time `json:"mod_time,omitzero"`
-	Done    []string  `json:"done,omitempty"` // eveID of each file
-	End     int64     `json:"end,omitempty"`
-	Token   string    `json:"token,omitempty"`
+	ModTime time.Time `json:"mod_time"`
+	Size    int64     `json:"size"`
+}
+
+func skippedOf(fi fs.FileInfo) eveSkipped {
+	return eveSkipped{Inode: inode(fi), ModTime: fi.ModTime(), Size: fi.Size()}
+}
+
+// evePosition is a read position. Head holds the first bytes read from the
+// file, up to eveHeadSize, and HeadID holds the full first-line eveID; together
+// they tell when the file was rewritten in place. ModTime is when the file was
+// last written, as of the last read; files rotated at that time or later follow
+// it, except those in Done, which were read before, and pre-existing unreadable
+// archives recorded in Skipped on first start. End is set while the alerts from
+// Offset to End are being stored under Token.
+type evePosition struct {
+	Version int          `json:"version,omitempty"`
+	Inode   uint64       `json:"inode"`
+	Offset  int64        `json:"offset"`
+	Head    []byte       `json:"head,omitempty"`
+	HeadID  string       `json:"head_id,omitempty"`
+	ModTime time.Time    `json:"mod_time,omitzero"`
+	Done    []string     `json:"done,omitempty"`    // eveID of each file
+	Skipped []eveSkipped `json:"skipped,omitempty"` // unreadable archives skipped on first start
+	End     int64        `json:"end,omitempty"`
+	Token   string       `json:"token,omitempty"`
+}
+
+func (p evePosition) isSkipped(fi fs.FileInfo) bool {
+	ino, mod, sz := inode(fi), fi.ModTime(), fi.Size()
+	return slices.ContainsFunc(p.Skipped, func(s eveSkipped) bool {
+		return s.Inode == ino && s.Size == sz && s.ModTime.Equal(mod)
+	})
 }
 
 type eveTail struct {
@@ -76,13 +100,12 @@ type eveTail struct {
 	pos   evePosition
 	saved []byte // checkpoint content
 
-	ignored []fs.FileInfo // unreadable archives skipped on first start
-	unsaved bool          // the last checkpoint write failed
+	unsaved bool // the last checkpoint write failed
 }
 
 // CaughtUp returns a time before which everything written to the log has been
 // delivered: about now, unless the reader is behind. It is zero until the
-// reader has caught up once. A log that cannot be read does not count.
+// reader has caught up once. Errors leave the last confirmed time unchanged.
 func (r *EveReader) CaughtUp() time.Time {
 	if ns := r.caughtUp.Load(); ns != 0 {
 		return time.Unix(0, ns)
@@ -100,11 +123,7 @@ func (r *EveReader) poll() time.Duration {
 // Run reads until ctx is done or the sink fails. A malformed line is skipped.
 // A BatchSink that fails is retried instead.
 func (r *EveReader) Run(ctx context.Context) error {
-	err := r.run(ctx)
-	if ctx.Err() == nil {
-		r.caughtUp.Store(time.Now().UnixNano())
-	}
-	return err
+	return r.run(ctx)
 }
 
 func (r *EveReader) run(ctx context.Context) error {
@@ -150,7 +169,89 @@ func (r *EveReader) resume(t *eveTail) error {
 		// Checkpoint written before ModTime existed.
 		t.pos.ModTime = fi.ModTime()
 	}
+	if t.pos.Version < eveCheckpointVersion {
+		if err := r.migrateCheckpoint(t); err != nil {
+			return err
+		}
+	}
 	return r.locate(t)
+}
+
+// migrateCheckpoint upgrades a version-0 checkpoint whose Done list used
+// 256-byte first-line hashes to full-line eveIDs for equal-mtime rotated files.
+func (r *EveReader) migrateCheckpoint(t *eveTail) error {
+	if len(t.pos.Done) == 0 {
+		t.pos.Version = eveCheckpointVersion
+		return nil
+	}
+	want := make(map[string]int, len(t.pos.Done))
+	for _, id := range t.pos.Done {
+		want[id]++
+	}
+	paths, err := r.matchingPaths()
+	if err != nil {
+		return err
+	}
+	var skip []fs.FileInfo
+	for _, p := range []string{r.Checkpoint, r.Checkpoint + ".tmp"} {
+		if fi, err := os.Stat(p); err == nil {
+			skip = append(skip, fi)
+		}
+	}
+	cleanPath := filepath.Clean(r.Path)
+	migrated := make([]string, 0, len(t.pos.Done))
+	for _, p := range paths {
+		if p == cleanPath {
+			continue
+		}
+		fi, err := os.Stat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || !fi.ModTime().Equal(t.pos.ModTime) {
+			continue
+		}
+		if inode(fi) == t.pos.Inode || t.pos.isSkipped(fi) {
+			continue
+		}
+		if slices.ContainsFunc(skip, func(s fs.FileInfo) bool { return os.SameFile(fi, s) }) {
+			continue
+		}
+		f, err := os.Open(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !isEve(f) {
+			f.Close()
+			continue
+		}
+		legacy := eveIDLegacy(f)
+		full := eveID(f)
+		f.Close()
+		if want[legacy] > 0 {
+			if !slices.Contains(migrated, full) {
+				migrated = append(migrated, full)
+				want[legacy]--
+			}
+		}
+	}
+	for _, id := range t.pos.Done {
+		if want[id] > 0 {
+			if !slices.Contains(migrated, id) {
+				migrated = append(migrated, id)
+			}
+			want[id]--
+		}
+	}
+	t.pos.Done = migrated
+	t.pos.Version = eveCheckpointVersion
+	return nil
 }
 
 // locate opens the file that holds the position: its own or, after
@@ -179,6 +280,9 @@ func (r *EveReader) locate(t *eveTail) error {
 		if !fi.Mode().IsRegular() {
 			continue
 		}
+		if inode(fi) != t.pos.Inode && t.pos.isSkipped(fi) {
+			continue
+		}
 		f, err := os.Open(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -201,7 +305,7 @@ func (r *EveReader) locate(t *eveTail) error {
 		case inode(fi) == t.pos.Inode && fi.Size() >= t.pos.Offset:
 			found.Close()
 			t.open(f, t.pos)
-			return nil
+			return r.save(t)
 		// The most complete copy. It can miss lines read before the truncation.
 		case inode(fi) != t.pos.Inode && len(t.pos.Head) > 0 && fi.Size() > size:
 			f, found = found, f
@@ -230,11 +334,13 @@ func (r *EveReader) reopen(t *eveTail) error {
 	t.close()
 	pos := t.pos
 	// A copy that locate did not take has nothing left to read.
-	if len(pos.Head) > 0 && (len(pos.Head) < eveHeadSize || bytes.Contains(pos.Head, []byte("\n"))) {
+	if pos.HeadID != "" {
+		pos.Done = append(slices.Clone(pos.Done), pos.HeadID)
+	} else if len(pos.Head) > 0 && (len(pos.Head) < eveHeadSize || bytes.Contains(pos.Head, []byte("\n"))) {
 		pos.Done = append(slices.Clone(pos.Done), eveID(bytes.NewReader(pos.Head)))
 	}
 	skipRotated := t.pos.ModTime.IsZero()
-	plan, err := r.planNewer(nil, pos, skipRotated, nil)
+	plan, err := r.planNewer(nil, pos, skipRotated)
 	if err != nil || plan.current.File == nil {
 		return err
 	}
@@ -247,11 +353,10 @@ func (r *EveReader) reopen(t *eveTail) error {
 			}
 			return err
 		}
-		t.start(next, plan.done)
+		t.start(next, plan.done, plan.skipped)
 		return r.save(t)
 	}
-	t.start(plan.current, plan.done)
-	t.ignored = plan.ignored
+	t.start(plan.current, plan.done, plan.skipped)
 	return r.save(t)
 }
 
@@ -259,7 +364,7 @@ func (r *EveReader) reopen(t *eveTail) error {
 // rotated since it was opened, if any. Copy-truncate rotation leaves no other
 // trace in that case.
 func (r *EveReader) unread(t *eveTail) (bool, error) {
-	plan, err := r.planNewer(nil, t.pos, false, t.ignored)
+	plan, err := r.planNewer(nil, t.pos, false)
 	if err != nil {
 		return false, err
 	}
@@ -278,7 +383,7 @@ func (r *EveReader) unread(t *eveTail) (bool, error) {
 		return false, err
 	}
 	t.close()
-	t.start(next, t.pos.Done)
+	t.start(next, t.pos.Done, plan.skipped)
 	return true, nil
 }
 
@@ -340,6 +445,9 @@ func (r *EveReader) drain(ctx context.Context, t *eveTail) error {
 			}
 		}
 		// Head may already cover a line that is read again.
+		if end == 0 && t.pos.HeadID == "" {
+			t.pos.HeadID = eveID(bytes.NewReader(line))
+		}
 		if n := int64(len(t.pos.Head)) - end; n >= 0 && n < int64(len(line)) && len(t.pos.Head) < eveHeadSize {
 			t.pos.Head = append(t.pos.Head, line[n:min(eveHeadSize-end, int64(len(line)))]...)
 		}
@@ -431,7 +539,7 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	}
 	pos := t.pos
 	pos.ModTime = cur.ModTime()
-	plan, err := r.planNewer(cur, pos, false, nil)
+	plan, err := r.planNewer(cur, pos, false)
 	if err != nil || plan.current.File == nil {
 		return false, err
 	}
@@ -467,7 +575,7 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 			done = append(done, eveID(t.f))
 		}
 		t.close()
-		t.start(next, done)
+		t.start(next, done, plan.skipped)
 		switched = true
 	}
 	if err := finishCur(); err != nil {
@@ -478,7 +586,7 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 		done = append(done, eveID(t.f))
 	}
 	t.close()
-	t.start(plan.current, done)
+	t.start(plan.current, done, plan.skipped)
 	return true, r.save(t)
 }
 
@@ -496,7 +604,7 @@ type evePlan struct {
 	rotated []eveCandidate // oldest first, opened one at a time by the caller
 	current eveFile
 	done    []string
-	ignored []fs.FileInfo // unreadable archives skipped on first start
+	skipped []eveSkipped // unreadable archives skipped on first start
 }
 
 var errCandidateGone = errors.New("rotated eve file disappeared or changed")
@@ -550,7 +658,7 @@ func (r *EveReader) matchingPaths() ([]string, error) {
 // skipRotated is true (first start without a checkpoint), archives older than
 // eve.json are skipped without opening and unreadable pre-existing archives do
 // not block startup.
-func (r *EveReader) planNewer(cur fs.FileInfo, pos evePosition, skipRotated bool, ignored []fs.FileInfo) (evePlan, error) {
+func (r *EveReader) planNewer(cur fs.FileInfo, pos evePosition, skipRotated bool) (evePlan, error) {
 	// Open eve.json before looking for rotated files, so that one rotated
 	// in between is not missed.
 	f, err := os.Open(r.Path)
@@ -572,7 +680,7 @@ func (r *EveReader) planNewer(cur fs.FileInfo, pos evePosition, skipRotated bool
 	if skipRotated || last.ModTime().Before(since) {
 		since = last.ModTime()
 	}
-	skip := append([]fs.FileInfo{cur, last}, ignored...)
+	skip := []fs.FileInfo{cur, last}
 	// The checkpoint is JSON too and may be named like a rotated file.
 	for _, p := range []string{r.Checkpoint, r.Checkpoint + ".tmp"} {
 		if fi, err := os.Stat(p); err == nil {
@@ -589,6 +697,7 @@ func (r *EveReader) planNewer(cur fs.FileInfo, pos evePosition, skipRotated bool
 		info fs.FileInfo
 	}
 	var candidates []candidate
+	plan := evePlan{current: eveFile{f, last}}
 	cleanPath := filepath.Clean(r.Path)
 	for _, p := range paths {
 		if p == cleanPath {
@@ -608,12 +717,15 @@ func (r *EveReader) planNewer(cur fs.FileInfo, pos evePosition, skipRotated bool
 		if slices.ContainsFunc(skip, func(s fs.FileInfo) bool { return os.SameFile(fi, s) }) {
 			continue
 		}
+		if pos.isSkipped(fi) {
+			plan.skipped = append(plan.skipped, skippedOf(fi))
+			continue
+		}
 		candidates = append(candidates, candidate{p, fi})
 	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int {
 		return a.info.ModTime().Compare(b.info.ModTime())
 	})
-	plan := evePlan{current: eveFile{f, last}}
 	for _, c := range candidates {
 		old, err := os.Open(c.path)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -621,7 +733,7 @@ func (r *EveReader) planNewer(cur fs.FileInfo, pos evePosition, skipRotated bool
 		}
 		if err != nil {
 			if skipRotated && errors.Is(err, fs.ErrPermission) {
-				plan.ignored = append(plan.ignored, c.info)
+				plan.skipped = append(plan.skipped, skippedOf(c.info))
 				continue
 			}
 			f.Close()
@@ -685,6 +797,17 @@ func eveID(f io.ReaderAt) string {
 	return fmt.Sprintf("%016x", h.Sum64())
 }
 
+// eveIDLegacy computes the pre-version-1 first-line hash truncated to
+// eveHeadSize bytes, used only when migrating legacy checkpoints.
+func eveIDLegacy(f io.ReaderAt) string {
+	var head [eveHeadSize]byte
+	n, _ := f.ReadAt(head[:], 0)
+	line, _, _ := bytes.Cut(head[:n], []byte("\n"))
+	h := fnv.New64a()
+	h.Write(line)
+	return fmt.Sprintf("%016x", h.Sum64())
+}
+
 func (r *EveReader) save(t *eveTail) error {
 	if r.Checkpoint == "" {
 		return nil
@@ -712,11 +835,18 @@ func (r *EveReader) save(t *eveTail) error {
 }
 
 // start opens f at its beginning.
-func (t *eveTail) start(f eveFile, done []string) {
-	t.open(f.File, evePosition{Inode: inode(f.info), ModTime: f.info.ModTime(), Done: slices.Clone(done)})
+func (t *eveTail) start(f eveFile, done []string, skipped []eveSkipped) {
+	t.open(f.File, evePosition{
+		Version: eveCheckpointVersion,
+		Inode:   inode(f.info),
+		ModTime: f.info.ModTime(),
+		Done:    slices.Clone(done),
+		Skipped: slices.Clone(skipped),
+	})
 }
 
 func (t *eveTail) open(f *os.File, pos evePosition) {
+	pos.Version = eveCheckpointVersion
 	if len(pos.Head) == 0 && pos.Offset > 0 {
 		// Checkpoint written before Head existed.
 		pos.Head = make([]byte, min(pos.Offset, eveHeadSize))
@@ -725,13 +855,16 @@ func (t *eveTail) open(f *os.File, pos evePosition) {
 	}
 	fi, err := f.Stat()
 	if err == nil && fi.Size() < pos.Offset {
-		pos = evePosition{Inode: pos.Inode}
+		pos = evePosition{Version: eveCheckpointVersion, Inode: pos.Inode, Skipped: slices.Clone(pos.Skipped)}
 	}
 	if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
-		pos = evePosition{Inode: pos.Inode}
+		pos = evePosition{Version: eveCheckpointVersion, Inode: pos.Inode, Skipped: slices.Clone(pos.Skipped)}
 	}
 	if err == nil && pos.ModTime.IsZero() {
 		pos.ModTime = fi.ModTime()
+	}
+	if pos.HeadID == "" && (pos.Offset > 0 || pos.End > 0) {
+		pos.HeadID = eveID(f)
 	}
 	t.f, t.pos = f, pos
 	if t.br == nil {
@@ -752,7 +885,13 @@ func (p evePosition) in(f *os.File) bool {
 func (p evePosition) startsIn(f *os.File) bool {
 	head := make([]byte, len(p.Head))
 	n, _ := f.ReadAt(head, 0)
-	return bytes.Equal(head[:n], p.Head)
+	if !bytes.Equal(head[:n], p.Head) {
+		return false
+	}
+	if p.HeadID != "" {
+		return eveID(f) == p.HeadID
+	}
+	return true
 }
 
 func (t *eveTail) close() {
@@ -760,7 +899,6 @@ func (t *eveTail) close() {
 		t.f.Close()
 		t.f = nil
 	}
-	t.ignored = nil
 }
 
 func inode(fi fs.FileInfo) uint64 {
