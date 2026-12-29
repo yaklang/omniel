@@ -3,11 +3,14 @@ package capture
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,10 +165,10 @@ func (c *frameCollector) count() int {
 	return n
 }
 
-func withVLAN(raw []byte, vid uint16) []byte {
+func withVLANTCI(raw []byte, tci uint16) []byte {
 	out := make([]byte, 0, len(raw)+4)
 	out = append(out, raw[:12]...)
-	out = append(out, 0x81, 0x00, byte(vid>>8), byte(vid))
+	out = append(out, 0x81, 0x00, byte(tci>>8), byte(tci))
 	out = append(out, raw[12:]...)
 	return out
 }
@@ -177,138 +180,260 @@ func frameVLAN(raw []byte) (uint16, bool) {
 	return binary.BigEndian.Uint16(raw[14:16]) & 0x0fff, true
 }
 
-// VLAN filters must match tags offloaded out of the Ethernet header by the NIC.
-func TestBPFVLANOffload(t *testing.T) {
+var testVethSeq atomic.Uint32
+
+// newTestVeth creates a fresh veth pair with unique names without deleting any
+// pre-existing interface, and removes it only if creation succeeded.
+func newTestVeth(t *testing.T) (tx, rx string) {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root for veth and AF_PACKET")
 	}
-	tx, rx := "om10a", "om10b"
-	exec.Command("ip", "link", "del", tx).Run()
-	if out, err := exec.Command("ip", "link", "add", tx, "type", "veth", "peer", "name", rx).CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, out)
+	pid := os.Getpid() & 0xffff
+	for attempt := 0; attempt < 32; attempt++ {
+		seq := testVethSeq.Add(1) & 0xff
+		tx = fmt.Sprintf("om%04x%02xa", pid, seq)
+		rx = fmt.Sprintf("om%04x%02xb", pid, seq)
+		if _, err := net.InterfaceByName(tx); err == nil {
+			continue
+		}
+		if _, err := net.InterfaceByName(rx); err == nil {
+			continue
+		}
+		out, err := exec.Command("ip", "link", "add", tx, "type", "veth", "peer", "name", rx).CombinedOutput()
+		if err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Fatalf("ip link add %s/%s: %v %s", tx, rx, err, out)
+		}
+		t.Cleanup(func() { exec.Command("ip", "link", "del", tx).Run() })
+		for _, n := range []string{tx, rx} {
+			os.WriteFile("/proc/sys/net/ipv6/conf/"+n+"/disable_ipv6", []byte("1"), 0)
+			if out, err := exec.Command("ip", "link", "set", n, "up").CombinedOutput(); err != nil {
+				t.Fatalf("ip link set %s up: %v %s", n, err, out)
+			}
+		}
+		return tx, rx
 	}
-	t.Cleanup(func() { exec.Command("ip", "link", "del", tx).Run() })
-	for _, n := range []string{tx, rx} {
-		os.WriteFile("/proc/sys/net/ipv6/conf/"+n+"/disable_ipv6", []byte("1"), 0)
-		exec.Command("ip", "link", "set", n, "up").Run()
-	}
+	t.Fatal("could not allocate unique veth names")
+	return "", ""
+}
 
-	col := &frameCollector{}
-	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28610, BPF: "vlan 10", Options: Options{Packets: col}})
+// VLAN filters must match both offloaded tags (RX) and inline tags (TX),
+// masking PCP and DEI bits and preserving subsequent protocol offsets.
+func TestBPFVLANOffload(t *testing.T) {
+	tx, rx := newTestVeth(t)
+
+	for _, side := range []struct {
+		name      string
+		iface     string
+		offloaded bool
+		fanoutID  uint16
+	}{
+		{name: "rx_offloaded", iface: rx, offloaded: true, fanoutID: 28610},
+		{name: "tx_inline", iface: tx, offloaded: false, fanoutID: 28611},
+	} {
+		t.Run(side.name, func(t *testing.T) {
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: side.iface, Cores: 1, FanoutID: side.fanoutID, BPF: "vlan 10", Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+
+			send := rawSender(t, tx)
+			untagged53 := udpFrame(t, "10.10.0.1", "10.10.0.53", 40001, 53, []byte("a"))
+			vlan10Plain53 := withVLANTCI(udpFrame(t, "10.10.0.2", "10.10.0.53", 40002, 53, []byte("b")), 10)
+			vlan10PCP53 := withVLANTCI(udpFrame(t, "10.10.0.3", "10.10.0.53", 40003, 53, []byte("c")), 5<<13|10)
+			vlan10DEI54 := withVLANTCI(udpFrame(t, "10.10.0.4", "10.10.0.54", 40004, 54, []byte("d")), 1<<12|10)
+			vlan20PCPDEI53 := withVLANTCI(udpFrame(t, "10.10.0.5", "10.10.0.53", 40005, 53, []byte("e")), 3<<13|1<<12|20)
+
+			sendBatch := func() {
+				send(untagged53)
+				send(vlan10Plain53)
+				send(vlan10PCP53)
+				send(vlan10DEI54)
+				send(vlan20PCPDEI53)
+			}
+			expect := func(expr string, wantCount int, check func([][]byte)) {
+				t.Helper()
+				col.reset()
+				sendBatch()
+				for deadline := time.Now().Add(2 * time.Second); col.count() < wantCount && time.Now().Before(deadline); {
+					time.Sleep(10 * time.Millisecond)
+				}
+				time.Sleep(50 * time.Millisecond)
+				got := col.reset()
+				if len(got) != wantCount {
+					t.Fatalf("bpf %q: captured %d frames, want %d", expr, len(got), wantCount)
+				}
+				if check != nil {
+					check(got)
+				}
+			}
+
+			expect("vlan 10", 3, func(frames [][]byte) {
+				seenTCI := map[uint16]bool{}
+				for i, f := range frames {
+					vid, ok := frameVLAN(f)
+					if !ok || vid != 10 {
+						t.Fatalf("vlan 10 frame %d: vlan=(%d, %v), want (10, true)", i, vid, ok)
+					}
+					seenTCI[binary.BigEndian.Uint16(f[14:16])] = true
+				}
+				for _, want := range []uint16{10, 5<<13 | 10, 1<<12 | 10} {
+					if !seenTCI[want] {
+						t.Fatalf("vlan 10 missing TCI 0x%04x, got %v", want, seenTCI)
+					}
+				}
+			})
+
+			if err := e.SetBPF("not vlan 10"); err != nil {
+				t.Fatal(err)
+			}
+			expect("not vlan 10", 2, func(frames [][]byte) {
+				var sawUntagged, saw20 bool
+				for _, f := range frames {
+					vid, ok := frameVLAN(f)
+					switch {
+					case !ok:
+						sawUntagged = true
+					case vid == 20:
+						saw20 = true
+					default:
+						t.Fatalf("not vlan 10 accepted unexpected VLAN %d", vid)
+					}
+				}
+				if !sawUntagged || !saw20 {
+					t.Fatalf("not vlan 10: sawUntagged=%v saw20=%v", sawUntagged, saw20)
+				}
+			})
+
+			if err := e.SetBPF("vlan 10 and udp port 53"); err != nil {
+				t.Fatal(err)
+			}
+			expect("vlan 10 and udp port 53", 2, func(frames [][]byte) {
+				for i, f := range frames {
+					vid, ok := frameVLAN(f)
+					if !ok || vid != 10 {
+						t.Fatalf("vlan 10 and udp port 53 frame %d: vlan=(%d, %v), want (10, true)", i, vid, ok)
+					}
+				}
+			})
+
+			if err := e.SetBPF("not vlan"); err != nil {
+				t.Fatal(err)
+			}
+			expect("not vlan", 1, func(frames [][]byte) {
+				if vid, ok := frameVLAN(frames[0]); ok {
+					t.Fatalf("not vlan accepted VLAN %d", vid)
+				}
+			})
+
+			if err := e.SetBPF("vlan"); err != nil {
+				t.Fatal(err)
+			}
+			expect("vlan", 4, func(frames [][]byte) {
+				for i, f := range frames {
+					if _, ok := frameVLAN(f); !ok {
+						t.Fatalf("vlan frame %d was untagged", i)
+					}
+				}
+			})
+
+			if err := e.SetBPF("udp port 53 and not vlan 10"); err != nil {
+				t.Fatal(err)
+			}
+			if side.offloaded {
+				expect("udp port 53 and not vlan 10", 2, func(frames [][]byte) {
+					var sawUntagged, saw20 bool
+					for _, f := range frames {
+						vid, ok := frameVLAN(f)
+						switch {
+						case !ok:
+							sawUntagged = true
+						case vid == 20:
+							saw20 = true
+						default:
+							t.Fatalf("udp port 53 and not vlan 10 accepted unexpected VLAN %d", vid)
+						}
+					}
+					if !sawUntagged || !saw20 {
+						t.Fatalf("udp port 53 and not vlan 10: sawUntagged=%v saw20=%v", sawUntagged, saw20)
+					}
+				})
+			} else {
+				// For inline frames, `udp port 53` before `vlan` checks EtherType at
+				// offset 12, matching only untagged UDP 53 frames (standard libpcap).
+				expect("udp port 53 and not vlan 10", 1, func(frames [][]byte) {
+					if vid, ok := frameVLAN(frames[0]); ok {
+						t.Fatalf("udp port 53 and not vlan 10 accepted unexpected inline VLAN %d", vid)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCompileBPFRejectsIPBroadcast(t *testing.T) {
+	for _, expr := range []string{"ip broadcast", "vlan 10 and ip broadcast"} {
+		if _, err := compileBPF(layers.LinkTypeEthernet, expr); err == nil {
+			t.Errorf("compileBPF(%q) = nil, want netmask error", expr)
+		}
+		if err := CheckBPF("lo", expr); err == nil {
+			t.Errorf("CheckBPF(lo, %q) = nil, want netmask error", expr)
+		}
+		if _, err := compileBPFForInterface("lo", layers.LinkTypeEthernet, expr, true); err == nil {
+			t.Errorf("compileBPFForInterface(lo, %q, true) = nil, want netmask error", expr)
+		}
+	}
+}
+
+func TestSetBPFNonVLANPortsWhenInterfaceRenamed(t *testing.T) {
+	tx, rx := newTestVeth(t)
+	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28612, BPF: "udp port 53", Options: Options{}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- e.Run(ctx) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	}()
+	defer e.close()
 
-	send := rawSender(t, tx)
-	untagged53 := udpFrame(t, "10.10.0.1", "10.10.0.53", 40001, 53, []byte("a"))
-	vlan10p53 := withVLAN(udpFrame(t, "10.10.0.2", "10.10.0.53", 40002, 53, []byte("b")), 10)
-	vlan10p54 := withVLAN(udpFrame(t, "10.10.0.3", "10.10.0.54", 40003, 54, []byte("c")), 10)
-	vlan20p53 := withVLAN(udpFrame(t, "10.10.0.4", "10.10.0.53", 40004, 53, []byte("d")), 20)
-
-	sendBatch := func() {
-		send(untagged53)
-		send(vlan10p53)
-		send(vlan10p54)
-		send(vlan20p53)
+	// Rename rx so the original interface name no longer exists; when lo is
+	// also down, SetBPF must still accept non-VLAN port expressions whose
+	// port numbers match VLAN EtherTypes (0x8100, 0x88a8, 0x9100).
+	renamed := rx + "r"
+	if out, err := exec.Command("ip", "link", "set", rx, "down").CombinedOutput(); err != nil {
+		t.Fatalf("down %s: %v %s", rx, err, out)
 	}
-	expect := func(expr string, wantCount int, check func([][]byte)) {
-		t.Helper()
-		col.reset()
-		sendBatch()
-		for deadline := time.Now().Add(2 * time.Second); col.count() < wantCount && time.Now().Before(deadline); {
-			time.Sleep(10 * time.Millisecond)
-		}
-		time.Sleep(50 * time.Millisecond)
-		got := col.reset()
-		if len(got) != wantCount {
-			t.Fatalf("bpf %q: captured %d frames, want %d", expr, len(got), wantCount)
-		}
-		if check != nil {
-			check(got)
-		}
+	if out, err := exec.Command("ip", "link", "set", rx, "name", renamed).CombinedOutput(); err != nil {
+		t.Fatalf("rename %s: %v %s", rx, err, out)
 	}
-
-	expect("vlan 10", 2, func(frames [][]byte) {
-		for i, f := range frames {
-			vid, ok := frameVLAN(f)
-			if !ok || vid != 10 {
-				t.Fatalf("vlan 10 frame %d: vlan=(%d, %v), want (10, true)", i, vid, ok)
-			}
-		}
-	})
-
-	if err := e.SetBPF("not vlan 10"); err != nil {
-		t.Fatal(err)
+	if out, err := exec.Command("ip", "link", "set", renamed, "up").CombinedOutput(); err != nil {
+		t.Fatalf("up %s: %v %s", renamed, err, out)
 	}
-	expect("not vlan 10", 2, func(frames [][]byte) {
-		var sawUntagged, saw20 bool
-		for _, f := range frames {
-			vid, ok := frameVLAN(f)
-			switch {
-			case !ok:
-				sawUntagged = true
-			case vid == 20:
-				saw20 = true
-			default:
-				t.Fatalf("not vlan 10 accepted unexpected VLAN %d", vid)
-			}
-		}
-		if !sawUntagged || !saw20 {
-			t.Fatalf("not vlan 10: sawUntagged=%v saw20=%v", sawUntagged, saw20)
-		}
-	})
+	_ = tx
 
-	if err := e.SetBPF("vlan 10 and udp port 53"); err != nil {
-		t.Fatal(err)
+	const expr = "udp port 33024 or udp port 34984 or udp port 37120"
+	if err := CheckBPF(rx, expr); err != nil {
+		t.Fatalf("CheckBPF(%q): %v", expr, err)
 	}
-	expect("vlan 10 and udp port 53", 1, func(frames [][]byte) {
-		vid, ok := frameVLAN(frames[0])
-		if !ok || vid != 10 {
-			t.Fatalf("vlan 10 and udp port 53: vlan=(%d, %v), want (10, true)", vid, ok)
-		}
-	})
-
-	if err := e.SetBPF("not vlan"); err != nil {
-		t.Fatal(err)
+	if err := e.SetBPF(expr); err != nil {
+		t.Fatalf("SetBPF(%q): %v", expr, err)
 	}
-	expect("not vlan", 1, func(frames [][]byte) {
-		if vid, ok := frameVLAN(frames[0]); ok {
-			t.Fatalf("not vlan accepted VLAN %d", vid)
-		}
-	})
-
-	if err := e.SetBPF("udp port 53 and not vlan 10"); err != nil {
-		t.Fatal(err)
+	if err := e.SetBPF("vlan 10"); err != nil {
+		t.Fatalf("SetBPF(\"vlan 10\") after rename: %v", err)
 	}
-	expect("udp port 53 and not vlan 10", 2, func(frames [][]byte) {
-		var sawUntagged, saw20 bool
-		for _, f := range frames {
-			vid, ok := frameVLAN(f)
-			switch {
-			case !ok:
-				sawUntagged = true
-			case vid == 20:
-				saw20 = true
-			default:
-				t.Fatalf("udp port 53 and not vlan 10 accepted unexpected VLAN %d", vid)
-			}
-		}
-		if !sawUntagged || !saw20 {
-			t.Fatalf("udp port 53 and not vlan 10: sawUntagged=%v saw20=%v", sawUntagged, saw20)
-		}
-	})
 }
 
-func TestHasInlineVLANCheck(t *testing.T) {
+func TestUsesVLANKeyword(t *testing.T) {
 	for _, tc := range []struct {
 		expr string
 		want bool
@@ -316,24 +441,148 @@ func TestHasInlineVLANCheck(t *testing.T) {
 		{"vlan", true},
 		{"vlan 10", true},
 		{"not vlan 10", true},
+		{"!vlan 10", true},
+		{"not(vlan 10)", true},
+		{"(vlan)", true},
 		{"vlan 10 and udp port 53", true},
+		{"udp port 53 and not vlan 10", true},
 		{"udp port 53", false},
+		{"udp port 33024 or udp port 34984 or udp port 37120", false},
 		{"ether proto 0x8100", false},
+		{"host vlan.example.com", false},
+		{"host my-vlan", false},
+		{"host vlan10", false},
+		{"host vlan_1", false},
 	} {
-		ins, err := pcap.CompileBPFFilter(layers.LinkTypeEthernet, bpfSnapLen, tc.expr)
-		if err != nil {
-			t.Fatalf("compile %q: %v", tc.expr, err)
-		}
-		if got := hasInlineVLANCheck(ins); got != tc.want {
-			t.Errorf("hasInlineVLANCheck(%q) = %v, want %v", tc.expr, got, tc.want)
+		if got := usesVLANKeyword(tc.expr); got != tc.want {
+			t.Errorf("usesVLANKeyword(%q) = %v, want %v", tc.expr, got, tc.want)
 		}
 	}
-	if os.Geteuid() != 0 {
-		if _, err := compileBPFForInterface("nonexistent0", layers.LinkTypeEthernet, "vlan 10", true); err == nil {
-			t.Fatal("VLAN filter compiled without a live pcap handle")
+}
+
+func TestCompileBPFRequiresLiveHandleOnlyForVLAN(t *testing.T) {
+	orig := compileLiveBPFOnFn
+	var liveCalls int
+	compileLiveBPFOnFn = func(dev string, link layers.LinkType, expr string) ([]pcap.BPFInstruction, error, error) {
+		liveCalls++
+		return nil, errors.New("simulated open failure"), nil
+	}
+	t.Cleanup(func() { compileLiveBPFOnFn = orig })
+
+	for _, expr := range []string{"udp port 53", "udp port 33024 or udp port 34984 or udp port 37120"} {
+		liveCalls = 0
+		if _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, true); err != nil {
+			t.Fatalf("non-VLAN filter %q failed when live handle fails: %v", expr, err)
 		}
-		if _, err := compileBPFForInterface("nonexistent0", layers.LinkTypeEthernet, "udp port 53", true); err != nil {
-			t.Fatalf("non-VLAN filter failed without a live pcap handle: %v", err)
+		if liveCalls != 0 {
+			t.Fatalf("non-VLAN filter %q invoked live handle %d times, want 0", expr, liveCalls)
 		}
+	}
+
+	for _, expr := range []string{"vlan 10", "udp port 53 and not vlan 10"} {
+		liveCalls = 0
+		if _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, true); err == nil {
+			t.Fatalf("VLAN filter %q compiled with requireLiveVLAN=true despite simulated open failure", expr)
+		}
+		if liveCalls == 0 {
+			t.Fatalf("VLAN filter %q did not try live handle", expr)
+		}
+		if _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, false); err != nil {
+			t.Fatalf("VLAN filter %q failed with requireLiveVLAN=false: %v", expr, err)
+		}
+	}
+}
+
+func TestMaskAncillaryVID(t *testing.T) {
+	// Program without masking (libpcap 1.8.1 output for `vlan 10`).
+	unmasked := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTagPresent},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 3, K: 1},
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTag},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: 10},
+		{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+		{Code: unix.BPF_RET | unix.BPF_K, K: 0},
+	}
+	got, err := maskAncillaryVID(unmasked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(unmasked)+1 {
+		t.Fatalf("len = %d, want %d", len(got), len(unmasked)+1)
+	}
+	if got[1].Jf != 4 {
+		t.Fatalf("vlanp jump jf = %d, want 4", got[1].Jf)
+	}
+	if !isVIDMask(got[3]) {
+		t.Fatalf("got[3] = %+v, want and #0x0fff", got[3])
+	}
+	if got[4].Code != unmasked[3].Code || got[4].K != 10 || got[4].Jt != 0 || got[4].Jf != 1 {
+		t.Fatalf("got[4] = %+v, want jeq #10 jt=0 jf=1", got[4])
+	}
+
+	// Idempotent when already masked (directly or via unconditional jump).
+	again, err := maskAncillaryVID(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != len(got) {
+		t.Fatalf("second pass changed len from %d to %d", len(got), len(again))
+	}
+
+	viaJA := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTag},
+		{Code: unix.BPF_JMP | unix.BPF_JA, K: 1},
+		{Code: unix.BPF_LD | unix.BPF_H | unix.BPF_ABS, K: 14},
+		{Code: unix.BPF_ALU | unix.BPF_AND | unix.BPF_K, K: vlanVIDMask},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: 10},
+		{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+		{Code: unix.BPF_RET | unix.BPF_K, K: 0},
+	}
+	unchanged, err := maskAncillaryVID(viaJA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unchanged) != len(viaJA) {
+		t.Fatalf("viaJA len = %d, want %d", len(unchanged), len(viaJA))
+	}
+
+	// Branch relaxation: a jf=255 conditional jump crosses 255 after inserting
+	// `and #0x0fff` and must be relaxed with a JA trampoline instead of wrapping.
+	longProg := make([]unix.SockFilter, 0, 260)
+	longProg = append(longProg,
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTagPresent},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 255, K: 1},
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_B | unix.BPF_ABS, K: skfADVlanTag},
+	)
+	for i := 0; i < 253; i++ {
+		longProg = append(longProg, unix.SockFilter{Code: unix.BPF_ALU | unix.BPF_OR | unix.BPF_K, K: 0})
+	}
+	longProg = append(longProg,
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: 0},
+	)
+	relaxed, err := maskAncillaryVID(longProg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Original jf=255 pointed to ret #0 (last instruction); after inserting
+	// `and #0x0fff` and relaxing the branch with a JA trampoline, the false
+	// path must jump via relaxed[2] to the final ret #0 instruction.
+	if relaxed[1].Jt != 1 || relaxed[1].Jf != 0 {
+		t.Fatalf("relaxed[1] = %+v, want jt=1 jf=0", relaxed[1])
+	}
+	if relaxed[2].Code != unix.BPF_JMP|unix.BPF_JA || 2+1+int(relaxed[2].K) != len(relaxed)-1 {
+		t.Fatalf("relaxed[2] = %+v, want JA to last instruction %d", relaxed[2], len(relaxed)-1)
+	}
+	// Verify the kernel accepts the relaxed program on a real socket.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	prog := unix.SockFprog{Len: uint16(len(relaxed)), Filter: &relaxed[0]}
+	if err := unix.SetsockoptSockFprog(fds[0], unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); err != nil {
+		t.Fatalf("kernel rejected relaxed BPF program: %v", err)
 	}
 }
