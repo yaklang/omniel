@@ -32,10 +32,7 @@ export const LoginPage: React.FC<{ onLogin: (me: Me) => void }> = ({ onLogin }) 
       <form className="login-card panel" onSubmit={submit}>
         <div className="brand">
           <div className="brand-mark">O</div>
-          <div>
-            <div className="brand-name">Omniel</div>
-            <div className="brand-sub">Full-Traffic Analysis</div>
-          </div>
+          <div className="brand-name">Omniel</div>
         </div>
         <label className="form-field">
           <span>用户名</span>

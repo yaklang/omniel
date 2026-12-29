@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { confirmDanger } from '../components/Confirm';
 import { IconRefresh } from '../components/Icons';
 import { formatBps, formatBytes, formatNumber, formatPps } from '../format';
 import {
@@ -27,7 +28,7 @@ function formatTime(iso?: string): string {
 
 function configState(p: Probe): React.ReactNode {
   const c = p.heartbeat?.config;
-  if (!c) return <span className="text-muted">—</span>;
+  if (!c) return <span className="text-3">—</span>;
   return (
     <>
       <div className="mono">
@@ -219,7 +220,7 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
         </select>
       </div>
       <div className="panel-body">
-        <p className="text-muted" style={{ fontSize: 12, marginTop: 0 }}>
+        <p className="text-3" style={{ fontSize: 12, marginTop: 0 }}>
           omniel.yaml 语法，叠加在探针本地配置之上。capture.bpf、detect.rules、log.level 热加载，其余键提示需重启；
           clickhouse.database 由管理端分配，manager 段只能在探针本地配置。
         </p>
@@ -268,7 +269,7 @@ const ConfigEditor: React.FC<{ probes: Probe[]; scope: string; onScope: (s: stri
                   <tr key={h.revision} className="clickable" onClick={() => locked || openRevision(h.revision)}>
                     <td className="mono">v{h.revision}</td>
                     <td>
-                      <div style={{ fontSize: 11 }} className="text-muted">
+                      <div style={{ fontSize: 11 }} className="text-3">
                         {formatTime(h.at)}
                       </div>
                       <div>{h.note}</div>
@@ -312,8 +313,9 @@ export const FleetPage: React.FC = () => {
     return () => window.clearInterval(t);
   }, [refresh]);
 
-  const remove = (name: string) => {
-    if (!window.confirm(`删除探针 ${name}？其证书立即作废，配置覆盖一并删除；ClickHouse 数据与本地 PCAP 保留。`)) return;
+  const remove = async (name: string) => {
+    const body = '证书立即作废，配置覆盖一并删除；ClickHouse 数据与本地 PCAP 保留。';
+    if (!(await confirmDanger({ title: `删除探针 ${name}？`, body, confirm: '删除' }))) return;
     deleteProbe(name)
       .then(() => {
         if (scope === name) setScope('global');
@@ -420,7 +422,7 @@ export const FleetPage: React.FC = () => {
                         )}
                       </td>
                       <td>{configState(p)}</td>
-                      <td className="mono text-dim">{formatTime(p.last_seen)}</td>
+                      <td className="mono text-2">{formatTime(p.last_seen)}</td>
                       <td style={{ whiteSpace: 'nowrap' }}>
                         <div style={{ display: 'flex', gap: 6 }}>
                           <button
@@ -469,7 +471,7 @@ export const FleetPage: React.FC = () => {
             <div className="panel-title">接入新探针</div>
           </div>
           <div className="panel-body">
-            <p className="text-muted" style={{ fontSize: 12, marginTop: 0 }}>
+            <p className="text-3" style={{ fontSize: 12, marginTop: 0 }}>
               探针首次启动时用注册令牌换取管理端签发的证书（私钥不离开探针），之后全部通信走 mTLS；ca_sha256
               固定管理端 CA，防止中间人。令牌可用环境变量 OMNIEL_ENROLL_TOKEN 提供。
             </p>

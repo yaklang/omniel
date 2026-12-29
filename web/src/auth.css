@@ -15,7 +15,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  color: var(--text-dim);
+  color: var(--text-2);
   font-size: 12px;
 }
 
@@ -36,13 +36,13 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  background: var(--brand-bg);
+  background: var(--brand-soft);
 }
 
 .token-secret code {
   user-select: all;
   word-break: break-all;
-  color: var(--brand-bright);
+  color: var(--brand-text);
 }
 
 .audit-detail {
@@ -55,5 +55,5 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  color: var(--text-dim);
+  color: var(--text-2);
 }

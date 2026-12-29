@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { confirmDanger } from '../components/Confirm';
 import { authApi, ROLE_LABEL, useAuth, type Role, type UserInfo } from '../auth';
 import { formatTimeNs } from '../format';
 import { TokenTable } from './AccountPage';
@@ -35,22 +36,26 @@ export const UsersPage: React.FC = () => {
     );
   };
 
-  const resetPassword = (u: string) => {
-    const pw = window.prompt(`为 ${u} 设置新密码（至少 10 位），其现有会话将下线：`);
-    if (pw) run(authApi.updateUser(u, { password: pw }));
+  const [target, setTarget] = useState('');
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const resetPassword = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const password = String(new FormData(e.currentTarget).get('password'));
+    dialog.current?.close();
+    run(authApi.updateUser(target, { password }));
   };
 
-  const remove = (u: string) => {
-    if (window.confirm(`删除用户 ${u} 及其全部 API Token？`)) run(authApi.deleteUser(u));
+  const remove = async (u: string) => {
+    if (await confirmDanger({ title: `删除用户 ${u}？`, body: '该用户的全部 API Token 一并删除。', confirm: '删除' })) run(authApi.deleteUser(u));
   };
 
   return (
     <>
       <div className="page-head">
         <div>
-          <h1 className="page-title">用户与权限</h1>
+          <h1 className="page-title">用户管理</h1>
           <p className="page-sub">
-            只读观察员：概览与告警 · 分析师：另可检索会话、协议日志并下载 PCAP · 管理员：另可管理用户、查看审计
+            只读观察员：总览与告警 · 分析师：另可检索会话、协议日志并下载 PCAP · 管理员：另可管理用户、查看审计
           </p>
         </div>
       </div>
@@ -82,6 +87,20 @@ export const UsersPage: React.FC = () => {
         </button>
       </form>
 
+      <dialog ref={dialog} className="dialog" aria-labelledby="reset-title"
+        onClose={() => { dialog.current?.querySelector('form')?.reset(); setTarget(''); }}>
+        <form onSubmit={resetPassword}>
+          <h2 id="reset-title">重置 {target} 的密码</h2>
+          <p className="text-2">重置后，该用户的现有会话将下线。</p>
+          <input className="input" type="password" name="password" autoComplete="new-password"
+            aria-label="新密码" placeholder="新密码（至少 10 位）" minLength={10} required autoFocus />
+          <div className="dialog-foot">
+            <button type="button" className="btn" onClick={() => dialog.current?.close()}>取消</button>
+            <button type="submit" className="btn btn-primary">重置</button>
+          </div>
+        </form>
+      </dialog>
+
       {err && <div className="error-banner">{err}</div>}
 
       <section className="panel">
@@ -103,7 +122,7 @@ export const UsersPage: React.FC = () => {
                   <tr>
                     <td style={{ fontWeight: 500 }}>
                       {u.name}
-                      {u.name === me.user && <span className="text-muted">（当前）</span>}
+                      {u.name === me.user && <span className="text-3">（当前）</span>}
                     </td>
                     <td>
                       <select
@@ -121,7 +140,7 @@ export const UsersPage: React.FC = () => {
                     <td className={u.disabled ? 'text-danger' : 'text-teal'}>
                       {u.disabled ? '已停用' : '正常'}
                     </td>
-                    <td className="mono text-dim">{formatTimeNs(u.created_ns).replace(' UTC', '')}</td>
+                    <td className="mono text-2">{formatTimeNs(u.created_ns).replace(' UTC', '')}</td>
                     <td>
                       <button
                         type="button"
@@ -140,7 +159,7 @@ export const UsersPage: React.FC = () => {
                         >
                           {u.disabled ? '启用' : '停用'}
                         </button>
-                        <button type="button" className="btn-ghost-xs" onClick={() => resetPassword(u.name)}>
+                        <button type="button" className="btn-ghost-xs" onClick={() => { setTarget(u.name); dialog.current?.showModal(); }}>
                           重置密码
                         </button>
                         <button type="button" className="btn-ghost-xs" onClick={() => remove(u.name)}>

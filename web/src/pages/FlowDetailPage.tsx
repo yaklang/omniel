@@ -152,7 +152,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
             <span className="meta-k">TCP 标志位</span>
             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
               {flagsC2S.length === 0 && flagsS2C.length === 0 ? (
-                <span className="text-muted">—</span>
+                <span className="text-3">—</span>
               ) : (
                 Array.from(new Set([...flagsC2S, ...flagsS2C])).map((f) => (
                   <span key={f} className="badge-flag">
@@ -168,8 +168,8 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
       {alerts.length > 0 && (
         <section className="panel">
           <div className="panel-head">
-            <h2 className="panel-title">关联威胁告警 ({flow.alert_count})</h2>
-            <span className="text-muted">通过 Community ID v1 关联{latestOnly(alerts.length, flow.alert_count)}</span>
+            <h2 className="panel-title">关联告警 ({flow.alert_count})</h2>
+            <span className="text-3">通过 Community ID v1 关联{latestOnly(alerts.length, flow.alert_count)}</span>
           </div>
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {alerts.map((al) => (
@@ -181,7 +181,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
                     </span>
                     <strong>{al.signature}</strong>
                   </div>
-                  <span className="mono text-muted">
+                  <span className="mono text-3">
                     SID {al.signature_id} · {al.source} · {formatTimeNs(al.ts_ns)}
                   </span>
                 </div>
@@ -202,7 +202,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
       <section className="panel">
         <div className="panel-head">
           <h2 className="panel-title">协议解析字段树 ({protocolsTotal} 条事件)</h2>
-          <span className="text-muted">shark 协议解析结构 · 支持字段搜索与 JSON 切换{latestOnly(protocols.length, protocolsTotal)}</span>
+          <span className="text-3">shark 协议解析结构 · 支持字段搜索与 JSON 切换{latestOnly(protocols.length, protocolsTotal)}</span>
         </div>
         <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {protocols.length === 0 ? (
@@ -216,7 +216,7 @@ export const FlowDetailPage: React.FC<FlowDetailPageProps> = ({ communityId, pro
             <span className="badge badge-proto">{pl.protocol}</span>
                     <span className="mono">{pl.summary}</span>
                   </div>
-                  <span className="mono text-muted">
+                  <span className="mono text-3">
                     {pl.id} · {formatTimeNs(pl.ts_ns)}
                   </span>
                 </div>

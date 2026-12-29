@@ -9,7 +9,9 @@ import { FlowDetailPage } from './pages/FlowDetailPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { ProtocolsPage } from './pages/ProtocolsPage';
-import { atLeast, ROLE_LABEL, useAuth } from './auth';
+import { atLeast, useAuth } from './auth';
+import { ConfirmHost } from './components/Confirm';
+import { Topbar } from './components/Topbar';
 import { IconShield, IconUsers } from './components/AuthIcons';
 import { AccountPage } from './pages/AccountPage';
 import { AuditPage } from './pages/AuditPage';
@@ -18,7 +20,7 @@ import type { HealthStatus } from './types';
 
 type Route =
   | { page: 'overview' }
-  | { page: 'flows'; protocol?: string }
+  | { page: 'flows'; protocol?: string; ip?: string }
   | { page: 'flow-detail'; communityId: string; probe?: string; from?: 'overview' | 'flows' | 'protocols' | 'alerts' | 'assets' | 'files' }
   | { page: 'protocols' }
   | { page: 'alerts' }
@@ -38,7 +40,7 @@ function parseLocation(): Route {
     return { page: 'flows' };
   }
   if (path === '/flows') {
-    return { page: 'flows', protocol: sp.get('protocol') ?? '' };
+    return { page: 'flows', protocol: sp.get('protocol') ?? '', ip: sp.get('ip') ?? '' };
   }
   if (path === '/protocols') {
     return { page: 'protocols' };
@@ -65,8 +67,12 @@ function routeToUrl(r: Route): string {
   switch (r.page) {
     case 'overview':
       return '/';
-    case 'flows':
-      return r.protocol ? `/flows?protocol=${encodeURIComponent(r.protocol)}` : '/flows';
+    case 'flows': {
+      const sp = new URLSearchParams();
+      if (r.protocol) sp.set('protocol', r.protocol);
+      if (r.ip) sp.set('ip', r.ip);
+      return sp.size ? `/flows?${sp}` : '/flows';
+    }
     case 'flow-detail':
       return `/flows/detail?community_id=${encodeURIComponent(r.communityId)}` +
         (r.probe ? `&probe=${encodeURIComponent(r.probe)}` : '');
@@ -92,7 +98,7 @@ const HEALTH_INTERVAL_MS = 15000;
 export const App: React.FC = () => {
   const [route, setRoute] = useState<Route>(() => parseLocation());
   const [health, setHealth] = useState<HealthStatus | null>(null);
-  const { me, logout } = useAuth();
+  const { me } = useAuth();
 
   const navigate = useCallback((next: Route) => {
     const url = routeToUrl(next);
@@ -146,179 +152,111 @@ export const App: React.FC = () => {
   const activeNav =
     route.page === 'flow-detail' ? (route.from ?? 'flows') : route.page;
 
+  const manager = health?.backend === 'manager';
+  const isAdmin = atLeast(me.role, 'admin');
+  const item = (page: Exclude<Route['page'], 'flow-detail'>, icon: React.ReactNode, label: string) => (
+    <button
+      key={page}
+      type="button"
+      className={`nav-item ${activeNav === page ? 'active' : ''}`}
+      aria-current={activeNav === page ? 'page' : undefined}
+      onClick={() => navigate({ page })}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+  const search = (text: string) =>
+    navigate(/^\d+:/.test(text) && !text.includes('::') && text.length > 20
+      ? { page: 'flow-detail', communityId: text, from: 'flows' }
+      : { page: 'flows', ip: text });
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">O</div>
-          <div>
-            <div className="brand-name">Omniel</div>
-            <div className="brand-sub">Full-Traffic Analysis</div>
-          </div>
+          <div className="brand-name">Omniel</div>
         </div>
-
         <nav className="nav-list" aria-label="主导航">
-          <button
-            type="button"
-            className={`nav-item ${activeNav === 'overview' ? 'active' : ''}`}
-            onClick={() => navigate({ page: 'overview' })}
-          >
-            <IconActivity />
-            <span>概览仪表盘</span>
-          </button>
-          {atLeast(me.role, 'analyst') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'flows' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'flows' })}
-            >
-              <IconFlows />
-              <span>会话检索</span>
-            </button>
-          )}
-          {atLeast(me.role, 'analyst') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'protocols' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'protocols' })}
-            >
-              <IconLayers />
-              <span>协议日志</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className={`nav-item ${activeNav === 'alerts' ? 'active' : ''}`}
-            onClick={() => navigate({ page: 'alerts' })}
-          >
-            <IconAlert />
-            <span>威胁告警</span>
-          </button>
-          {health && health.assets_enabled !== false && atLeast(me.role, 'analyst') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'assets' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'assets' })}
-            >
-              <IconAssets />
-              <span>资产清单</span>
-            </button>
-          )}
-          {health && health.backend !== 'manager' && atLeast(me.role, 'analyst') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'files' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'files' })}
-            >
-              <IconFiles />
-              <span>文件还原</span>
-            </button>
-          )}
-          {atLeast(me.role, 'admin') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'users' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'users' })}
-            >
-              <IconUsers />
-              <span>用户与权限</span>
-            </button>
-          )}
-          {atLeast(me.role, 'admin') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'audit' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'audit' })}
-            >
-              <IconShield />
-              <span>审计日志</span>
-            </button>
-          )}
-          {health?.backend === 'manager' && atLeast(me.role, 'admin') && (
-            <button
-              type="button"
-              className={`nav-item ${activeNav === 'fleet' ? 'active' : ''}`}
-              onClick={() => navigate({ page: 'fleet' })}
-            >
-              <IconLayers />
-              <span>探针管理</span>
-            </button>
+          {item('overview', <IconActivity />, '总览')}
+          {item('alerts', <IconAlert />, '告警')}
+          {canQuery && item('flows', <IconFlows />, '会话检索')}
+          {canQuery && item('protocols', <IconLayers />, '协议日志')}
+          {health && health.assets_enabled !== false && canQuery && item('assets', <IconAssets />, '资产')}
+          {health && !manager && canQuery && item('files', <IconFiles />, '文件还原')}
+          {isAdmin && (
+            <div className="nav-bottom">
+              {manager && item('fleet', <IconLayers />, '探针管理')}
+              {item('users', <IconUsers />, '用户管理')}
+              {item('audit', <IconShield />, '审计日志')}
+            </div>
           )}
         </nav>
-
-        <div className="sidebar-foot">
-          <div className="user-pill">
-            <button type="button" className="btn-ghost-xs" onClick={() => navigate({ page: 'account' })}>
-              {me.user} · {ROLE_LABEL[me.role]}
-            </button>
-            <button type="button" className="btn-ghost-xs" onClick={logout}>
-              退出
-            </button>
-          </div>
-          <div className="health-pill">
-            <span className={`status-dot ${health?.status === 'ok' ? '' : 'bad'}`} />
-            <span>
-              {health ? `后端 ${health.backend} (${health.status})` : '检查后端状态…'}
-            </span>
-          </div>
-          <div className="mono">Community ID v1 · UTC ns</div>
-        </div>
       </aside>
 
-      <main className="main-area">
-        {route.page === 'overview' && (
-          <OverviewPage
-            manager={health?.backend === 'manager'}
-            onOpenFlow={canQuery ? openFlow : undefined}
-            onFilterProtocol={canQuery ? (proto) => navigate({ page: 'flows', protocol: proto }) : undefined}
-            onGoAlerts={() => navigate({ page: 'alerts' })}
-          />
-        )}
-        {route.page === 'flows' && (
-          <FlowsPage manager={health?.backend === 'manager'} initialProtocol={route.protocol} onOpenFlow={openFlow} />
-        )}
-        {route.page === 'flow-detail' && (
-          <FlowDetailPage
-            communityId={route.communityId}
-            probe={route.probe}
-            onBack={() =>
-              navigate(
-                route.from === 'alerts'
-                  ? { page: 'alerts' }
-                  : route.from === 'protocols'
-                    ? { page: 'protocols' }
-                    : route.from === 'overview'
-                      ? { page: 'overview' }
-                      : route.from === 'files'
-                        ? { page: 'files' }
-                        : { page: 'flows' },
-              )
-            }
-          />
-        )}
-        {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
-        {route.page === 'alerts' && <AlertsPage onOpenFlow={canQuery ? openFlow : undefined} />}
-        {route.page === 'users' && <UsersPage />}
-        {route.page === 'audit' && <AuditPage />}
-        {route.page === 'account' && <AccountPage />}
-        {route.page === 'fleet' && <FleetPage />}
-        {/* Wait until it is known whether the backend has an inventory. */}
-        {route.page === 'assets' && health && (
-          health.assets_enabled === false ? (
-            <div className="empty-inline">资产采集未启用（assets.enabled），没有资产清单。</div>
-          ) : (
-            <AssetsPage manager={health.backend === 'manager'} />
-          )
-        )}
-        {/* Only sensors serve files; wait until the backend is known. */}
-        {route.page === 'files' && health && (
-          health.backend === 'manager' ? (
-            <div className="empty-inline">管理端不提供文件还原，请在探针的控制台查看。</div>
-          ) : (
-            <FilesPage onOpenFlow={openFlow} />
-          )
-        )}
-      </main>
+      <div className="main">
+        <Topbar
+          health={health}
+          onSearch={canQuery ? search : undefined}
+          onAccount={() => navigate({ page: 'account' })}
+        />
+        <main className="main-area">
+          {route.page === 'overview' && (
+            <OverviewPage
+              manager={health?.backend === 'manager'}
+              onOpenFlow={canQuery ? openFlow : undefined}
+              onFilterProtocol={canQuery ? (proto) => navigate({ page: 'flows', protocol: proto }) : undefined}
+              onGoAlerts={() => navigate({ page: 'alerts' })}
+            />
+          )}
+          {route.page === 'flows' && (
+            <FlowsPage manager={health?.backend === 'manager'} initialProtocol={route.protocol} initialIp={route.ip} onOpenFlow={openFlow} />
+          )}
+          {route.page === 'flow-detail' && (
+            <FlowDetailPage
+              communityId={route.communityId}
+              probe={route.probe}
+              onBack={() =>
+                navigate(
+                  route.from === 'alerts'
+                    ? { page: 'alerts' }
+                    : route.from === 'protocols'
+                      ? { page: 'protocols' }
+                      : route.from === 'overview'
+                        ? { page: 'overview' }
+                        : route.from === 'files'
+                          ? { page: 'files' }
+                          : { page: 'flows' },
+                )
+              }
+            />
+          )}
+          {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
+          {route.page === 'alerts' && <AlertsPage onOpenFlow={canQuery ? openFlow : undefined} />}
+          {route.page === 'users' && <UsersPage />}
+          {route.page === 'audit' && <AuditPage />}
+          {route.page === 'account' && <AccountPage />}
+          {route.page === 'fleet' && <FleetPage />}
+          {/* Wait until it is known whether the backend has an inventory. */}
+          {route.page === 'assets' && health && (
+            health.assets_enabled === false ? (
+              <div className="empty-inline">资产采集未启用（assets.enabled），没有资产清单。</div>
+            ) : (
+              <AssetsPage manager={health.backend === 'manager'} />
+            )
+          )}
+          {/* Only sensors serve files; wait until the backend is known. */}
+          {route.page === 'files' && health && (
+            health.backend === 'manager' ? (
+              <div className="empty-inline">管理端不提供文件还原，请在探针的控制台查看。</div>
+            ) : (
+              <FilesPage onOpenFlow={openFlow} />
+            )
+          )}
+        </main>
+      </div>
+      <ConfirmHost />
     </div>
   );
 };

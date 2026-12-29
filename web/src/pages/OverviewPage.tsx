@@ -65,9 +65,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
     <>
       <div className="page-head">
         <div>
-          <h1 className="page-title">实时流量概览</h1>
+          <h1 className="page-title">总览</h1>
           <p className="page-sub">
-            全流量采集吞吐、协议分布、丢包监控与高危威胁态势
+            全流量采集吞吐、协议分布、丢包监控与高危告警
             {data ? ` · 更新于 ${formatTimeNs(data.generated_at_ns)}` : ''}
           </p>
         </div>
@@ -148,7 +148,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <section className="panel">
               <div className="panel-head">
                 <h2 className="panel-title">吞吐速率与丢包趋势</h2>
-                <span className="mono text-muted">{data.timeline.length} 个采样桶</span>
+                <span className="mono text-3">{data.timeline.length} 个采样桶</span>
               </div>
               <div className="panel-body">
                 <TrafficChart points={data.timeline} />
@@ -158,7 +158,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <section className="panel">
               <div className="panel-head">
                 <h2 className="panel-title">应用协议流量分布</h2>
-                {onFilterProtocol && <span className="text-muted">点击协议下钻检索</span>}
+                {onFilterProtocol && <span className="text-3">点击协议下钻检索</span>}
               </div>
               <div className="panel-body">
                 {data.protocols.length === 0 ? (
@@ -180,11 +180,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                           <div className="proto-row-top">
                             <span>
                               <strong className="mono">{p.protocol.toUpperCase()}</strong>
-                              <span className="text-muted" style={{ marginLeft: 8 }}>
+                              <span className="text-3" style={{ marginLeft: 8 }}>
                                 {formatNumber(p.flows)} 流
                               </span>
                             </span>
-                            <span className="mono text-dim">
+                            <span className="mono text-2">
                               {formatBytes(p.bytes)} ({realPct < 0.1 && realPct > 0 ? '<0.1' : realPct.toFixed(1)}%)
                             </span>
                           </div>
@@ -203,7 +203,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           <div className="grid-half">
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">最新威胁告警</h2>
+                <h2 className="panel-title">最新告警</h2>
                 <button type="button" className="btn-ghost-xs" onClick={onGoAlerts}>
                   全部告警 ({data.metrics.alerts_total})
                 </button>
@@ -247,7 +247,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                             >
                               {al.signature}
                             </div>
-                            <div className="text-muted mono" style={{ fontSize: 11 }}>
+                            <div className="text-3 mono" style={{ fontSize: 11 }}>
                               {formatTimeNs(al.ts_ns).replace(' UTC', '')} · {al.category} · {al.source}
                             </div>
                           </td>
@@ -265,7 +265,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <section className="panel">
               <div className="panel-head">
                 <h2 className="panel-title">Top 流量会话</h2>
-                <span className="text-muted">按总字节数排序</span>
+                <span className="text-3">按总字节数排序</span>
               </div>
               <div className="table-wrap">
                 <table className="data-table">
@@ -303,7 +303,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                           </td>
                           <td className="mono">
                             <div>{formatBytes(fl.total_bytes)}</div>
-                            <div className="text-muted" style={{ fontSize: 11 }}>
+                            <div className="text-3" style={{ fontSize: 11 }}>
                               {formatNumber(fl.total_packets)} pkts
                             </div>
                           </td>
