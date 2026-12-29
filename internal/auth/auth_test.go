@@ -196,6 +196,27 @@ func TestPermissionMatrix(t *testing.T) {
 	}
 }
 
+func TestAssetQueryEvents(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	analyst := e.addUser(admin, "ana", RoleAnalyst)
+	e.h = e.s.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for i, tc := range []struct{ path, query string }{
+		{"/api/v1/assets", "service=443"},
+		{"/api/v1/assets/detail", "ip=192.0.2.1"},
+	} {
+		if w := e.do("GET", tc.path+"?"+tc.query, analyst, nil); w.Code != http.StatusOK {
+			t.Fatalf("%s: got %d, want 200", tc.path, w.Code)
+		}
+		events := e.auditActions()[actionQuery]
+		if len(events) != i+1 || events[0].Target != tc.path || events[0].Detail != tc.query {
+			t.Errorf("%s: query events %+v", tc.path, events)
+		}
+	}
+}
+
 func TestUncleanPathsCannotSkipPolicy(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
