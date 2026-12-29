@@ -9,10 +9,14 @@ import (
 	"github.com/yaklang/shark/pcaputil"
 )
 
+// defaultMaxOpenBytes bounds the string and slice payload held across open
+// rows on one core so large requests emit early instead of growing without limit.
+const defaultMaxOpenBytes = 32 << 20
+
 // Mapper turns one worker core's events into rows. Requests wait for their
 // responses and handshakes span several messages, so rows stay open until
 // they complete, outlive Timeout (event time) or the open set reaches
-// MaxOpen. A Mapper is not safe for concurrent use.
+// MaxOpen or its byte budget. A Mapper is not safe for concurrent use.
 type Mapper struct {
 	Timeout time.Duration
 	MaxOpen int
@@ -27,13 +31,15 @@ type Mapper struct {
 	// open set was full.
 	Unmapped, Undecoded, Limited, Overflow uint64
 
-	emit    func(Row)
-	open    map[openKey]openRow
-	rate    map[string]*rateWindows
-	sweepAt int64 // event time of the next sweep; never moves back
-	events  int   // since the last sweep
-	peak    int   // most rows ever open: what a sweep costs, as maps do not shrink
-	last    int64
+	emit         func(Row)
+	open         map[openKey]openRow
+	openBytes    int
+	maxOpenBytes int
+	rate         map[string]*rateWindows
+	sweepAt      int64 // event time of the next sweep; never moves back
+	events       int   // since the last sweep
+	peak         int   // most rows ever open: what a sweep costs, as maps do not shrink
+	last         int64
 }
 
 // rateWindows counts a protocol's rows per second, indexed by the second
@@ -52,13 +58,21 @@ type openKey struct {
 }
 
 type openRow struct {
-	row  Row
-	seen int64
+	row   Row
+	seen  int64
+	bytes int
 }
 
 // NewMapper returns a Mapper that hands finished rows to emit.
 func NewMapper(emit func(Row)) *Mapper {
-	return &Mapper{Timeout: time.Minute, MaxOpen: 1 << 16, emit: emit, open: map[openKey]openRow{}, rate: map[string]*rateWindows{}}
+	return &Mapper{
+		Timeout:      time.Minute,
+		MaxOpen:      1 << 16,
+		maxOpenBytes: defaultMaxOpenBytes,
+		emit:         emit,
+		open:         map[openKey]openRow{},
+		rate:         map[string]*rateWindows{},
+	}
 }
 
 // Event maps one shark event. Rows never alias event memory.
@@ -140,8 +154,12 @@ func (m *Mapper) Expire(now time.Time) {
 	for k, o := range m.open {
 		if o.seen < limit {
 			delete(m.open, k)
+			m.openBytes -= o.bytes
 			m.emit(o.row)
 		}
+	}
+	if len(m.open) == 0 {
+		m.openBytes = 0
 	}
 	m.sweepAt = max(m.sweepAt, now.UnixNano()+int64(time.Second))
 	m.events = 0
@@ -153,6 +171,7 @@ func (m *Mapper) Close() {
 		delete(m.open, k)
 		m.emit(o.row)
 	}
+	m.openBytes = 0
 }
 
 // msg is the per-event mapping context handed to protocol functions.
@@ -226,18 +245,69 @@ func (c *msg) take(table string, id uint64) Row {
 		return nil
 	}
 	delete(c.m.open, k)
+	c.m.openBytes -= o.bytes
 	return o.row
 }
 
 // keep leaves r open under id.
 func (c *msg) keep(id uint64, r Row) {
-	if len(c.m.open) >= c.m.MaxOpen {
+	k := openKey{r.Table(), c.e.Domain, c.meta.CommunityID, id}
+	size := rowBytes(r)
+	prev, replacing := c.m.open[k]
+	nextBytes := c.m.openBytes - prev.bytes + size
+	if (!replacing && len(c.m.open) >= c.m.MaxOpen) || (c.m.maxOpenBytes > 0 && nextBytes > c.m.maxOpenBytes) {
 		c.m.Overflow++
 		c.m.emit(r)
 		return
 	}
-	c.m.open[openKey{r.Table(), c.e.Domain, c.meta.CommunityID, id}] = openRow{r, c.ts}
+	c.m.open[k] = openRow{row: r, seen: c.ts, bytes: size}
+	c.m.openBytes = nextBytes
 	c.m.peak = max(c.m.peak, len(c.m.open))
+}
+
+func rowBytes(r Row) int {
+	mt := r.meta()
+	n := len(mt.CommunityID) + len(mt.Transport) + len(mt.Encapsulation)
+	switch v := r.(type) {
+	case *HTTP:
+		n += len(v.Method) + len(v.Host) + len(v.URI) + len(v.Version) +
+			len(v.UserAgent) + len(v.Referrer) + len(v.ReqContentType) +
+			len(v.StatusMsg) + len(v.RespContentType) + len(v.Server) + len(v.Location)
+	case *DNS:
+		n += len(v.Query) + sliceBytes(v.Answers) + len(v.AnswerTypes)*2 + len(v.TTLs)*4
+	case *TLS:
+		n += len(v.SNI) + len(v.ALPN) + sliceBytes(v.ALPNOffered) +
+			len(v.JA3) + len(v.JA3S) + len(v.JA4) +
+			len(v.Subject) + len(v.Issuer) + len(v.Serial) + len(v.CertSHA256) +
+			sliceBytes(v.SAN)
+	case *SSH:
+		n += len(v.Client) + len(v.Server) + len(v.KexAlg) + len(v.HostKeyAlg) +
+			len(v.CipherC2S) + len(v.CipherS2C) + len(v.MACC2S) + len(v.MACS2C) + len(v.HostKeyFP)
+	case *Kerberos:
+		n += len(v.Request) + len(v.Reply) + len(v.Client) + len(v.Realm) + len(v.Service) +
+			(len(v.ReqETypes)+len(v.RepETypes))*4
+	case *LDAP:
+		n += len(v.Opcode) + len(v.Object) + len(v.SASLMech) + len(v.Filter) + len(v.Diagnostic)
+	case *MySQL:
+		n += len(v.Command) + len(v.Arg) + len(v.ServerVersion) + len(v.ErrorMsg)
+	case *PostgreSQL:
+		n += len(v.Message) + len(v.Query) + len(v.User) + len(v.Database) +
+			len(v.Application) + len(v.AuthMethod) + len(v.Statement) +
+			len(v.Command) + len(v.ErrorCode) + len(v.ErrorMsg)
+	case *QUIC:
+		n += len(v.SNI) + sliceBytes(v.ALPN) + len(v.JA3) + len(v.JA3S) + len(v.JA4) + len(v.DCID) + len(v.SCID)
+	case *DCERPC:
+		n += len(v.Request) + len(v.Reply) + len(v.Interface)
+	}
+	return n
+}
+
+func sliceBytes(ss []string) int {
+	n := 0
+	for _, s := range ss {
+		n += len(s)
+	}
+	return n
 }
 
 func (c *msg) emit(r Row) { c.m.emit(r) }

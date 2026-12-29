@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,56 @@ func TestOpenRowsExpireAndOverflow(t *testing.T) {
 		if r.(*DNS).Answered {
 			t.Fatal("unanswered query marked answered")
 		}
+	}
+}
+
+func TestOpenRowsByteBudget(t *testing.T) {
+	m, rows := collect()
+	ua := "User-Agent: " + strings.Repeat("a", 24<<10)
+	httpReq := func(txID uint64, at time.Duration) *shark.Event {
+		e := event("http", "10.0.0.1:40000", "10.0.0.2:80", at, map[string]any{"Message": map[string]any{"HTTP Request": map[string]any{
+			"FirstLine": map[string]any{"Method": "GET", "Path": "/", "Version": "HTTP/1.1"},
+			"Headers":   []any{"Host: example.test", ua},
+		}}})
+		e.TransactionID = txID
+		return e
+	}
+	const total = 2000 // ~48 MiB of headers, well below MaxOpen (65536)
+	for i := range total {
+		m.Event(httpReq(uint64(i+1), 0))
+	}
+	if m.Overflow == 0 || len(*rows) == 0 {
+		t.Fatalf("expected byte budget overflow before MaxOpen: open=%d emitted=%d overflow=%d", len(m.open), len(*rows), m.Overflow)
+	}
+	if len(m.open) >= total {
+		t.Fatalf("all %d large requests stayed open", len(m.open))
+	}
+	if m.openBytes > m.maxOpenBytes {
+		t.Fatalf("openBytes=%d exceeded budget=%d", m.openBytes, m.maxOpenBytes)
+	}
+
+	// Expiring frees the budget so subsequent requests pair normally again.
+	m.Expire(t0.Add(m.Timeout + time.Second))
+	if len(m.open) != 0 || m.openBytes != 0 || len(*rows) != total {
+		t.Fatalf("after expire: open=%d openBytes=%d emitted=%d want %d", len(m.open), m.openBytes, len(*rows), total)
+	}
+	req := httpReq(99999, m.Timeout+2*time.Second)
+	resp := event("http", "10.0.0.2:80", "10.0.0.1:40000", m.Timeout+2*time.Second+10*time.Millisecond, map[string]any{"Message": map[string]any{"HTTP Response": map[string]any{
+		"FirstLine": map[string]any{"Status": "200", "Message": "OK", "Version": "HTTP/1.1"},
+	}}})
+	resp.TransactionID, resp.ResponseTo, resp.Direction = 99999, 99999, 1
+	m.Event(req)
+	if len(m.open) != 1 || m.openBytes == 0 {
+		t.Fatalf("request after expire did not stay open: open=%d openBytes=%d", len(m.open), m.openBytes)
+	}
+	// Replacing an existing open key keeps openBytes accurate.
+	m.Event(req)
+	m.Event(resp)
+	if len(m.open) != 0 || m.openBytes != 0 || len(*rows) != total+1 {
+		t.Fatalf("paired request: open=%d openBytes=%d emitted=%d", len(m.open), m.openBytes, len(*rows))
+	}
+	if got := (*rows)[len(*rows)-1].(*HTTP); got.StatusCode != 200 || got.Method != "GET" {
+		t.Fatalf("paired row = %+v", got)
 	}
 }
 
