@@ -248,3 +248,20 @@ func TestPlatformFeedSwap(t *testing.T) {
 	}
 	check()
 }
+
+func TestHTTP3RequestHeaders(t *testing.T) {
+	g, r := engine(t, "domain", "omniel.test", "url", "https://omniel.test/a%2Fb")
+	headers := []map[string]any{
+		{"Name": ":scheme", "Value": "https"},
+		{"Name": ":authority", "Value": "omniel.test:443"},
+		{"Name": ":path", "Value": "/a%2Fb"},
+	}
+	g.WriteEvent(0, &shark.Event{Protocol: "http3", Status: "decoded", Session: map[string]any{
+		"HTTP3 Frames": []map[string]any{
+			{"Header Kind": "response", "Headers": headers},
+			{"Header Kind": "request", "Headers": headers},
+			{"Header Kind": "trailers", "Headers": headers},
+		},
+	}})
+	r.check(t, "host", "url")
+}
