@@ -125,8 +125,8 @@ func (a *Agent) Bootstrap(ctx context.Context) (ManagedConfig, error) {
 // an error, also before a restart. Version 0 means none did.
 func (a *Agent) LastApplied() ManagedConfig { return a.readConfig("applied.json") }
 
-// LastStarted returns the last managed configuration that took effect without
-// keys pending a restart. Version 0 means none did.
+// LastStarted returns the last managed configuration the node opened with or
+// that took effect without keys pending a restart. Version 0 means none did.
 func (a *Agent) LastStarted() ManagedConfig { return a.readConfig("started.json") }
 
 func (a *Agent) readConfig(file string) ManagedConfig {
@@ -162,23 +162,33 @@ func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 	a.status = ConfigStatus{Version: cfg.Version, PendingRestart: pending}
 }
 
-// RollbackApplied restores the persisted applied and started configurations
-// to prev (or clears them when prev.Version == 0) and records rejected as
-// failed in heartbeats.
-func (a *Agent) RollbackApplied(prev, rejected ManagedConfig, err error) {
-	if prev.Version != 0 {
-		a.writeConfig("applied.json", prev)
-		a.writeConfig("started.json", prev)
-	} else {
-		os.Remove(a.id.path("applied.json"))
-		os.Remove(a.id.path("started.json"))
+// Starting records that the probe is about to open with boot, where version 0
+// is its local configuration. A non-nil err is why latest, the newest managed
+// configuration, was given up. LastStarted keeps naming a configuration that
+// opened: only Started replaces it.
+func (a *Agent) Starting(latest, boot ManagedConfig, err error) {
+	if err == nil {
+		// Releases without started.json only left applied.json behind.
+		if prev := a.LastApplied(); prev.Version != 0 && a.LastStarted().Version == 0 {
+			a.writeConfig("started.json", prev)
+		}
+		a.writeConfig("applied.json", boot)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.tried = rejected.Version
-	a.status = ConfigStatus{
-		Version: prev.Version,
-		Error:   fmt.Sprintf("version %d: %v", rejected.Version, err),
+	a.tried = latest.Version
+	a.status = ConfigStatus{Version: boot.Version}
+	if err != nil {
+		a.status.Error = fmt.Sprintf("version %d: %v", latest.Version, err)
+	}
+}
+
+// Started records that the node opened with boot. The cached configurations
+// stay as they are when it opened with the local one.
+func (a *Agent) Started(boot ManagedConfig) {
+	if boot.Version != 0 {
+		a.writeConfig("applied.json", boot)
+		a.writeConfig("started.json", boot)
 	}
 }
 

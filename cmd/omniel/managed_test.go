@@ -361,6 +361,7 @@ func TestManagedPendingInterfaceFallbackOnRestart(t *testing.T) {
 	if cfg.Capture.Interface != "lo" {
 		t.Fatalf("initial boot interface = %q, want lo", cfg.Capture.Interface)
 	}
+	mgr.opened()
 	mgr.n = &node{rules: &ruleSwitch{}}
 	mgr.n.rules.on.Store(true)
 
@@ -452,6 +453,7 @@ func TestManagedPendingInterfaceFallbackOnRestart(t *testing.T) {
 	if fcfg.Capture.Interface != "lo" {
 		t.Fatalf("flicker initial boot interface = %q, want lo", fcfg.Capture.Interface)
 	}
+	fmgr.opened()
 	fmgr.n = &node{rules: &ruleSwitch{}}
 	fmgr.n.rules.on.Store(true)
 
@@ -532,6 +534,184 @@ func TestManagedPendingInterfaceFallbackOnRestart(t *testing.T) {
 	if _, nextCfg, err := joinManager(context.Background(), toctouBase); err != nil || nextCfg.Capture.Interface != "lo" {
 		t.Fatalf("toctou subsequent restart: iface=%q err=%v", nextCfg.Capture.Interface, err)
 	}
+}
+
+// The cached configs survive any startup in which nothing opened, and every
+// earlier one is tried before the probe gives up.
+func TestManagedStartKeepsWorkingConfig(t *testing.T) {
+	const token = "0123456789abcdef-token"
+	m, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := m.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(m.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	defer srv.Close()
+	admin := http.NewServeMux()
+	m.RegisterAdmin(admin)
+
+	up := map[string]bool{}
+	origLookup := interfaceByName
+	t.Cleanup(func() { interfaceByName = origLookup })
+	interfaceByName = func(name string) (*net.Interface, error) {
+		isUp, ok := up[name]
+		if !ok {
+			return nil, errors.New("no such network interface")
+		}
+		iface := &net.Interface{Name: name}
+		if isUp {
+			iface.Flags = net.FlagUp
+		}
+		return iface, nil
+	}
+	ctx := context.Background()
+	open := func(n *node, _ context.Context) error { return checkInterface(n.cfg.Capture.Interface) }
+
+	type probe struct {
+		save  func(iface string)
+		join  func() (*managed, Config)
+		start func(want string, open func(*node, context.Context) error) *managed
+	}
+	setup := func(t *testing.T, name string) probe {
+		clear(up)
+		up["nic0"], up["nic1"], up["nic2"] = true, true, true
+		base := defaultConfig()
+		base.Capture.Interface = "missing0"
+		base.Manager = agent.Config{URL: srv.URL, Name: name, Token: token, CASHA256: m.CAFingerprint(), StateDir: t.TempDir()}
+		var p probe
+		p.save = func(iface string) {
+			t.Helper()
+			body, _ := json.Marshal(map[string]string{"yaml": "capture: {interface: " + iface + "}"})
+			rec := httptest.NewRecorder()
+			admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
+			if rec.Code != http.StatusOK {
+				t.Fatal(rec.Body)
+			}
+		}
+		p.join = func() (*managed, Config) {
+			t.Helper()
+			mgr, cfg, err := joinManager(ctx, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return mgr, cfg
+		}
+		p.start = func(want string, open func(*node, context.Context) error) *managed {
+			t.Helper()
+			mgr, cfg := p.join()
+			n, err := openNode(ctx, mgr, cfg, open)
+			if want == "" {
+				if err == nil {
+					t.Fatalf("opened with %q, want an error", n.cfg.Capture.Interface)
+				}
+				return mgr
+			}
+			if err != nil || n.cfg.Capture.Interface != want || mgr.run.Capture.Interface != want {
+				t.Fatalf("start: err = %v, running %q, want %q", err, mgr.run.Capture.Interface, want)
+			}
+			return mgr
+		}
+		return p
+	}
+	// accept hands the running probe the saved config, as a heartbeat does.
+	accept := func(t *testing.T, mgr *managed) {
+		t.Helper()
+		mc, err := mgr.agent.Bootstrap(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending, err := mgr.Apply(mc)
+		if err != nil || !reflect.DeepEqual(pending, []string{"capture.interface"}) {
+			t.Fatalf("apply: pending = %v, err = %v", pending, err)
+		}
+		mgr.agent.Applied(mc, pending, nil)
+	}
+
+	t.Run("same version fails for another reason", func(t *testing.T) {
+		p := setup(t, "k1")
+		p.save("nic0")
+		started := p.start("nic0", open).agent.LastStarted()
+		mgr := p.start("", func(*node, context.Context) error { return errors.New("pcap.dir: not writable") })
+		if a, s := mgr.agent.LastApplied(), mgr.agent.LastStarted(); a != started || s != started {
+			t.Fatalf("cached after the failed start: applied %+v, started %+v, want %+v", a, s, started)
+		}
+		p.save("missing1")
+		p.start("nic0", open)
+	})
+
+	t.Run("pending fallback goes down before open", func(t *testing.T) {
+		p := setup(t, "k2")
+		p.save("nic0")
+		mgr := p.start("nic0", open)
+		started := mgr.agent.LastStarted()
+		p.save("nic1")
+		accept(t, mgr)
+		p.save("missing1")
+
+		mgr, cfg := p.join()
+		if cfg.Capture.Interface != "nic1" || mgr.agent.LastStarted() != started {
+			t.Fatalf("joined with %q, last started %+v", cfg.Capture.Interface, mgr.agent.LastStarted())
+		}
+		up["nic1"] = false
+		if n, err := openNode(ctx, mgr, cfg, open); err != nil || n.cfg.Capture.Interface != "nic0" {
+			t.Fatalf("fallback did not reach nic0: %v", err)
+		}
+		p.start("nic0", open)
+		p.start("nic0", open)
+	})
+
+	t.Run("latest and pending both fail to open", func(t *testing.T) {
+		p := setup(t, "k3")
+		p.save("nic0")
+		mgr := p.start("nic0", open)
+		p.save("nic1")
+		accept(t, mgr)
+		p.save("nic2")
+		var tried []string
+		mgr = p.start("nic0", func(n *node, _ context.Context) error {
+			tried = append(tried, n.cfg.Capture.Interface)
+			if n.cfg.Capture.Interface != "nic0" {
+				return errors.New("capture failed")
+			}
+			return nil
+		})
+		if want := []string{"nic2", "nic1", "nic0"}; !reflect.DeepEqual(tried, want) {
+			t.Fatalf("tried %v, want %v", tried, want)
+		}
+		if mgr.latestErr == nil || !strings.Contains(mgr.latestErr.Error(), "capture failed") {
+			t.Fatalf("latest error = %v", mgr.latestErr)
+		}
+	})
+
+	t.Run("cache of a release without started.json", func(t *testing.T) {
+		p := setup(t, "k4")
+		p.save("nic0")
+		mgr := p.start("nic0", open)
+		if err := os.Remove(filepath.Join(mgr.base.Manager.StateDir, "started.json")); err != nil {
+			t.Fatal(err)
+		}
+		p.save("nic1")
+		p.start("", func(*node, context.Context) error { return errors.New("pcap.dir: not writable") })
+		up["nic1"] = false
+		p.start("nic0", open)
+	})
+
+	t.Run("canceled start", func(t *testing.T) {
+		p := setup(t, "k5")
+		p.save("nic0")
+		mgr, cfg := p.join()
+		cctx, cancel := context.WithCancel(ctx)
+		calls := 0
+		_, err := openNode(cctx, mgr, cfg, func(*node, context.Context) error { calls++; cancel(); return cctx.Err() })
+		if !errors.Is(err, context.Canceled) || calls != 1 {
+			t.Fatalf("calls = %d, err = %v", calls, err)
+		}
+	})
 }
 
 func TestManagedIntel(t *testing.T) {

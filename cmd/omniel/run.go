@@ -62,30 +62,43 @@ func run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("manager: %w", err)
 	}
-	n := &node{cfg: cfg, mgr: mgr}
-	if err := n.open(ctx); err != nil {
-		openErr := err
-		closeErr := n.close()
-		if mgr == nil {
-			return errors.Join(openErr, closeErr)
-		}
-		fallbackCfg, ok := mgr.rollbackStart(openErr)
-		if !ok {
-			return errors.Join(openErr, closeErr)
-		}
-		slog.Error("managed config failed to open, retrying with fallback config",
-			"interface", cfg.Capture.Interface, "fallback_interface", fallbackCfg.Capture.Interface, "err", openErr)
-		n = &node{cfg: fallbackCfg, mgr: mgr}
-		if err := n.open(ctx); err != nil {
-			return errors.Join(err, n.close())
-		}
-		cfg = fallbackCfg
+	n, err := openNode(ctx, mgr, cfg, (*node).open)
+	if err != nil {
+		return err
 	}
+	cfg = n.cfg
 	slog.Info("omniel started", "interface", cfg.Capture.Interface, "cores", cfg.Capture.Cores,
 		"fanout_id", cfg.Capture.FanoutID, "pcap_dir", cfg.PCAP.Dir, "pcap_max", cfg.PCAP.MaxSize,
 		"clickhouse", cfg.ClickHouse.Addr, "listen", n.ln.Addr().String(), "eve", cfg.Detect.Eve)
 	err = n.serve(ctx)
 	return errors.Join(err, n.close())
+}
+
+// openNode opens a node with cfg or, on a managed probe, with the first
+// fallback that opens.
+func openNode(ctx context.Context, mgr *managed, cfg Config, open func(*node, context.Context) error) (*node, error) {
+	var errs []error
+	for {
+		n := &node{cfg: cfg, mgr: mgr}
+		err := open(n, ctx)
+		if err == nil {
+			if mgr != nil {
+				mgr.opened()
+			}
+			return n, nil
+		}
+		errs = append(errs, err, n.close())
+		if mgr == nil || ctx.Err() != nil {
+			return nil, errors.Join(errs...)
+		}
+		next, ok := mgr.rollbackStart(err)
+		if !ok {
+			return nil, errors.Join(errs...)
+		}
+		slog.Error("config failed to open, retrying with a fallback",
+			"interface", cfg.Capture.Interface, "fallback_interface", next.Capture.Interface, "fallback_version", mgr.boot.Version, "err", err)
+		cfg = next
+	}
 }
 
 // open checks the environment and opens every component. Capture opens

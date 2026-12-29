@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -57,20 +58,27 @@ var hotKeys = map[string]func(n *node, run *Config, next Config) error{
 // managed connects a node to omniel-manager. The agent calls Status and
 // Apply from its heartbeat goroutine only.
 type managed struct {
-	agent       *agent.Agent
-	base        Config // file and flags, before the managed overlay
-	run         Config // in effect: started with, plus hot changes
-	bootMC      agent.ManagedConfig
-	prevStarted agent.ManagedConfig
-	n           *node
-	started     time.Time
-	prev        []capture.CoreStats
-	prevAt      time.Time
+	agent   *agent.Agent
+	base    Config // file and flags, before the managed overlay
+	run     Config // in effect: started with, plus hot changes
+	n       *node
+	started time.Time
+	prev    []capture.CoreStats
+	prevAt  time.Time
+
+	// Startup only.
+	latest    agent.ManagedConfig   // newest managed config, version 0 if none
+	latestErr error                 // why latest was given up
+	boot      agent.ManagedConfig   // what run comes from, version 0 for the local config
+	earlier   []agent.ManagedConfig // left to try before the local config
+	refs      []string              // interfaces of the configs known before latest
+	localUsed bool
+	failed    []Config // did not open
 }
 
 // joinManager enrolls with the manager if one is configured and returns
 // the configuration to start with: the managed overlay on top of cfg, or
-// fallbackConfig when the overlay is unusable.
+// the first usable fallback when the overlay is unusable.
 func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if cfg.Manager.URL == "" {
 		return nil, cfg, nil
@@ -90,15 +98,17 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if mc.Version == 0 {
 		return m, cfg, nil
 	}
-	prevStarted := ag.LastStarted()
-	if prevStarted.Version == 0 {
-		prevStarted = ag.LastApplied()
+	m.latest, m.boot = mc, mc
+	for _, c := range []agent.ManagedConfig{ag.LastApplied(), ag.LastStarted()} {
+		if c.Version != 0 && c != mc && !slices.Contains(m.earlier, c) {
+			m.earlier = append(m.earlier, c)
+		}
 	}
-	refs := managedRefInterfaces(ag, cfg)
-	eff, err := overlayFor(cfg, mc, refs...)
-	version := mc.Version
+	m.refs = managedRefInterfaces(ag, cfg)
+	eff, err := overlayFor(cfg, mc, m.refs...)
 	if err != nil {
-		eff, version = fallbackConfig(ag, cfg, mc, refs)
+		m.latestErr = err
+		eff, _ = m.nextFallback() // the local config is always left
 	}
 	if eff.Log != cfg.Log {
 		log, err := newLogger(eff.Log)
@@ -107,13 +117,11 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		}
 		slog.SetDefault(log)
 	}
-	ag.Applied(mc, nil, err)
+	ag.Starting(mc, m.boot, err)
 	if err != nil {
 		slog.Error("managed config rejected, starting with an earlier one or the local config",
-			"version", mc.Version, "using", version, "database", eff.ClickHouse.Database, "err", err)
+			"version", mc.Version, "using", m.boot.Version, "database", eff.ClickHouse.Database, "err", err)
 	} else {
-		m.prevStarted = prevStarted
-		m.bootMC = mc
 		slog.Info("managed config loaded", "probe", ag.Name(), "version", mc.Version)
 	}
 	m.run = eff
@@ -136,32 +144,39 @@ func managedRefInterfaces(ag *agent.Agent, base Config) []string {
 	return refs
 }
 
-// fallbackConfig is what a probe starts with when it rejects mc: the last
-// managed config it accepted (or the last one that took effect without a
-// pending restart if the pending one is unusable), or else, as version 0,
-// cfg with the database mc assigns. The local ttl_days may be shorter than
-// the one the logs there were kept with, so it only applies to new tables.
-func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig, refs []string) (Config, uint64) {
-	lastApplied := ag.LastApplied()
-	lastStarted := ag.LastStarted()
-	if lastApplied.Version != 0 {
-		checkRefs := make([]string, 0, len(refs)+1)
-		checkRefs = append(checkRefs, refs...)
-		checkRefs = append(checkRefs, cfg.Capture.Interface)
-		if eff, err := overlayFor(cfg, lastApplied, checkRefs...); err == nil {
-			ag.Applied(lastApplied, nil, nil)
-			return eff, lastApplied.Version
+// nextFallback returns what a probe starts with when it gives up the latest
+// managed config, and on later calls when that did not open either: the last
+// managed config it accepted, then the last one it ran with, then the local
+// config with the database the latest one assigns.
+func (m *managed) nextFallback() (Config, bool) {
+	refs := append([]string{m.base.Capture.Interface}, m.refs...)
+	for len(m.earlier) > 0 {
+		mc := m.earlier[0]
+		m.earlier = m.earlier[1:]
+		if eff, err := overlayFor(m.base, mc, refs...); err == nil && !m.hasFailed(eff) {
+			m.boot = mc
+			return eff, true
 		}
 	}
-	if lastStarted.Version != 0 && lastStarted.Version != lastApplied.Version {
-		if eff, err := overlay(cfg, lastStarted); err == nil {
-			ag.Applied(lastStarted, nil, nil)
-			return eff, lastStarted.Version
-		}
+	if m.localUsed {
+		return Config{}, false
 	}
-	return localFallbackConfig(cfg, mc), 0
+	m.localUsed = true
+	eff := localFallbackConfig(m.base, m.latest)
+	if m.hasFailed(eff) {
+		return Config{}, false
+	}
+	m.boot = agent.ManagedConfig{}
+	return eff, true
 }
 
+func (m *managed) hasFailed(c Config) bool {
+	return slices.ContainsFunc(m.failed, func(f Config) bool { return reflect.DeepEqual(f, c) })
+}
+
+// localFallbackConfig is cfg with the database mc assigns. The local ttl_days
+// may be shorter than the one the logs there were kept with, so it only
+// applies to new tables.
 func localFallbackConfig(cfg Config, mc agent.ManagedConfig) Config {
 	var doc struct {
 		ClickHouse struct {
@@ -175,42 +190,34 @@ func localFallbackConfig(cfg Config, mc agent.ManagedConfig) Config {
 	return cfg
 }
 
-// rollbackStart restores the last working managed configuration (or the local
-// fallback) when opening the node fails with a newly applied startup config.
+// rollbackStart returns the next configuration to try after the node failed to
+// open with the current one, or false when none is left. The cached managed
+// configurations stay until one of them opens (see opened), so that a failure
+// unrelated to the configuration cannot lose a working one.
 func (m *managed) rollbackStart(openErr error) (Config, bool) {
-	if m.bootMC.Version == 0 {
+	if m.latest.Version == 0 {
 		return Config{}, false
 	}
-	bootMC := m.bootMC
-	m.bootMC = agent.ManagedConfig{}
-
-	prev := m.prevStarted
-	if prev.Version == bootMC.Version {
-		prev = agent.ManagedConfig{}
+	if m.latestErr == nil {
+		m.latestErr = openErr
 	}
-	var fallback Config
-	if prev.Version != 0 {
-		if eff, err := overlay(m.base, prev); err == nil {
-			fallback = eff
-		} else {
-			prev = agent.ManagedConfig{}
-		}
-	}
-	if prev.Version == 0 {
-		fallback = localFallbackConfig(m.base, bootMC)
-	}
-	m.agent.RollbackApplied(prev, bootMC, openErr)
-	if reflect.DeepEqual(fallback, m.run) {
+	m.failed = append(m.failed, m.run)
+	next, ok := m.nextFallback()
+	if !ok {
 		return Config{}, false
 	}
-	if fallback.Log != m.run.Log {
-		if log, err := newLogger(fallback.Log); err == nil {
+	m.agent.Starting(m.latest, m.boot, m.latestErr)
+	if next.Log != m.run.Log {
+		if log, err := newLogger(next.Log); err == nil {
 			slog.SetDefault(log)
 		}
 	}
-	m.run = fallback
-	return fallback, true
+	m.run = next
+	return next, true
 }
+
+// opened records that the node opened with the current configuration.
+func (m *managed) opened() { m.agent.Started(m.boot) }
 
 // overlay decodes the managed YAML over base, like the file over defaults.
 func overlay(base Config, mc agent.ManagedConfig) (Config, error) {

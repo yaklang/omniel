@@ -65,10 +65,10 @@ another one fetches it and lays it over its local file and flags:
 - any other changed key is reported as pending a restart and applies on
   the next start;
 - a document that fails to decode or validate is rejected as a whole; the
-  probe keeps running and reports the error. If it restarts meanwhile, it
-  starts with the last configuration it accepted, or without one with its
-  local configuration and the database assigned by the manager. In the
-  latter case existing tables keep their retention and the local
+  probe keeps running and reports the error. If it restarts meanwhile, or
+  fails to open with the document, it tries the last configuration it
+  accepted, then the last one it ran with, then its local configuration
+  with the database assigned by the manager. In the latter case existing tables keep their retention and the local
   `clickhouse.ttl_days` only applies to tables created by that start, so no
   stored logs expire early. The next start with an accepted configuration
   sets `clickhouse.ttl_days` on every table again; until then it is
