@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	pollHold     = 25 * time.Second // below the agent's 30s poll timeout
-	taskStartMax = 30 * time.Second // probe must start answering within this
+	pollHold      = 25 * time.Second // below the agent's 30s poll timeout
+	taskStartMax  = 30 * time.Second // probe must start answering within this
+	maxProbeTasks = 8                // queued and running PCAP exports per probe
 )
 
 // task is a PCAP retrieval waiting for its probe. The probe's upload is
@@ -72,6 +73,10 @@ func (m *Manager) ExportFrom(ctx context.Context, probe string, dst io.Writer, q
 	if !m.online(lp) {
 		m.mu.Unlock()
 		return fmt.Errorf("probe %s is offline", probe)
+	}
+	if m.inFlightLocked(probe) >= maxProbeTasks {
+		m.mu.Unlock()
+		return fmt.Errorf("probe %s has too many PCAP requests in flight", probe)
 	}
 	select {
 	case lp.queue <- t:
@@ -228,6 +233,16 @@ func (m *Manager) LiveSnapshot(context.Context) (*api.LiveMetrics, error) {
 		out.DropRate = 1 - out.PPS/received
 	}
 	return &out, nil
+}
+
+func (m *Manager) inFlightLocked(probe string) int {
+	n := 0
+	for _, t := range m.tasks {
+		if t.probe == probe {
+			n++
+		}
+	}
+	return n
 }
 
 func newID() string {

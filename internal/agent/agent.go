@@ -55,9 +55,10 @@ type Node interface {
 }
 
 const (
-	requestTimeout = 15 * time.Second
-	pollWait       = 30 * time.Second // the manager answers a poll within 25s
-	retryDelay     = 5 * time.Second
+	requestTimeout     = 15 * time.Second
+	pollWait           = 30 * time.Second // the manager answers a poll within 25s
+	retryDelay         = 5 * time.Second
+	maxConcurrentTasks = 8
 )
 
 // Agent is a probe's connection to the manager.
@@ -377,21 +378,33 @@ func doJSON(ctx context.Context, c *http.Client, method, u string, in, out any) 
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// pollTasks long-polls the manager and runs each task concurrently.
+// pollTasks long-polls the manager and runs tasks with bounded concurrency.
 func (a *Agent) pollTasks(ctx context.Context, node Node) {
+	sem := make(chan struct{}, maxConcurrentTasks)
 	for ctx.Err() == nil {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		var t Task
 		pctx, cancel := context.WithTimeout(ctx, pollWait)
 		err := a.call(pctx, http.MethodGet, PathTasks, nil, &t)
 		cancel()
 		switch {
 		case err != nil:
+			<-sem
 			select {
 			case <-ctx.Done():
 			case <-time.After(retryDelay):
 			}
 		case t.ID != "":
-			go a.runTask(ctx, node, t)
+			go func(t Task) {
+				defer func() { <-sem }()
+				a.runTask(ctx, node, t)
+			}(t)
+		default:
+			<-sem
 		}
 	}
 }
@@ -399,9 +412,18 @@ func (a *Agent) pollTasks(ctx context.Context, node Node) {
 // runTask streams the PCAP export as the request body. An error before the
 // first byte goes back as HeaderError; a later one truncates the upload.
 func (a *Agent) runTask(ctx context.Context, node Node, t Task) {
+	tctx, cancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
-	go func() { pw.CloseWithError(node.ExportPCAP(ctx, pw, t.PCAP)) }()
-	defer pr.Close()
+	exportDone := make(chan struct{})
+	go func() {
+		defer close(exportDone)
+		pw.CloseWithError(node.ExportPCAP(tctx, pw, t.PCAP))
+	}()
+	defer func() {
+		cancel()
+		pr.Close()
+		<-exportDone
+	}()
 	br := bufio.NewReaderSize(pr, 64<<10)
 	var body io.Reader = br
 	class := ""

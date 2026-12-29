@@ -301,7 +301,7 @@ func (m *Manager) handleConfig(w http.ResponseWriter, _ *http.Request, name stri
 func (m *Manager) liveLocked(name string) *liveProbe {
 	lp := m.live[name]
 	if lp == nil {
-		lp = &liveProbe{queue: make(chan *task, 8)}
+		lp = &liveProbe{queue: make(chan *task, maxProbeTasks)}
 		m.live[name] = lp
 	}
 	return lp

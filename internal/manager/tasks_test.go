@@ -357,3 +357,128 @@ func TestLiveSnapshotSumsActiveFlows(t *testing.T) {
 		t.Fatalf("active flows %d, total flows %d, want 12 and 60", got.ActiveFlows, got.TotalFlows)
 	}
 }
+
+type blockingExportNode struct {
+	fakeNode
+	started  chan struct{}
+	release  chan struct{}
+	inFlight atomic.Int32
+	peak     atomic.Int32
+}
+
+func (n *blockingExportNode) ExportPCAP(ctx context.Context, dst io.Writer, _ pcapstore.Query) error {
+	cur := n.inFlight.Add(1)
+	for {
+		p := n.peak.Load()
+		if cur <= p || n.peak.CompareAndSwap(p, cur) {
+			break
+		}
+	}
+	defer n.inFlight.Add(-1)
+	select {
+	case n.started <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-n.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	_, err := io.WriteString(dst, "pcap")
+	return err
+}
+
+func TestExportLimitsInFlightPerProbe(t *testing.T) {
+	node := &blockingExportNode{
+		started: make(chan struct{}, 32),
+		release: make(chan struct{}),
+	}
+	m, uploads := startUploads(t, true, node)
+	drainStop := make(chan struct{})
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			select {
+			case <-uploads:
+			case <-drainStop:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(drainStop)
+		<-drainDone
+	})
+
+	const limit = maxProbeTasks
+	firstErrs := make(chan error, limit)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for range limit {
+		go func() {
+			firstErrs <- m.ExportFrom(ctx, "p1", io.Discard, pcapstore.Query{CommunityID: "1:x"})
+		}()
+	}
+
+	wait := time.After(10 * time.Second)
+	for i := range limit {
+		select {
+		case <-node.started:
+		case <-wait:
+			t.Fatalf("only %d of %d exports started on probe", i, limit)
+		}
+	}
+
+	// All slots are now in flight on the probe and the poll queue is empty.
+	// Additional exports for the same probe must be rejected immediately.
+	const extra = 8
+	extraCtx, extraCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer extraCancel()
+	var extraWG sync.WaitGroup
+	extraErrs := make(chan error, extra)
+	for range extra {
+		extraWG.Add(1)
+		go func() {
+			defer extraWG.Done()
+			extraErrs <- m.ExportFrom(extraCtx, "p1", io.Discard, pcapstore.Query{CommunityID: "1:x"})
+		}()
+	}
+	extraWG.Wait()
+	close(extraErrs)
+
+	rejected := 0
+	for err := range extraErrs {
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			rejected++
+		}
+	}
+
+	m.mu.Lock()
+	activeTasks := len(m.tasks)
+	m.mu.Unlock()
+	peak := node.peak.Load()
+
+	close(node.release)
+	for range limit {
+		if err := <-firstErrs; err != nil {
+			t.Errorf("initial export failed: %v", err)
+		}
+	}
+
+	if rejected != extra {
+		t.Fatalf("rejected %d of %d excess exports, peak_in_flight=%d active_tasks=%d", rejected, extra, peak, activeTasks)
+	}
+	if peak > limit {
+		t.Fatalf("peak in-flight exports on probe = %d, want <= %d", peak, limit)
+	}
+	if activeTasks > limit {
+		t.Fatalf("manager active tasks = %d, want <= %d", activeTasks, limit)
+	}
+
+	// After the in-flight exports finish, new requests succeed again.
+	if err := m.ExportFrom(context.Background(), "p1", io.Discard, pcapstore.Query{CommunityID: "1:x"}); err != nil {
+		t.Fatalf("export after release failed: %v", err)
+	}
+}
