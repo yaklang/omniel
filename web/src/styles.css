@@ -1,4 +1,4 @@
-/* 三个产品共用的设计变量，取值与说明见 UI-SPEC.md；改一处要三边一起改。 */
+/* Console theme tokens */
 :root {
   --sans: Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif;
   --mono: 'SFMono-Regular', 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
@@ -20,7 +20,7 @@
   --on-brand: #ffffff;
 
   --ok: #147a39;
-  --ok-soft: #e7f6ec;
+  --ok-soft: #e8f6ec;
   --warn: #b45309;
   --warn-soft: #fef3e2;
   --bad: #b91c1c;
