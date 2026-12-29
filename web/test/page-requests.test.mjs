@@ -177,6 +177,31 @@ const overview = (buckets) => ({
   },
 });
 
+for (const component of [ProtocolsPage, AlertsPage, OverviewPage]) {
+  test(`${component.name}: only the manager shows the probe for each event`, async () => {
+    const items = ['east', 'west'].map((probe) => ({
+      id: 'same', probe, ts_ns: 1, severity: 'low', type: 'alert', protocol: 'dns', fields: { query: 'example.org' },
+    }));
+    await act(async () => root.render(createElement(component, { manager: true })));
+    await requests[0].reply(component === OverviewPage
+      ? { ...overview(1), recent_alerts: items }
+      : { ...result(2), items });
+
+    const table = document.querySelector('table');
+    if (component === ProtocolsPage) {
+      await act(async () => table.tBodies[0].rows[0].click());
+      assert.equal(table.querySelectorAll('.pt-tree').length, 1);
+      assert.equal(table.querySelector('td[colspan]').colSpan, table.tHead.rows[0].cells.length);
+    }
+    const column = [...table.querySelectorAll('th')].findIndex((th) => th.textContent === '探针');
+    assert.ok(column >= 0);
+    assert.deepEqual([...table.tBodies[0].rows].filter((row) => row.cells.length > 1)
+      .map((row) => row.cells[column].textContent), ['east', 'west']);
+    await render(component);
+    assert.doesNotMatch(table.tHead.textContent, /探针/);
+  });
+}
+
 for (const [component, action] of [
   [ProtocolsPage, 'button'],
   [AlertsPage, 'button'],

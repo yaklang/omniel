@@ -213,6 +213,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   <thead>
                     <tr>
                       <th>等级</th>
+                      {manager && <th>探针</th>}
                       <th>签名</th>
                       <th>端点</th>
                     </tr>
@@ -220,14 +221,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   <tbody>
                     {data.recent_alerts.length === 0 ? (
                       <tr>
-                        <td colSpan={3} className="empty-inline">
+                        <td colSpan={manager ? 4 : 3} className="empty-inline">
                           暂无告警
                         </td>
                       </tr>
                     ) : (
                       data.recent_alerts.map((al) => (
                         <tr
-                          key={al.id}
+                          key={`${al.probe}/${al.id}`}
                           className={onOpenFlow ? 'clickable' : ''}
                           onClick={() => onOpenFlow?.(al.community_id, al.probe)}
                         >
@@ -236,6 +237,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                               {severityLabel(al.severity)}
                             </span>
                           </td>
+                          {manager && <td className="mono">{al.probe}</td>}
                           <td style={{ maxWidth: 280 }}>
                             <div
                               style={{
