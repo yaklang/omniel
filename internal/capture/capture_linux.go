@@ -61,7 +61,7 @@ func Open(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	filter, err := compileBPFForInterface(cfg.Interface, link, cfg.BPF, true)
+	filter, inlineOnly, err := compileBPFForInterface(cfg.Interface, link, cfg.BPF, true)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +86,9 @@ func Open(cfg Config) (*Engine, error) {
 			e.close()
 			return nil, fmt.Errorf("core %d: BPF filter: %w", core, err)
 		}
+	}
+	if inlineOnly {
+		warnInlineOnly()
 	}
 	return e, nil
 }

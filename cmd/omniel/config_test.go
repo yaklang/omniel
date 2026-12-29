@@ -271,14 +271,19 @@ func TestLongVLANBPFConfig(t *testing.T) {
 		for i := 0; i < n; i++ {
 			addrs[i] = fmt.Sprintf("10.%d.%d.%d", i%17, i/127, 1+i%127)
 		}
-		return "vlan 10 and (ip host " + strings.Join(addrs, " or ") + ")"
+		return "(ip host " + strings.Join(addrs, " or ") + ")"
 	}
 	base := defaultConfig()
 	base.Capture.Interface = "lo"
-	if _, err := overlay(base, agent.ManagedConfig{YAML: fmt.Sprintf("capture:\n  bpf: %q\n", buildExpr(600))}); err != nil {
-		t.Fatalf("600-host VLAN YAML rejected: %v", err)
+	for _, expr := range []string{
+		"vlan 10 and " + buildExpr(600),
+		buildExpr(600) + " or (vlan 10 and udp port 53)",
+	} {
+		if _, err := overlay(base, agent.ManagedConfig{YAML: fmt.Sprintf("capture:\n  bpf: %q\n", expr)}); err != nil {
+			t.Errorf("600-host VLAN YAML rejected: %v", err)
+		}
 	}
-	if _, err := overlay(base, agent.ManagedConfig{YAML: fmt.Sprintf("capture:\n  bpf: %q\n", buildExpr(1500))}); err == nil || !strings.Contains(err.Error(), "capture.bpf:") {
+	if _, err := overlay(base, agent.ManagedConfig{YAML: fmt.Sprintf("capture:\n  bpf: %q\n", "vlan 10 and "+buildExpr(1500))}); err == nil || !strings.Contains(err.Error(), "capture.bpf:") {
 		t.Fatalf("1500-host VLAN YAML: got %v, want capture.bpf limit error", err)
 	}
 }
