@@ -18,6 +18,7 @@ import (
 
 	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/intel"
 	"github.com/yaklang/omniel/internal/manager"
 	"github.com/yaklang/omniel/internal/pcapstore"
 )
@@ -85,6 +86,14 @@ func TestManagedIntel(t *testing.T) {
 	pending, err := m.Apply(agent.ManagedConfig{YAML: doc})
 	if err != nil || !reflect.DeepEqual(pending, []string{"intel"}) {
 		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+
+	// A local source that became unreadable does not block other changes.
+	base.Intel = []intel.Source{{Name: "local", Path: path + ".missing"}}
+	m = &managed{base: base, run: base, n: &node{rules: &ruleSwitch{}}}
+	m.n.rules.on.Store(true)
+	if _, err := m.Apply(agent.ManagedConfig{YAML: "detect: {rules: false}"}); err != nil || m.n.rules.on.Load() {
+		t.Fatalf("rules = %v, err = %v", m.n.rules.on.Load(), err)
 	}
 }
 

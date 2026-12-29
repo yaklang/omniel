@@ -153,8 +153,12 @@ func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
 	if err := c.validate(); err != nil {
 		return base, err
 	}
-	if err := intel.ValidateSources(c.Intel); err != nil {
-		return base, err
+	// Sources of the local file alone must not block unrelated changes: a
+	// running engine keeps its indicators while such a file is unreadable.
+	if !reflect.DeepEqual(c.Intel, base.Intel) {
+		if err := intel.ValidateSources(c.Intel); err != nil {
+			return base, err
+		}
 	}
 	return c, nil
 }
