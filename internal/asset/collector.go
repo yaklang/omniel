@@ -62,6 +62,9 @@ type Config struct {
 	// Networks limits the inventory to these prefixes; empty means every
 	// unicast address. The broadcast address of an IPv4 prefix is left out.
 	Networks []netip.Prefix
+	// Only configured DHCP peers may confirm leases for other addresses.
+	TrustedDHCPServers []netip.Addr
+	TrustedDHCPRelays  []netip.Addr
 	// MaxHosts bounds hosts and services each core buffers between drains
 	// [65536]; updates for further keys are dropped and counted.
 	MaxHosts int
@@ -109,7 +112,9 @@ func (c *Collector) dhcpTake(k dhcpKey, lease dhcpLease) (dhcpClient, bool) {
 	c.dhcpMu.Lock()
 	defer c.dhcpMu.Unlock()
 	v, ok := c.dhcp[k]
-	if !ok || v.lease != lease {
+	// INIT-REBOOT requests leave the choice of server open.
+	if !ok || v.lease.ip != lease.ip || v.lease.relay != lease.relay ||
+		(v.lease.server.IsValid() && v.lease.server != lease.server) {
 		return dhcpClient{}, false
 	}
 	delete(c.dhcp, k)

@@ -168,11 +168,37 @@ func TestDHCPAttribution(t *testing.T) {
 	ack := msg(5, 1, server, none, "192.0.2.5", "b")
 	wrongAddress := msg(3, 1, "0.0.0.0:68", none, none, "b")
 	wrongAddress.Fields["Requested IP"] = "192.0.2.6"
-	noServer := msg(3, 1, "0.0.0.0:68", none, none, "b")
+	noServer := msg(3, 1, "0.0.0.0:68", none, none, "a")
 	delete(noServer.Fields, "Server Identifier")
 	noAddress := msg(3, 1, "0.0.0.0:68", none, none, "b")
 	delete(noAddress.Fields, "Requested IP")
 	otherServer := msg(5, 1, "192.0.2.253:67", none, "192.0.2.5", "")
+	forwarded := msg(5, 1, "192.0.2.1:67", none, "192.0.2.5", "")
+	forwarded.Fields["Relay IP"], forwarded.Fields["Server Identifier"] = "192.0.2.1", "192.0.2.254"
+	unicast := *forwarded
+	unicast.Destination = "192.0.2.5:68"
+	routed := msg(3, 1, "198.51.100.1:67", none, none, "a")
+	routed.Destination, routed.Fields["Relay IP"], routed.Fields["Requested IP"] = server, "192.0.2.1", "192.0.2.5"
+	routed.Fields["Server Identifier"] = "192.0.2.254"
+	servers := []netip.Addr{netip.MustParseAddr("192.0.2.254"), netip.MustParseAddr("192.0.2.252")}
+	relays := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1")}
+	for name, tc := range map[string]struct {
+		cfg      Config
+		req, ack *shark.Event
+	}{
+		"broadcast":      {Config{}, request, ack},
+		"relay":          {Config{}, relayRequest, relayAck},
+		"server only":    {Config{TrustedDHCPServers: servers}, request, forwarded},
+		"relay only":     {Config{TrustedDHCPRelays: relays}, relayRequest, relayAck},
+		"unknown uplink": {Config{TrustedDHCPServers: servers, TrustedDHCPRelays: relays[:1]}, routed, relayAck},
+	} {
+		c := NewCollector(tc.cfg)
+		c.WriteEvent(0, tc.req)
+		c.WriteEvent(0, tc.ack)
+		if hosts, _ := drain(t, c); len(hosts) != 0 {
+			t.Errorf("%s: got hosts %v, pending %d", name, hosts, len(c.dhcp))
+		}
+	}
 	for name, tc := range map[string]struct {
 		events []*shark.Event
 		names  []string
@@ -187,14 +213,20 @@ func TestDHCPAttribution(t *testing.T) {
 		"no request":           {[]*shark.Event{ack}, nil, false},
 		"wrong address":        {[]*shark.Event{wrongAddress, ack}, nil, false},
 		"no requested address": {[]*shark.Event{noAddress, ack}, nil, false},
-		"no selected server":   {[]*shark.Event{noServer, ack}, nil, false},
+		"init reboot":          {[]*shark.Event{noServer, ack}, []string{"a"}, true},
+		"relay to broadcast":   {[]*shark.Event{request, forwarded}, []string{"a"}, true},
+		"relay to client":      {[]*shark.Event{request, &unicast}, []string{"a"}, true},
+		"routed relay":         {[]*shark.Event{routed, relayAck}, []string{"a"}, true},
+		"relay destination":    {[]*shark.Event{routed, ack}, nil, false},
+		"untrusted reboot":     {[]*shark.Event{noServer, otherServer}, nil, false},
+		"not selected":         {[]*shark.Event{request, msg(5, 1, "192.0.2.252:67", none, "192.0.2.5", "")}, nil, false},
 		"wrong server":         {[]*shark.Event{request, otherServer}, nil, false},
 		"matching reply later": {[]*shark.Event{request, otherServer, ack}, []string{"a"}, true},
 		"unrelated sender":     {[]*shark.Event{msg(3, 1, "192.0.2.9:68", none, none, "b"), ack}, nil, false},
 		"not a server":         {[]*shark.Event{request, msg(5, 1, "192.0.2.254:40000", "192.0.2.5", none, "b")}, nil, false},
 		"other sender":         {[]*shark.Event{msg(3, 1, "192.0.2.9:68", "192.0.2.5", none, "b")}, nil, false},
 	} {
-		c := NewCollector(Config{Cores: 2})
+		c := NewCollector(Config{Cores: 2, TrustedDHCPServers: servers, TrustedDHCPRelays: relays})
 		for i, e := range tc.events {
 			c.WriteEvent(i%2, e)
 		}
@@ -217,7 +249,7 @@ func TestDHCPPendingAcrossDrain(t *testing.T) {
 		"Requested IP": "192.0.2.5", "Server Identifier": "192.0.2.254", "Hostname": []byte("a")}, nil, nil)
 	ack := event("dhcp", "udp", "192.0.2.254:67", "255.255.255.255:68", map[string]any{"Message Type": uint8(5), "Xid": uint32(1), "CHADDR": mac,
 		"Offered IP": "192.0.2.5"}, nil, nil)
-	c := NewCollector(Config{})
+	c := NewCollector(Config{TrustedDHCPServers: []netip.Addr{netip.MustParseAddr("192.0.2.254")}})
 	c.WriteEvent(0, request)
 	c.Drain()
 	c.Drain()
@@ -247,7 +279,7 @@ func TestDHCPPendingAcrossDrain(t *testing.T) {
 }
 
 func TestIdentity(t *testing.T) {
-	c := NewCollector(Config{Cores: 2})
+	c := NewCollector(Config{Cores: 2, TrustedDHCPServers: []netip.Addr{netip.MustParseAddr("192.0.2.16")}})
 	mac := []byte{0x00, 0x51, 0x8a, 0x93, 0xd2, 0xf6}
 	events := []*shark.Event{
 		// DHCP: the request names the client, the ACK on another core gives its address.

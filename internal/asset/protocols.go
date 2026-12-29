@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -130,19 +131,11 @@ func dhcp(m *msg) {
 				}
 				ip = offered
 			}
-			if server := dhcpAddr(f["Server Identifier"]); server.IsValid() && server != m.src {
+			lease, ok := m.dhcpAck(f, ip)
+			if !ok {
 				return
 			}
-			relay := dhcpAddr(f["Relay IP"])
-			if relay.IsValid() {
-				if m.dport != 67 || m.dst != relay {
-					return
-				}
-			} else if m.dport != 68 || (m.dst != ip && m.dst != broadcast) {
-				return
-			}
-			var ok bool
-			client, ok = m.c.dhcpTake(key, dhcpLease{ip, m.src, relay})
+			client, ok = m.c.dhcpTake(key, lease)
 			if !ok {
 				return
 			}
@@ -164,16 +157,22 @@ func dhcp(m *msg) {
 	})
 }
 
-// A broadcast REQUEST selects a server by option 54. A relay also
-// identifies the server by the unicast destination of its forwarded request.
+// INIT-REBOOT broadcasts omit the server identifier. A relay selects
+// the server by destination and may forward from a different interface.
 func (m *msg) dhcpRequest(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
+	cfg := &m.c.cfg
 	server, relay := dhcpAddr(f["Server Identifier"]), dhcpAddr(f["Relay IP"])
 	if relay.IsValid() {
-		if m.sport != 67 || m.src != relay || m.dst == relay || (server.IsValid() && server != m.dst) {
+		if m.sport != 67 || !slices.Contains(cfg.TrustedDHCPRelays, m.src) ||
+			!slices.Contains(cfg.TrustedDHCPRelays, relay) || m.dst == relay ||
+			(server.IsValid() && server != m.dst) {
 			return dhcpLease{}, false
 		}
 		server = m.dst
 	} else if m.sport != 68 || m.src != netip.IPv4Unspecified() || m.dst != broadcast || ip.IsValid() {
+		return dhcpLease{}, false
+	}
+	if len(cfg.TrustedDHCPServers) == 0 || (server.IsValid() && !slices.Contains(cfg.TrustedDHCPServers, server)) {
 		return dhcpLease{}, false
 	}
 	if requested := dhcpAddr(f["Requested IP"]); requested.IsValid() {
@@ -182,7 +181,35 @@ func (m *msg) dhcpRequest(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
 		}
 		ip = requested
 	}
-	return dhcpLease{ip, server, relay}, ip.IsGlobalUnicast() && server.IsGlobalUnicast()
+	return dhcpLease{ip, server, relay}, ip.IsGlobalUnicast()
+}
+
+func (m *msg) dhcpAck(f map[string]any, ip netip.Addr) (dhcpLease, bool) {
+	cfg := &m.c.cfg
+	server, relay := dhcpAddr(f["Server Identifier"]), dhcpAddr(f["Relay IP"])
+	if relay.IsValid() && !slices.Contains(cfg.TrustedDHCPRelays, relay) {
+		return dhcpLease{}, false
+	}
+	switch m.dport {
+	case 67: // Server to relay.
+		if !relay.IsValid() || m.dst != relay {
+			return dhcpLease{}, false
+		}
+	case 68: // On the client link, the original broadcast had no relay.
+		if m.dst != ip && m.dst != broadcast {
+			return dhcpLease{}, false
+		}
+		if relay.IsValid() && m.src == relay {
+			return dhcpLease{ip: ip, server: server}, slices.Contains(cfg.TrustedDHCPServers, server)
+		}
+		relay = netip.Addr{}
+	default:
+		return dhcpLease{}, false
+	}
+	if server.IsValid() && server != m.src {
+		return dhcpLease{}, false
+	}
+	return dhcpLease{ip, m.src, relay}, slices.Contains(cfg.TrustedDHCPServers, m.src)
 }
 
 func dhcpAddr(v any) netip.Addr {

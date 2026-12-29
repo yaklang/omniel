@@ -44,7 +44,7 @@ func (e *env) sensorConfig(sub string, api int) map[string]any {
 		}},
 		"intel":  []any{map[string]any{"name": "e2e", "path": e.path("intel.csv"), "format": "csv", "interval": "1m"}},
 		"auth":   map[string]any{"dir": e.path(sub + "/auth"), "initial_admin_password": e.adminPW},
-		"assets": map[string]any{"flush_interval": "2s"},
+		"assets": map[string]any{"flush_interval": "2s", "trusted_dhcp_servers": []string{dhcpServer.String()}},
 	}
 }
 

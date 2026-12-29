@@ -11,7 +11,7 @@ import (
 )
 
 func TestIdentityFacts(t *testing.T) {
-	c := NewCollector(Config{Cores: 2})
+	c := NewCollector(Config{Cores: 2, TrustedDHCPServers: []netip.Addr{netip.MustParseAddr("192.0.2.9")}})
 	mac := []byte{0x80, 0x86, 0x5b, 0xab, 0x1e, 0xc4}
 	challenge := map[string]any{"Protocol": "NTLMSSP", "Message Name": "CHALLENGE", "Version": "10.0.14393", "Target Info": map[string]any{
 		"NetBIOS Computer Name": "01566S-WIN16-IR", "NetBIOS Domain Name": "3B",

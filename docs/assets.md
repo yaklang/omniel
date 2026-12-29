@@ -21,11 +21,21 @@ shark events carry no VLAN and TCP flow records report 0.
 | ICS | `<protocol> server` / `<protocol> client` for industrial application protocols; Modbus unit IDs; DNP3 outstation/master link addresses; IEC 104 common address; S7 rack/slot from the COTP called TSAP; BACnet I-Am senders; BACnet routers and BBMDs |
 | Counters | First/last seen (capture time), flows, packets and bytes sent and received |
 
-For DHCP, a client can identify its own source address directly. Otherwise,
-the collector pairs a REQUEST and ACK within 30 seconds by client MAC,
-transaction ID, requested address, server and relay. Broadcast requests
-select the server with option 54. For relayed requests the forwarding
-destination identifies the server. Only the client's options supply names
+A DHCP client can identify its own source address directly. To learn client
+details from acknowledged leases, set `assets.trusted_dhcp_servers` to the
+IPv4 addresses of the DHCP servers. The list is empty by default, including
+on upgrade. Without it, the collector skips lease-based attribution.
+
+For relayed traffic, also list the relay's client-facing address (giaddr)
+in `assets.trusted_dhcp_relays`. When monitoring the server link, include
+the relay's forwarding source address if it differs. A relay forwarding
+an ACK to the client identifies the server with option 54. These checks
+rely on source addresses as observed at the capture point.
+
+The collector pairs a REQUEST and ACK within 30 seconds by client MAC,
+transaction ID, requested address and relay on the observed link. The
+server must match the selection when present. INIT-REBOOT broadcasts
+can omit the server selection. Only the client's options supply names
 and fingerprints.
 
 ### Identity facts and claims
