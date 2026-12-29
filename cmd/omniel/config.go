@@ -38,8 +38,6 @@ type Config struct {
 	Manager    agent.Config     `yaml:"manager"`
 	Assets     AssetsConfig     `yaml:"assets"`
 	Files      FilesConfig      `yaml:"files"`
-
-	KeepStored bool `yaml:"-"` // leave stored packets and files beyond the size limits, see localFallbackConfig
 }
 
 type CaptureConfig struct {

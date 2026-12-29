@@ -2,7 +2,6 @@
 package pcapstore
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -51,7 +50,6 @@ type Store struct {
 	mu       sync.Mutex // ring membership only
 	blocks   []*block   // oldest creation first
 	seq      uint64
-	kept     int64 // limit while blocks beyond the capacity are kept, else 0
 	closeErr error
 }
 
@@ -59,7 +57,6 @@ type block struct {
 	path       string
 	link       layers.LinkType
 	start, end int64        // inclusive
-	size       int64        // PCAP and index bytes when Open found it, 0 for a new block
 	excess     int64        // bytes beyond Config.BlockBytes
 	mu         sync.RWMutex // seal, retire or snapshot a block
 	active     *writer
@@ -92,14 +89,7 @@ type writer struct {
 // Open restores sealed indexes and rebuilds missing ones from the PCAPs. It
 // removes PCAPs whose file header is incomplete and the oldest blocks beyond
 // the capacity. A full disk evicts the oldest blocks as in WritePacket.
-func Open(cfg Config) (*Store, error) { return open(cfg, false) }
-
-// OpenKeeping is Open without evicting blocks beyond the capacity. Until Trim
-// removes them, new blocks replace the oldest ones so that the store does not
-// outgrow the bytes it was found with.
-func OpenKeeping(cfg Config) (*Store, error) { return open(cfg, true) }
-
-func open(cfg Config, keep bool) (*Store, error) {
+func Open(cfg Config) (*Store, error) {
 	if cfg.Dir == "" || cfg.Cores <= 0 || cfg.BlockDuration <= 0 ||
 		cfg.BlockBytes < fileHeader+indexHeader+recordHeader+entrySize ||
 		cfg.BlockBytes > math.MaxUint32 || cfg.MaxBytes/cfg.BlockBytes < int64(cfg.Cores) {
@@ -132,10 +122,8 @@ func open(cfg Config, keep bool) (*Store, error) {
 		s.seq = seq
 		s.blocks = append(s.blocks, &block{path: path})
 	}
-	if !keep {
-		if err := s.trim(0); err != nil {
-			return nil, err
-		}
+	if err := s.trim(0); err != nil {
+		return nil, err
 	}
 	for i := 0; i < len(s.blocks); {
 		path := s.blocks[i].path
@@ -149,16 +137,6 @@ func open(cfg Config, keep bool) (*Store, error) {
 			return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
 		}
 		i = max(i-1, 0) // the oldest block, possibly this one, is gone
-	}
-	if keep {
-		if s.used() > s.capacity() {
-			var size int64
-			for _, b := range s.blocks {
-				size += b.size
-			}
-			s.kept = max(s.capacity(), size)
-		}
-		return s, nil
 	}
 	if err := s.trim(0); err != nil { // restored blocks may exceed BlockBytes
 		return nil, err
@@ -274,62 +252,15 @@ func (s *Store) create(ts int64, link layers.LinkType, w *writer) (*writer, erro
 	return w, nil
 }
 
-// Trim evicts the blocks OpenKeeping kept beyond the capacity, oldest first.
-// Writers wait for one removal at most. It stops early when ctx is done.
-func (s *Store) Trim(ctx context.Context) error {
-	for ctx.Err() == nil {
-		if done, err := s.trimOne(); done || err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-func (s *Store) trimOne() (done bool, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.kept == 0 || s.used() <= s.capacity() {
-		s.kept = 0
-		return true, nil
-	}
-	return false, s.evict(0)
-}
-
-// capacity is MaxBytes in whole blocks.
-func (s *Store) capacity() int64 { return s.cfg.MaxBytes / s.cfg.BlockBytes * s.cfg.BlockBytes }
-
-// used is what the blocks count towards the capacity.
-func (s *Store) used() int64 {
-	var n int64
-	for _, b := range s.blocks {
-		n += s.cfg.BlockBytes + b.excess
-	}
-	return n
-}
-
-// cost is what b counts towards the current limit: whole blocks, or the size
-// found on disk while the limit is that of the kept blocks. Their number says
-// little about bytes when they were written with another BlockBytes.
-func (s *Store) cost(b *block) int64 {
-	if s.kept != 0 && b.size != 0 {
-		return b.size
-	}
-	return s.cfg.BlockBytes + b.excess
-}
-
-// trim evicts the oldest blocks until extra new ones fit into the limit.
+// trim evicts the oldest blocks until extra new ones fit into MaxBytes.
 // An idle core cannot pin an old block indefinitely.
 func (s *Store) trim(extra int) error {
-	free := s.capacity()
-	if s.kept != 0 {
-		free = s.kept
-	}
-	free -= int64(extra) * s.cfg.BlockBytes
+	free := s.cfg.MaxBytes/s.cfg.BlockBytes*s.cfg.BlockBytes - int64(extra)*s.cfg.BlockBytes
 	for _, b := range s.blocks {
-		free -= s.cost(b)
+		free -= s.cfg.BlockBytes + b.excess
 	}
 	for free < 0 {
-		size := s.cost(s.blocks[0])
+		size := s.cfg.BlockBytes + s.blocks[0].excess
 		if err := s.evict(0); err != nil {
 			return err
 		}

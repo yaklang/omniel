@@ -2,7 +2,6 @@ package files
 
 import (
 	"bytes"
-	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -383,46 +382,6 @@ func TestPolicy(t *testing.T) {
 	}
 }
 
-// Files beyond the size limit stay until Trim, and the vault does not outgrow
-// them meanwhile.
-func TestVaultKeeping(t *testing.T) {
-	dir := t.TempDir()
-	v, err := OpenVault(dir, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put := func(v *Vault, c byte) string {
-		t.Helper()
-		b := bytes.Repeat([]byte{c}, 10)
-		_, sha := hashes(b)
-		if ok, err := v.Put(sha, b); !ok || err != nil {
-			t.Fatal(ok, err)
-		}
-		os.Chtimes(v.path(sha), time.Now(), time.Unix(int64(c), 0))
-		return sha
-	}
-	oldest := put(v, 'a')
-	put(v, 'b')
-	put(v, 'c')
-
-	if v, err = OpenVaultKeeping(dir, 15); err != nil {
-		t.Fatal(err)
-	}
-	if n, used := v.Usage(); n != 3 || used != 30 {
-		t.Fatalf("opened: %d files, %d bytes", n, used)
-	}
-	newest := put(v, 'd')
-	if n, used := v.Usage(); n != 3 || used != 30 || v.Has(oldest) {
-		t.Fatalf("after Put: %d files, %d bytes", n, used)
-	}
-	if err := v.Trim(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(newest) {
-		t.Fatalf("after Trim: %d files, %d bytes", n, used)
-	}
-}
-
 func TestVaultEvictsOldest(t *testing.T) {
 	dir := t.TempDir()
 	v, err := OpenVault(dir, 25)
@@ -726,28 +685,5 @@ func TestDownload(t *testing.T) {
 		if w := get(c.h, c.query); w.Code != c.code {
 			t.Errorf("%s: %d, want %d", c.query, w.Code, c.code)
 		}
-	}
-}
-
-// Trim runs while the recorder stores files.
-func TestVaultTrimWhileWriting(t *testing.T) {
-	v, err := OpenVaultKeeping(t.TempDir(), 40)
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- v.Trim(context.Background()) }()
-	for i := range 20 {
-		b := bytes.Repeat([]byte{byte(i)}, 10)
-		_, sha := hashes(b)
-		if ok, err := v.Put(sha, b); !ok || err != nil {
-			t.Fatal(ok, err)
-		}
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if n, used := v.Usage(); n != 4 || used != 40 {
-		t.Fatalf("%d files, %d bytes", n, used)
 	}
 }

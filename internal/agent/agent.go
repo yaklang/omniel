@@ -124,14 +124,9 @@ func (a *Agent) Bootstrap(ctx context.Context) (ManagedConfig, error) {
 	return a.readConfig("config.json"), err
 }
 
-// LastApplied returns the last managed configuration that the running node
-// accepted, also with keys pending a restart, or that a node opened with.
-// Version 0 means none.
+// LastApplied returns the last managed configuration that applied without
+// an error, also before a restart. Version 0 means none did.
 func (a *Agent) LastApplied() ManagedConfig { return a.readConfig("applied.json") }
-
-// LastStarted returns the last managed configuration the node opened with or
-// that took effect without keys pending a restart. Version 0 means none did.
-func (a *Agent) LastStarted() ManagedConfig { return a.readConfig("started.json") }
 
 func (a *Agent) readConfig(file string) ManagedConfig {
 	var mc ManagedConfig
@@ -152,9 +147,6 @@ func (a *Agent) writeConfig(file string, mc ManagedConfig) {
 func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 	if err == nil {
 		a.writeConfig("applied.json", cfg)
-		if len(pending) == 0 {
-			a.writeConfig("started.json", cfg)
-		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -164,32 +156,6 @@ func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 		return
 	}
 	a.status = ConfigStatus{Version: cfg.Version, PendingRestart: pending}
-}
-
-// Starting records that the probe is about to open with boot, where version 0
-// is its local configuration. A non-nil err is why latest, the newest managed
-// configuration, was given up. Accepted configurations cached before stay as
-// they are until Started, so a start that fails cannot lose a working one.
-func (a *Agent) Starting(latest, boot ManagedConfig, err error) {
-	if err == nil && a.LastApplied().Version == 0 {
-		a.writeConfig("applied.json", boot)
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.tried = latest.Version
-	a.status = ConfigStatus{Version: boot.Version}
-	if err != nil {
-		a.status.Error = fmt.Sprintf("version %d: %v", latest.Version, err)
-	}
-}
-
-// Started records that the node opened with boot. The cached configurations
-// stay as they are when it opened with the local one.
-func (a *Agent) Started(boot ManagedConfig) {
-	if boot.Version != 0 {
-		a.writeConfig("applied.json", boot)
-		a.writeConfig("started.json", boot)
-	}
 }
 
 // Run sends heartbeats, applies new managed configurations and answers

@@ -125,7 +125,7 @@ type StoreConfig struct {
 	Username      string   // [default]
 	Password      string
 	TTLDays       int           // retention of the table; 0 keeps rows forever
-	KeepTTL       bool          // leave an existing table's TTL alone and that of a new one pending, see SetPendingTTL
+	KeepTTL       bool          // TTLDays only applies to a table OpenStore creates
 	FlushInterval time.Duration // [1s]
 	MaxBuffered   int           // rows held while inserts fail [100000]
 }
@@ -189,14 +189,7 @@ func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	ttlDays := cfg.TTLDays
-	if cfg.KeepTTL {
-		ttlDays = 0
-	}
-	for _, stmt := range DDL(cfg.Database, ttlDays) {
-		if cfg.KeepTTL && strings.HasPrefix(stmt, "CREATE TABLE ") {
-			stmt = clickhouse.PendingTTL(stmt)
-		}
+	for _, stmt := range DDL(cfg.Database, cfg.TTLDays) {
 		if err := conn.Exec(ctx, stmt); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("files table: %w", err)
@@ -207,26 +200,12 @@ func OpenStore(ctx context.Context, cfg StoreConfig) (*Store, error) {
 		return nil, fmt.Errorf("files table: %w", err)
 	}
 	if !cfg.KeepTTL {
-		if err := setTTL(ctx, conn, cfg.Database, cfg.TTLDays); err != nil {
+		if err := clickhouse.SetTTL(ctx, conn, cfg.Database, "files", "ts", cfg.TTLDays); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("files table: %w", err)
 		}
 	}
 	return startStore(cfg, conn), nil
-}
-
-// SetTTL makes the rows expire after ttlDays; 0 keeps them.
-func (s *Store) SetTTL(ctx context.Context, ttlDays int) error {
-	return setTTL(ctx, s.conn, s.db, ttlDays)
-}
-
-// SetPendingTTL is SetTTL for only a table that KeepTTL left without one.
-func (s *Store) SetPendingTTL(ctx context.Context, ttlDays int) error {
-	return clickhouse.SetPendingTTL(ctx, s.conn, s.db, "files", "ts", ttlDays)
-}
-
-func setTTL(ctx context.Context, conn driver.Conn, db string, ttlDays int) error {
-	return clickhouse.SetTTL(ctx, conn, db, "files", "ts", ttlDays)
 }
 
 // setDedupWindow sets the deduplication window on a table created without

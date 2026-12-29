@@ -7,10 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"reflect"
 	"runtime/debug"
-	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -67,20 +65,11 @@ type managed struct {
 	started time.Time
 	prev    []capture.CoreStats
 	prevAt  time.Time
-
-	// Startup only.
-	latest    agent.ManagedConfig   // newest managed config, version 0 if none
-	latestErr error                 // why latest was given up
-	boot      agent.ManagedConfig   // what run comes from, version 0 for the local config
-	earlier   []agent.ManagedConfig // left to try before the local config
-	refs      []string              // interfaces of the configs known before latest
-	localUsed bool
-	failed    []Config // their capture settings did not open
 }
 
 // joinManager enrolls with the manager if one is configured and returns
 // the configuration to start with: the managed overlay on top of cfg, or
-// the first usable fallback when the overlay is unusable.
+// fallbackConfig when the overlay is unusable.
 func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if cfg.Manager.URL == "" {
 		return nil, cfg, nil
@@ -100,17 +89,13 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	if mc.Version == 0 {
 		return m, cfg, nil
 	}
-	m.latest, m.boot = mc, mc
-	for _, c := range []agent.ManagedConfig{ag.LastApplied(), ag.LastStarted()} {
-		if c.Version != 0 && c != mc && !slices.Contains(m.earlier, c) {
-			m.earlier = append(m.earlier, c)
-		}
+	eff, err := overlay(cfg, mc)
+	if err == nil && eff.Capture.Interface != acceptedInterface(ag, cfg) {
+		err = checkInterface(eff.Capture.Interface)
 	}
-	m.refs = managedRefInterfaces(ag, cfg)
-	eff, err := overlayFor(cfg, mc, m.refs...)
+	version := mc.Version
 	if err != nil {
-		m.latestErr = err
-		eff, _ = m.nextFallback() // the local config is always left
+		eff, version = fallbackConfig(ag, cfg, mc)
 	}
 	if eff.Log != cfg.Log {
 		log, err := newLogger(eff.Log)
@@ -119,10 +104,10 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		}
 		slog.SetDefault(log)
 	}
-	ag.Starting(mc, m.boot, err)
+	ag.Applied(mc, nil, err)
 	if err != nil {
 		slog.Error("managed config rejected, starting with an earlier one or the local config",
-			"version", mc.Version, "using", m.boot.Version, "database", eff.ClickHouse.Database, "err", err)
+			"version", mc.Version, "using", version, "database", eff.ClickHouse.Database, "err", err)
 	} else {
 		slog.Info("managed config loaded", "probe", ag.Name(), "version", mc.Version)
 	}
@@ -130,63 +115,17 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	return m, eff, nil
 }
 
-func managedRefInterfaces(ag *agent.Agent, base Config) []string {
-	var refs []string
-	for _, cand := range []agent.ManagedConfig{ag.LastApplied(), ag.LastStarted()} {
-		if cand.Version == 0 {
-			continue
-		}
-		if prev, err := overlay(base, cand); err == nil {
-			refs = append(refs, prev.Capture.Interface)
-		}
-	}
-	if len(refs) == 0 {
-		refs = append(refs, base.Capture.Interface)
-	}
-	return refs
-}
-
-// nextFallback returns what a probe starts with when it gives up the latest
-// managed config, and on later calls when that did not open either: the last
-// managed config it accepted, then the last one it ran with, then the local
-// config with the database the latest one assigns.
-func (m *managed) nextFallback() (Config, bool) {
-	refs := append([]string{m.base.Capture.Interface}, m.refs...)
-	for len(m.earlier) > 0 {
-		mc := m.earlier[0]
-		m.earlier = m.earlier[1:]
-		if eff, err := overlayFor(m.base, mc, refs...); err == nil && !m.hasFailed(eff) {
-			m.boot = mc
-			return eff, true
+// fallbackConfig is what a probe starts with when it rejects mc: the last
+// managed config it accepted, or else, as version 0, cfg with the database
+// mc assigns. The local ttl_days may be shorter than the one the logs there
+// were kept with, so it only applies to new tables.
+func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config, uint64) {
+	if last := ag.LastApplied(); last.Version != 0 {
+		if eff, err := overlay(cfg, last); err == nil {
+			ag.Applied(last, nil, nil)
+			return eff, last.Version
 		}
 	}
-	if m.localUsed {
-		return Config{}, false
-	}
-	m.localUsed = true
-	eff := localFallbackConfig(m.base, m.latest, m.agent.LastStarted(), m.agent.LastApplied())
-	if m.hasFailed(eff) {
-		return Config{}, false
-	}
-	m.boot = agent.ManagedConfig{}
-	return eff, true
-}
-
-// hasFailed reports whether the capture settings of c already failed to open.
-func (m *managed) hasFailed(c Config) bool {
-	return slices.ContainsFunc(m.failed, func(f Config) bool { return reflect.DeepEqual(f.Capture, c.Capture) })
-}
-
-// localFallbackConfig is cfg with the database mc assigns. The local ttl_days
-// may be shorter than the one the logs there were kept with, so it only
-// applies to new tables, including those left by starts that failed, which
-// hold no logs yet (see settleTTL). Likewise the
-// local size limits may be smaller than those the stored packets and files
-// were kept under, so these stay, and the limits of started, which the probe
-// last ran with, go on in the same directories. Releases without started.json
-// only left applied, which may have been waiting for a restart: it can raise
-// the local limits, not lower them.
-func localFallbackConfig(cfg Config, mc, started, applied agent.ManagedConfig) Config {
 	var doc struct {
 		ClickHouse struct {
 			Database string `yaml:"database"`
@@ -196,89 +135,11 @@ func localFallbackConfig(cfg Config, mc, started, applied agent.ManagedConfig) C
 		cfg.ClickHouse.Database = doc.ClickHouse.Database
 	}
 	cfg.ClickHouse.KeepTTL = true
-	cfg.KeepStored = true
-
-	last := started
-	if last.Version == 0 {
-		last = applied
-	}
-	var kept struct {
-		PCAP  PCAPConfig `yaml:"pcap"`
-		Files struct {
-			Dir     string   `yaml:"dir"`
-			MaxSize ByteSize `yaml:"max_size"`
-		} `yaml:"files"`
-	}
-	kept.PCAP, kept.Files.Dir, kept.Files.MaxSize = cfg.PCAP, cfg.Files.Dir, cfg.Files.MaxSize
-	if err := yaml.Unmarshal([]byte(last.YAML), &kept); err != nil {
-		return cfg
-	}
-	if sameDir(kept.PCAP.Dir, cfg.PCAP.Dir) {
-		// The store counts whole blocks, so the block size belongs to the limit.
-		if started.Version != 0 {
-			kept.PCAP.Dir = cfg.PCAP.Dir
-			cfg.PCAP = kept.PCAP
-		} else {
-			cfg.PCAP.BlockSize = min(cfg.PCAP.BlockSize, kept.PCAP.BlockSize)
-			cfg.PCAP.MaxSize = max(cfg.PCAP.MaxSize, kept.PCAP.MaxSize)
-		}
-		cfg.PCAP.MaxSize = max(cfg.PCAP.MaxSize, cfg.PCAP.BlockSize*ByteSize(cfg.Capture.Cores))
-	}
-	if sameDir(kept.Files.Dir, cfg.Files.Dir) {
-		cfg.Files.MaxSize = max(cfg.Files.MaxSize, kept.Files.MaxSize)
-	}
-	return cfg
+	return cfg, 0
 }
-
-// sameDir reports whether two paths, however spelled, name one directory.
-func sameDir(a, b string) bool {
-	if filepath.Clean(a) == filepath.Clean(b) {
-		return true
-	}
-	ai, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	bi, err := os.Stat(b)
-	return err == nil && os.SameFile(ai, bi)
-}
-
-// rollbackStart returns the next configuration to try after the node could not
-// capture with the current one, or false when none is left. It gives up on any
-// other failure, such as ClickHouse being down: an earlier configuration does
-// not repair that, and could end up running once it is over.
-func (m *managed) rollbackStart(openErr error) (Config, bool) {
-	var capErr *captureStartError
-	if m.latest.Version == 0 || !errors.As(openErr, &capErr) {
-		return Config{}, false
-	}
-	if m.latestErr == nil {
-		m.latestErr = openErr
-	}
-	m.failed = append(m.failed, m.run)
-	next, ok := m.nextFallback()
-	if !ok {
-		return Config{}, false
-	}
-	m.agent.Starting(m.latest, m.boot, m.latestErr)
-	if next.Log != m.run.Log {
-		if log, err := newLogger(next.Log); err == nil {
-			slog.SetDefault(log)
-		}
-	}
-	m.run = next
-	return next, true
-}
-
-// opened records that the node opened with the current configuration.
-func (m *managed) opened() { m.agent.Started(m.boot) }
 
 // overlay decodes the managed YAML over base, like the file over defaults.
 func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
-	return overlayFor(base, mc, base.Capture.Interface)
-}
-
-func overlayFor(base Config, mc agent.ManagedConfig, refIfaces ...string) (Config, error) {
 	c := base
 	c.ClickHouse.Addr = append([]string(nil), base.ClickHouse.Addr...)
 	dec := yaml.NewDecoder(strings.NewReader(mc.YAML))
@@ -296,15 +157,6 @@ func overlayFor(base Config, mc agent.ManagedConfig, refIfaces ...string) (Confi
 	if err := c.validate(); err != nil {
 		return base, err
 	}
-	// Check capture.interface whenever the managed config changes it
-	// relative to any reference interface so an invalid or down NIC cannot
-	// replace a working one; leave an unchanged interface alone so
-	// unrelated changes can still apply.
-	if interfaceChanged(c.Capture.Interface, refIfaces) {
-		if err := checkInterface(c.Capture.Interface); err != nil {
-			return base, err
-		}
-	}
 	// Sources of the local file alone must not block unrelated changes: a
 	// running engine keeps its indicators while such a file is unreadable.
 	if !reflect.DeepEqual(c.Intel, base.Intel) {
@@ -315,13 +167,18 @@ func overlayFor(base Config, mc agent.ManagedConfig, refIfaces ...string) (Confi
 	return c, nil
 }
 
-func interfaceChanged(iface string, refs []string) bool {
-	for _, ref := range refs {
-		if ref != "" && iface != ref {
-			return true
+// acceptedInterface returns the capture interface of the last managed config
+// the probe accepted, or else of its local config. A new managed config that
+// keeps it is not checked, so unrelated changes apply while it is down.
+func acceptedInterface(ag *agent.Agent, base Config) string {
+	if ag != nil {
+		if last := ag.LastApplied(); last.Version != 0 {
+			if c, err := overlay(base, last); err == nil {
+				return c.Capture.Interface
+			}
 		}
 	}
-	return false
+	return base.Capture.Interface
 }
 
 // changedKeys lists the YAML keys whose values differ between a and b.
@@ -352,20 +209,14 @@ func diff(a, b Config) []string {
 // Apply applies the hot keys of a new managed config and reports the
 // keys left for a restart.
 func (m *managed) Apply(mc agent.ManagedConfig) ([]string, error) {
-	refs := []string{m.run.Capture.Interface}
-	if m.agent != nil {
-		for _, cand := range []agent.ManagedConfig{m.agent.LastApplied(), m.agent.LastStarted()} {
-			if cand.Version == 0 {
-				continue
-			}
-			if prev, prevErr := overlay(m.base, cand); prevErr == nil {
-				refs = append(refs, prev.Capture.Interface)
-			}
-		}
-	}
-	next, err := overlayFor(m.base, mc, refs...)
+	next, err := overlay(m.base, mc)
 	if err != nil {
 		return nil, err
+	}
+	if name := next.Capture.Interface; name != m.run.Capture.Interface || name != acceptedInterface(m.agent, m.base) {
+		if err := checkInterface(name); err != nil {
+			return nil, err
+		}
 	}
 	for _, k := range diff(m.run, next) {
 		if apply := hotKeys[k]; apply != nil {

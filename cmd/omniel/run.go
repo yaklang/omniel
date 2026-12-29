@@ -35,7 +35,6 @@ const (
 	statsInterval   = time.Second
 	statsLogEvery   = 60 // samples
 	eveRetry        = 10 * time.Second
-	ttlRetry        = time.Minute
 )
 
 // node holds everything opened at startup; close releases whatever is set.
@@ -63,11 +62,10 @@ func run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("manager: %w", err)
 	}
-	n, err := openNode(ctx, mgr, cfg, (*node).open)
-	if err != nil {
-		return err
+	n := &node{cfg: cfg, mgr: mgr}
+	if err := n.open(ctx); err != nil {
+		return errors.Join(err, n.close())
 	}
-	cfg = n.cfg
 	slog.Info("omniel started", "interface", cfg.Capture.Interface, "cores", cfg.Capture.Cores,
 		"fanout_id", cfg.Capture.FanoutID, "pcap_dir", cfg.PCAP.Dir, "pcap_max", cfg.PCAP.MaxSize,
 		"clickhouse", cfg.ClickHouse.Addr, "listen", n.ln.Addr().String(), "eve", cfg.Detect.Eve)
@@ -75,39 +73,12 @@ func run(ctx context.Context, cfg Config) error {
 	return errors.Join(err, n.close())
 }
 
-// openNode opens a node with cfg or, on a managed probe that cannot capture
-// with it, with the first fallback that opens.
-func openNode(ctx context.Context, mgr *managed, cfg Config, open func(*node, context.Context) error) (*node, error) {
-	var errs []error
-	for {
-		n := &node{cfg: cfg, mgr: mgr}
-		err := open(n, ctx)
-		if err == nil {
-			if mgr != nil {
-				mgr.opened()
-			}
-			return n, nil
-		}
-		errs = append(errs, err, n.close())
-		if mgr == nil || ctx.Err() != nil {
-			return nil, errors.Join(errs...)
-		}
-		next, ok := mgr.rollbackStart(err)
-		if !ok {
-			return nil, errors.Join(errs...)
-		}
-		slog.Error("config failed to open, retrying with a fallback",
-			"interface", cfg.Capture.Interface, "fallback_interface", next.Capture.Interface, "fallback_version", mgr.boot.Version, "err", err)
-		cfg = next
-	}
-}
-
 // open checks the environment and opens every component. Capture opens
 // last: its rings fill as soon as they exist.
 func (n *node) open(ctx context.Context) error {
 	cfg := n.cfg
 	if err := checkInterface(cfg.Capture.Interface); err != nil {
-		return &captureStartError{err}
+		return err
 	}
 	if err := checkWritable(cfg.PCAP.Dir); err != nil {
 		return fmt.Errorf("pcap.dir: %w", err)
@@ -122,11 +93,7 @@ func (n *node) open(ctx context.Context) error {
 	}
 
 	var err error
-	openStore := pcapstore.Open
-	if n.mgr != nil {
-		openStore = pcapstore.OpenKeeping // see trimStored
-	}
-	n.pcaps, err = openStore(pcapstore.Config{
+	n.pcaps, err = pcapstore.Open(pcapstore.Config{
 		Dir:           cfg.PCAP.Dir,
 		Cores:         cfg.Capture.Cores,
 		BlockDuration: cfg.PCAP.BlockDuration,
@@ -144,7 +111,7 @@ func (n *node) open(ctx context.Context) error {
 		Username:      ch.Username,
 		Password:      ch.Password,
 		TTLDays:       ch.TTLDays,
-		KeepTTL:       n.keepTTL(),
+		KeepTTL:       ch.KeepTTL,
 		Cores:         cfg.Capture.Cores,
 		BatchRows:     ch.BatchRows,
 		FlushInterval: ch.FlushInterval,
@@ -222,16 +189,10 @@ func (n *node) open(ctx context.Context) error {
 		},
 	})
 	if err != nil {
-		return &captureStartError{captureError(c, err)}
+		return captureError(c, err)
 	}
-	return n.settleTTL(ctx)
+	return nil
 }
-
-// captureStartError is a failure to open caused by the capture settings.
-type captureStartError struct{ err error }
-
-func (e *captureStartError) Error() string { return e.err.Error() }
-func (e *captureStartError) Unwrap() error { return e.err }
 
 // captureError adds the likely cause to an error from capture.Open.
 func captureError(c CaptureConfig, err error) error {
@@ -343,16 +304,6 @@ func (n *node) serve(ctx context.Context) error {
 		n.sampleStats(ctx, stats)
 	}()
 	if n.mgr != nil {
-		bg.Add(1)
-		go func() {
-			defer bg.Done()
-			n.trimStored(ctx)
-		}()
-		bg.Add(1)
-		go func() {
-			defer bg.Done()
-			n.applyTTL(ctx)
-		}()
 		n.mgr.n = n
 		n.mgr.eve = eve
 		bg.Add(1)
@@ -372,91 +323,6 @@ func (n *node) serve(ctx context.Context) error {
 		slog.Warn("api shutdown", "err", err)
 	}
 	return first
-}
-
-// trimStored applies the size limits to the packets and files a managed probe
-// had stored before this start. Opening leaves them alone because the start
-// may still fail or fall back to another configuration, and the local fallback
-// never removes them for limits smaller than those they were stored under.
-func (n *node) trimStored(ctx context.Context) {
-	if n.cfg.KeepStored {
-		return
-	}
-	if err := n.pcaps.Trim(ctx); err != nil && ctx.Err() == nil {
-		slog.Warn("pcap store over its size limit", "dir", n.cfg.PCAP.Dir, "err", err)
-	}
-	if n.files == nil || n.files.vault == nil {
-		return
-	}
-	if err := n.files.vault.Trim(ctx); err != nil && ctx.Err() == nil {
-		slog.Warn("file vault over its size limit", "dir", n.cfg.Files.Dir, "err", err)
-	}
-}
-
-// keepTTL reports whether opening leaves the TTL of existing tables alone and
-// that of new ones pending until capture opened. A managed probe may still
-// fail to start or fall back to another configuration.
-func (n *node) keepTTL() bool { return n.mgr != nil || n.cfg.ClickHouse.KeepTTL }
-
-// settleTTL sets the TTL of the tables where it is pending, once capture
-// opened and before anything is stored. Failing to is a failure to open, so a
-// table whose TTL is pending never holds logs, and any configuration that
-// opens can set its own there.
-func (n *node) settleTTL(ctx context.Context) error {
-	if !n.keepTTL() {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, startTimeout)
-	defer cancel()
-	if err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, true); err != nil {
-		return fmt.Errorf("clickhouse.ttl_days of new tables: %w", err)
-	}
-	return nil
-}
-
-// applyTTL sets clickhouse.ttl_days on the existing tables of a managed probe
-// that started, retrying until ctx is done. The local fallback leaves them
-// alone.
-func (n *node) applyTTL(ctx context.Context) {
-	if n.cfg.ClickHouse.KeepTTL {
-		return
-	}
-	for {
-		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, false)
-		if err == nil || ctx.Err() != nil {
-			return
-		}
-		slog.Error("clickhouse.ttl_days not applied, retrying", "ttl_days", n.cfg.ClickHouse.TTLDays, "err", err, "retry", ttlRetry)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(ttlRetry):
-		}
-	}
-}
-
-// setTTL sets the TTL of every table, or only where it is pending.
-func (n *node) setTTL(ctx context.Context, days int, pendingOnly bool) error {
-	type store interface {
-		SetTTL(ctx context.Context, ttlDays int) error
-		SetPendingTTL(ctx context.Context, ttlDays int) error
-	}
-	stores := []store{n.ch}
-	if n.assets != nil {
-		stores = append(stores, n.assets)
-	}
-	if n.files != nil {
-		stores = append(stores, n.files.store)
-	}
-	var errs []error
-	for _, s := range stores {
-		if pendingOnly {
-			errs = append(errs, s.SetPendingTTL(ctx, days))
-		} else {
-			errs = append(errs, s.SetTTL(ctx, days))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // followEve restarts the reader after errors; alerts are delivered at least once.
