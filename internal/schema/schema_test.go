@@ -179,6 +179,57 @@ func TestOpenRowsByteBudget(t *testing.T) {
 	}
 }
 
+// When the open set is at MaxOpen, a new request reusing an open transaction ID
+// must overflow and emit immediately instead of overwriting the existing row.
+func TestOpenRowsFullEmitsSameKeyRequest(t *testing.T) {
+	m, rows := collect()
+	modbusReq := func(port, txID, addr int) *shark.Event {
+		e := event("modbus", "10.0.0.1:"+strconv.Itoa(port), "10.0.0.2:502", 0, nil)
+		e.Session = map[string]any{
+			"Role":           "request",
+			"Transaction ID": txID,
+			"Unit ID":        1,
+			"Function Code":  3,
+			"Address":        addr,
+			"Quantity":       1,
+		}
+		return e
+	}
+	// Fill the default 65,536 open rows across 1,024 connections x 64 tx IDs.
+	for conn := range 1024 {
+		for tx := range 64 {
+			m.Event(modbusReq(10000+conn, tx, 100))
+		}
+	}
+	if len(m.open) != m.MaxOpen || m.Overflow != 0 {
+		t.Fatalf("filled open=%d max=%d overflow=%d", len(m.open), m.MaxOpen, m.Overflow)
+	}
+	// Reusing an open key with a different address must not overwrite the first row.
+	m.Event(modbusReq(10000, 0, 200))
+	if m.Overflow != 1 || len(*rows) != 1 {
+		t.Fatalf("after duplicate-key at MaxOpen: overflow=%d emitted=%d, want 1 and 1", m.Overflow, len(*rows))
+	}
+	m.Close()
+	if len(*rows) != m.MaxOpen+1 {
+		t.Fatalf("total rows = %d, want %d", len(*rows), m.MaxOpen+1)
+	}
+	var sawOld, sawNew bool
+	for _, r := range *rows {
+		mb := r.(*Modbus)
+		if mb.SrcPort == 10000 && mb.TransID == 0 {
+			switch mb.Address {
+			case 100:
+				sawOld = true
+			case 200:
+				sawNew = true
+			}
+		}
+	}
+	if !sawOld || !sawNew {
+		t.Fatalf("missing request after close: sawOld=%v sawNew=%v", sawOld, sawNew)
+	}
+}
+
 // An event far ahead of the others does not hold up expiry.
 func TestExpireAfterTimeMovesBack(t *testing.T) {
 	m, rows := collect()

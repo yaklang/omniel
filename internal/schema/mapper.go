@@ -253,9 +253,9 @@ func (c *msg) take(table string, id uint64) Row {
 func (c *msg) keep(id uint64, r Row) {
 	k := openKey{r.Table(), c.e.Domain, c.meta.CommunityID, id}
 	size := rowBytes(r)
-	prev, replacing := c.m.open[k]
+	prev := c.m.open[k]
 	nextBytes := c.m.openBytes - prev.bytes + size
-	if (!replacing && len(c.m.open) >= c.m.MaxOpen) || (c.m.maxOpenBytes > 0 && nextBytes > c.m.maxOpenBytes) {
+	if len(c.m.open) >= c.m.MaxOpen || (c.m.maxOpenBytes > 0 && nextBytes > c.m.maxOpenBytes) {
 		c.m.Overflow++
 		c.m.emit(r)
 		return
