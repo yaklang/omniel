@@ -112,6 +112,21 @@ for (const [component, submit, filter, param] of [
   });
 }
 
+for (const protocol of ['tcp', 'udp', 'postgresql', 'dns']) {
+  test(`FlowsPage: the ${protocol} drilldown is visible and can be cleared`, async () => {
+    await act(async () => root.render(createElement(FlowsPage, { manager: false, initialProtocol: protocol })));
+    const filter = document.querySelector('option[value="dns"]').closest('select');
+    assert.equal(requests[0].query.get('protocol'), protocol);
+    assert.equal(filter.value, protocol);
+    assert.equal(filter.selectedOptions[0].textContent, protocol.toUpperCase());
+    assert.equal([...filter.options].filter((o) => o.value === protocol).length, 1);
+
+    await click('重置');
+    assert.equal(filter.value, '');
+    assert.equal(requests.at(-1).query.has('protocol'), false);
+  });
+}
+
 for (const component of [ProtocolsPage, AlertsPage]) {
   test(`${component.name}: PCAP links keep the VLAN and probe of their row`, async () => {
     const row = { ts_ns: 1, community_id: '1:x', severity: 'low', type: 'alert', protocol: 'dns' };
@@ -161,6 +176,27 @@ const overview = (buckets) => ({
     alerts_total: 0, alerts_by_severity: {},
   },
 });
+
+for (const [component, action] of [
+  [ProtocolsPage, 'button'],
+  [AlertsPage, 'button'],
+  [AlertsPage, 'row'],
+  [OverviewPage, 'row'],
+]) {
+  test(`${component.name}: opening a flow via ${action} keeps the row's probe`, async () => {
+    const opened = [];
+    const onOpenFlow = (...args) => opened.push(args);
+    const row = { id: 'a', ts_ns: 1, community_id: '1:x', probe: 'east', severity: 'low', type: 'alert', protocol: 'dns' };
+    await act(async () => root.render(createElement(component, { manager: true, onOpenFlow })));
+    await requests[0].reply(component === OverviewPage
+      ? { ...overview(1), recent_alerts: [row] }
+      : { ...result(1), items: [row] });
+
+    if (action === 'row') await act(async () => document.querySelector('tr.clickable').click());
+    else await click(component === ProtocolsPage ? '所属会话' : '关联会话');
+    assert.deepEqual(opened, [['1:x', 'east']]);
+  });
+}
 
 test('OverviewPage: a hovered bucket missing from the next window is no longer marked', async () => {
   await render(OverviewPage);
