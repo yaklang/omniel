@@ -74,8 +74,8 @@ func run(ctx context.Context, cfg Config) error {
 	return errors.Join(err, n.close())
 }
 
-// openNode opens a node with cfg or, on a managed probe, with the first
-// fallback that opens.
+// openNode opens a node with cfg or, on a managed probe that cannot capture
+// with it, with the first fallback that opens.
 func openNode(ctx context.Context, mgr *managed, cfg Config, open func(*node, context.Context) error) (*node, error) {
 	var errs []error
 	for {
@@ -106,7 +106,7 @@ func openNode(ctx context.Context, mgr *managed, cfg Config, open func(*node, co
 func (n *node) open(ctx context.Context) error {
 	cfg := n.cfg
 	if err := checkInterface(cfg.Capture.Interface); err != nil {
-		return err
+		return &captureStartError{err}
 	}
 	if err := checkWritable(cfg.PCAP.Dir); err != nil {
 		return fmt.Errorf("pcap.dir: %w", err)
@@ -217,10 +217,16 @@ func (n *node) open(ctx context.Context) error {
 		},
 	})
 	if err != nil {
-		return captureError(c, err)
+		return &captureStartError{captureError(c, err)}
 	}
 	return nil
 }
+
+// captureStartError is a failure to open caused by the capture settings.
+type captureStartError struct{ err error }
+
+func (e *captureStartError) Error() string { return e.err.Error() }
+func (e *captureStartError) Unwrap() error { return e.err }
 
 // captureError adds the likely cause to an error from capture.Open.
 func captureError(c CaptureConfig, err error) error {

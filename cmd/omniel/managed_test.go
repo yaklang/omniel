@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+
 	"github.com/yaklang/omniel/internal/agent"
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/intel"
@@ -570,10 +573,17 @@ func TestManagedStartKeepsWorkingConfig(t *testing.T) {
 		return iface, nil
 	}
 	ctx := context.Background()
-	open := func(n *node, _ context.Context) error { return checkInterface(n.cfg.Capture.Interface) }
+	open := func(n *node, _ context.Context) error {
+		if err := checkInterface(n.cfg.Capture.Interface); err != nil {
+			return &captureStartError{err}
+		}
+		return nil
+	}
 
 	type probe struct {
+		base  *Config
 		save  func(iface string)
+		doc   func(yaml string)
 		join  func() (*managed, Config)
 		start func(want string, open func(*node, context.Context) error) *managed
 	}
@@ -583,10 +593,11 @@ func TestManagedStartKeepsWorkingConfig(t *testing.T) {
 		base := defaultConfig()
 		base.Capture.Interface = "missing0"
 		base.Manager = agent.Config{URL: srv.URL, Name: name, Token: token, CASHA256: m.CAFingerprint(), StateDir: t.TempDir()}
-		var p probe
-		p.save = func(iface string) {
+		p := probe{base: &base}
+		p.save = func(iface string) { t.Helper(); p.doc("capture: {interface: " + iface + "}") }
+		p.doc = func(yaml string) {
 			t.Helper()
-			body, _ := json.Marshal(map[string]string{"yaml": "capture: {interface: " + iface + "}"})
+			body, _ := json.Marshal(map[string]string{"yaml": yaml})
 			rec := httptest.NewRecorder()
 			admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
 			if rec.Code != http.StatusOK {
@@ -676,7 +687,7 @@ func TestManagedStartKeepsWorkingConfig(t *testing.T) {
 		mgr = p.start("nic0", func(n *node, _ context.Context) error {
 			tried = append(tried, n.cfg.Capture.Interface)
 			if n.cfg.Capture.Interface != "nic0" {
-				return errors.New("capture failed")
+				return &captureStartError{errors.New("capture failed")}
 			}
 			return nil
 		})
@@ -699,6 +710,62 @@ func TestManagedStartKeepsWorkingConfig(t *testing.T) {
 		p.start("", func(*node, context.Context) error { return errors.New("pcap.dir: not writable") })
 		up["nic1"] = false
 		p.start("nic0", open)
+	})
+
+	t.Run("pending config survives a failed start of a newer one", func(t *testing.T) {
+		p := setup(t, "k6")
+		p.save("nic0")
+		mgr := p.start("nic0", open)
+		p.save("nic1")
+		accept(t, mgr)
+		pending := mgr.agent.LastApplied()
+		p.save("nic2")
+		up["nic0"] = false
+		calls := 0
+		mgr = p.start("", func(*node, context.Context) error { calls++; return errors.New("pcap.dir: not writable") })
+		if calls != 1 || mgr.agent.LastApplied() != pending {
+			t.Fatalf("opened %d times, last applied %+v, want %+v", calls, mgr.agent.LastApplied(), pending)
+		}
+		up["nic2"] = false
+		p.start("nic1", open)
+		p.start("nic1", open)
+	})
+
+	// The local limits are smaller than the managed ones the data was kept
+	// with. Neither a start that fails nor the local fallback may apply them.
+	t.Run("stored packets and files outlive a failed start", func(t *testing.T) {
+		p := setup(t, "k7")
+		up["local0"] = true
+		p.base.Capture.Interface, p.base.Capture.Cores = "local0", 1
+		p.base.PCAP.Dir, p.base.PCAP.BlockSize, p.base.PCAP.MaxSize = t.TempDir(), 1<<20, 1<<20
+		p.base.Files.Dir, p.base.Files.MaxSize, p.base.Files.MaxFileSize = t.TempDir(), 1<<20, 1<<20
+		p.base.ClickHouse.Addr = []string{"127.0.0.1"} // no port: fails at once
+		p.doc("capture: {interface: nic0}\npcap: {max_size: 4MiB}\nfiles: {max_size: 8MiB}")
+		p.start("nic0", open)
+
+		for i := range 3 {
+			s, err := pcapstore.Open(pcapstore.Config{Dir: p.base.PCAP.Dir, Cores: 1, BlockDuration: time.Minute, BlockBytes: 1 << 20, MaxBytes: 4 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ci := gopacket.CaptureInfo{Timestamp: time.Unix(int64(1000+i*60), 0), CaptureLength: 60, Length: 60}
+			if err := errors.Join(s.WritePacket(0, ci, layers.LinkTypeEthernet, make([]byte, 60)), s.Close()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, nic0 := range []bool{true, false} {
+			up["nic0"] = nic0
+			if err := run(ctx, *p.base); err == nil || !strings.Contains(err.Error(), "clickhouse.addr") {
+				t.Fatalf("nic0 up %v: err = %v, want a ClickHouse failure", nic0, err)
+			}
+			if kept, _ := filepath.Glob(filepath.Join(p.base.PCAP.Dir, "*.pcap")); len(kept) != 3 {
+				t.Fatalf("nic0 up %v: %d of 3 blocks left", nic0, len(kept))
+			}
+		}
+		mgr := p.start("local0", open)
+		if c := mgr.run; c.PCAP.MaxSize != 4<<20 || c.Files.MaxSize != 8<<20 {
+			t.Fatalf("local fallback limits: pcap %v, files %v", c.PCAP.MaxSize, c.Files.MaxSize)
+		}
 	})
 
 	t.Run("canceled start", func(t *testing.T) {

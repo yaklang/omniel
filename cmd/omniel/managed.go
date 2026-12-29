@@ -71,9 +71,10 @@ type managed struct {
 	latestErr error                 // why latest was given up
 	boot      agent.ManagedConfig   // what run comes from, version 0 for the local config
 	earlier   []agent.ManagedConfig // left to try before the local config
+	lastRun   agent.ManagedConfig   // what the probe last ran with, version 0 if unknown
 	refs      []string              // interfaces of the configs known before latest
 	localUsed bool
-	failed    []Config // did not open
+	failed    []Config // their capture settings did not open
 }
 
 // joinManager enrolls with the manager if one is configured and returns
@@ -103,6 +104,9 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		if c.Version != 0 && c != mc && !slices.Contains(m.earlier, c) {
 			m.earlier = append(m.earlier, c)
 		}
+	}
+	if m.lastRun = ag.LastStarted(); m.lastRun.Version == 0 {
+		m.lastRun = ag.LastApplied() // all that releases without started.json left
 	}
 	m.refs = managedRefInterfaces(ag, cfg)
 	eff, err := overlayFor(cfg, mc, m.refs...)
@@ -162,7 +166,7 @@ func (m *managed) nextFallback() (Config, bool) {
 		return Config{}, false
 	}
 	m.localUsed = true
-	eff := localFallbackConfig(m.base, m.latest)
+	eff := localFallbackConfig(m.base, m.latest, m.lastRun)
 	if m.hasFailed(eff) {
 		return Config{}, false
 	}
@@ -170,14 +174,17 @@ func (m *managed) nextFallback() (Config, bool) {
 	return eff, true
 }
 
+// hasFailed reports whether the capture settings of c already failed to open.
 func (m *managed) hasFailed(c Config) bool {
-	return slices.ContainsFunc(m.failed, func(f Config) bool { return reflect.DeepEqual(f, c) })
+	return slices.ContainsFunc(m.failed, func(f Config) bool { return reflect.DeepEqual(f.Capture, c.Capture) })
 }
 
 // localFallbackConfig is cfg with the database mc assigns. The local ttl_days
 // may be shorter than the one the logs there were kept with, so it only
-// applies to new tables.
-func localFallbackConfig(cfg Config, mc agent.ManagedConfig) Config {
+// applies to new tables. Likewise the local size limits may be smaller than
+// those of lastRun, so packets and files kept in the same directories stay
+// under the limits of lastRun.
+func localFallbackConfig(cfg Config, mc, lastRun agent.ManagedConfig) Config {
 	var doc struct {
 		ClickHouse struct {
 			Database string `yaml:"database"`
@@ -187,15 +194,36 @@ func localFallbackConfig(cfg Config, mc agent.ManagedConfig) Config {
 		cfg.ClickHouse.Database = doc.ClickHouse.Database
 	}
 	cfg.ClickHouse.KeepTTL = true
+
+	var kept struct {
+		PCAP  PCAPConfig `yaml:"pcap"`
+		Files struct {
+			Dir     string   `yaml:"dir"`
+			MaxSize ByteSize `yaml:"max_size"`
+		} `yaml:"files"`
+	}
+	kept.PCAP, kept.Files.Dir, kept.Files.MaxSize = cfg.PCAP, cfg.Files.Dir, cfg.Files.MaxSize
+	if err := yaml.Unmarshal([]byte(lastRun.YAML), &kept); err != nil {
+		return cfg
+	}
+	if kept.PCAP.Dir == cfg.PCAP.Dir {
+		// The store counts whole blocks, so the block size belongs to the limit.
+		cfg.PCAP = kept.PCAP
+		cfg.PCAP.MaxSize = max(cfg.PCAP.MaxSize, cfg.PCAP.BlockSize*ByteSize(cfg.Capture.Cores))
+	}
+	if kept.Files.Dir == cfg.Files.Dir {
+		cfg.Files.MaxSize = max(cfg.Files.MaxSize, kept.Files.MaxSize)
+	}
 	return cfg
 }
 
-// rollbackStart returns the next configuration to try after the node failed to
-// open with the current one, or false when none is left. The cached managed
-// configurations stay until one of them opens (see opened), so that a failure
-// unrelated to the configuration cannot lose a working one.
+// rollbackStart returns the next configuration to try after the node could not
+// capture with the current one, or false when none is left. It gives up on any
+// other failure, such as ClickHouse being down: an earlier configuration does
+// not repair that, and could end up running once it is over.
 func (m *managed) rollbackStart(openErr error) (Config, bool) {
-	if m.latest.Version == 0 {
+	var capErr *captureStartError
+	if m.latest.Version == 0 || !errors.As(openErr, &capErr) {
 		return Config{}, false
 	}
 	if m.latestErr == nil {

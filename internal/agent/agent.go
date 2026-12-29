@@ -121,8 +121,9 @@ func (a *Agent) Bootstrap(ctx context.Context) (ManagedConfig, error) {
 	return a.readConfig("config.json"), err
 }
 
-// LastApplied returns the last managed configuration that applied without
-// an error, also before a restart. Version 0 means none did.
+// LastApplied returns the last managed configuration that the running node
+// accepted, also with keys pending a restart, or that a node opened with.
+// Version 0 means none.
 func (a *Agent) LastApplied() ManagedConfig { return a.readConfig("applied.json") }
 
 // LastStarted returns the last managed configuration the node opened with or
@@ -164,14 +165,10 @@ func (a *Agent) Applied(cfg ManagedConfig, pending []string, err error) {
 
 // Starting records that the probe is about to open with boot, where version 0
 // is its local configuration. A non-nil err is why latest, the newest managed
-// configuration, was given up. LastStarted keeps naming a configuration that
-// opened: only Started replaces it.
+// configuration, was given up. Accepted configurations cached before stay as
+// they are until Started, so a start that fails cannot lose a working one.
 func (a *Agent) Starting(latest, boot ManagedConfig, err error) {
-	if err == nil {
-		// Releases without started.json only left applied.json behind.
-		if prev := a.LastApplied(); prev.Version != 0 && a.LastStarted().Version == 0 {
-			a.writeConfig("started.json", prev)
-		}
+	if err == nil && a.LastApplied().Version == 0 {
 		a.writeConfig("applied.json", boot)
 	}
 	a.mu.Lock()

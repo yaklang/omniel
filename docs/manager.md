@@ -66,9 +66,14 @@ another one fetches it and lays it over its local file and flags:
   the next start;
 - a document that fails to decode or validate is rejected as a whole; the
   probe keeps running and reports the error. If it restarts meanwhile, or
-  fails to open with the document, it tries the last configuration it
-  accepted, then the last one it ran with, then its local configuration
-  with the database assigned by the manager. In the latter case existing tables keep their retention and the local
+  cannot capture with the document (interface missing or down, capture
+  fails to open), it tries the last configuration it accepted, then the
+  last one it ran with, then its local configuration with the database
+  assigned by the manager. Any other startup failure, such as ClickHouse
+  being unreachable, stops the probe without trying another configuration.
+  With the local configuration, stored packets and files in the same
+  directories keep the size limits the probe last ran with, existing
+  tables keep their retention and the local
   `clickhouse.ttl_days` only applies to tables created by that start, so no
   stored logs expire early. The next start with an accepted configuration
   sets `clickhouse.ttl_days` on every table again; until then it is
