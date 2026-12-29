@@ -200,7 +200,7 @@ func TestConcurrentRenewalDoesNotDiscardIssuedCertificate(t *testing.T) {
 		}
 		h := m.AgentHandler()
 
-		for i := range 30 {
+		for i := range 40 {
 			pr, pw := io.Pipe()
 			reqA := httptest.NewRequest(http.MethodPost, agent.PathRenew, pr)
 			reqA.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{current}}}
@@ -264,6 +264,58 @@ func TestConcurrentRenewalDoesNotDiscardIssuedCertificate(t *testing.T) {
 		}
 	})
 
+	t.Run("paused_after_auth", func(t *testing.T) {
+		m, _, _ := startManager(t)
+		csr := newCSR(t, "p1")
+		body, err := json.Marshal(agent.RenewRequest{CSR: csr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := issuedCert(t, probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{Token: testToken, Name: "p1", CSR: csr}))
+		if rec := probeDo(t, m, current, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != 200 {
+			t.Fatalf("initial heartbeat = %d", rec.Code)
+		}
+
+		for i := range 40 {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			reqA := httptest.NewRequest(http.MethodPost, agent.PathRenew, bytes.NewReader(body))
+			reqA.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{current}}}
+			recA := httptest.NewRecorder()
+			doneA := make(chan struct{})
+			go func() {
+				defer close(doneA)
+				name, serial, before, ok := m.authProbe(recA, reqA)
+				close(entered)
+				if !ok {
+					return
+				}
+				<-release
+				m.renewAuthenticated(recA, reqA, name, serial, before)
+			}()
+			<-entered
+
+			recB := probeDo(t, m, current, agent.PathRenew, agent.RenewRequest{CSR: csr})
+			if recB.Code != http.StatusOK {
+				close(release)
+				<-doneA
+				t.Fatalf("iter %d: second renewal = %d %s", i, recB.Code, recB.Body)
+			}
+			certB := issuedCert(t, recB)
+
+			close(release)
+			<-doneA
+
+			if recA.Code != http.StatusConflict {
+				t.Fatalf("iter %d: renewal paused after auth = %d %s, want %d", i, recA.Code, recA.Body, http.StatusConflict)
+			}
+			if rec := probeDo(t, m, certB, agent.PathHeartbeat, agent.Heartbeat{}); rec.Code != http.StatusOK {
+				t.Fatalf("iter %d: heartbeat with issued cert = %d %s, want 200", i, rec.Code, rec.Body)
+			}
+			current = certB
+		}
+	})
+
 	t.Run("parallel_burst", func(t *testing.T) {
 		m, _, _ := startManager(t)
 		csr := newCSR(t, "p1")
@@ -277,7 +329,7 @@ func TestConcurrentRenewalDoesNotDiscardIssuedCertificate(t *testing.T) {
 		}
 		h := m.AgentHandler()
 
-		for i := range 30 {
+		for i := range 40 {
 			// Gate both requests at readJSON so both are provably in flight together.
 			var (
 				recs [2]*httptest.ResponseRecorder
