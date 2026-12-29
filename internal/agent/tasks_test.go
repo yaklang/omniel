@@ -23,8 +23,8 @@ type boundedTaskNode struct {
 	finished atomic.Int32
 }
 
-func (n *boundedTaskNode) Status(context.Context) Heartbeat                { return Heartbeat{} }
-func (n *boundedTaskNode) Apply(ManagedConfig) ([]string, error)           { return nil, nil }
+func (n *boundedTaskNode) Status(context.Context) Heartbeat      { return Heartbeat{} }
+func (n *boundedTaskNode) Apply(ManagedConfig) ([]string, error) { return nil, nil }
 func (n *boundedTaskNode) ExportPCAP(ctx context.Context, dst io.Writer, _ pcapstore.Query) error {
 	cur := n.inFlight.Add(1)
 	for {
