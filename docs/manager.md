@@ -116,9 +116,10 @@ holds every probe database, or put Distributed tables there.
 ## Asset inventory
 
 Analysts and admins can open 资产清单 on the manager. The manager queries
-the `assets` and `asset_services` Merge tables through `clickhouse.http`.
-These tables sync at startup, on a probe's first heartbeat after it starts
-and every minute. Probes with `assets.enabled` collect the inventory.
+the `assets`, `asset_services` and `asset_subdevices` Merge tables through
+`clickhouse.http`. All three sync at startup, on a probe's first heartbeat
+after it starts and every minute. Probes with `assets.enabled` collect the
+inventory.
 Stored observations remain searchable when a probe goes offline.
 
 Each asset includes its `probe` name. Two probes can see different hosts at

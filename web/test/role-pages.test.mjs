@@ -56,6 +56,32 @@ const click = (el) => act(async () => {
 });
 const count = (key) => sent.filter((k) => k === key).length;
 
+test('UsersPage rejects dot segments after trimming the name', async () => {
+  const { UsersPage } = await vite.ssrLoadModule('/src/pages/UsersPage.tsx');
+  const create = 'POST /api/v1/auth/users';
+  api = {
+    'GET /api/v1/auth/me': { user: 'admin', role: 'admin', via: 'session' },
+    'GET /api/v1/auth/users': [],
+    [create]: {},
+  };
+  await render(UsersPage);
+  const [name, password] = document.querySelectorAll('form input');
+  const fill = (input, value) => act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await fill(password, 'viewer-password');
+  for (const value of ['.', ' .. ']) {
+    await fill(name, value);
+    await click(button('新建用户'));
+    assert.equal(count(create), 0);
+    assert.ok(document.querySelector('.error-banner'));
+  }
+  await fill(name, 'a.b');
+  await click(button('新建用户'));
+  assert.equal(count(create), 1);
+});
+
 test('AccountPage: one token is created while a request is pending', async () => {
   const create = 'POST /api/v1/auth/tokens';
   const pending = [];
@@ -404,6 +430,13 @@ const assertAnalystMenu = () => {
   assert.ok(button('会话检索'));
   for (const name of ['用户管理', '审计日志', '探针管理']) assert.equal(button(name), undefined);
 };
+
+test('/users: role descriptions cover inventory, files and probe management', async () => {
+  await openAsAdmin('/users', { [USERS]: [] });
+  const summary = document.querySelector('.page-sub').textContent;
+  assert.match(summary, /分析师[^·]*资产清单[^·]*文件还原[^·]*下载/);
+  assert.match(summary, /管理员[^·]*管理端[^·]*探针/);
+});
 
 test('/users: changing the own role updates the menu', async () => {
   const user = { name: 'user_a', role: 'admin', disabled: false, created_ns: 1, tokens: [] };

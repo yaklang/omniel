@@ -49,6 +49,7 @@ var apiRules = []rule{
 	{http.MethodGet, "/api/v1/flows/pcap", RoleAnalyst, actionPCAP},
 	{http.MethodGet, "/api/v1/flows", RoleAnalyst, actionQuery},
 	{http.MethodGet, "/api/v1/protocols", RoleAnalyst, actionQuery},
+	{http.MethodGet, "/api/v1/assets", RoleAnalyst, actionQuery},
 	{http.MethodGet, "/api/v1/files/download", RoleAnalyst, actionFileDownload},
 	{http.MethodGet, "/api/v1/files", RoleAnalyst, actionQuery},
 	// omniel-manager: probe state and pushed configuration are admin only.

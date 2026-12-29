@@ -11,6 +11,7 @@ const ACTIONS: Record<string, string> = {
   query: '查询',
   platform_update: '配置产品对接',
   pcap_download: 'PCAP 下载',
+  file_download: '文件下载',
   access_denied: '越权拒绝',
   password_change: '修改密码',
   user_create: '新建用户',
@@ -49,7 +50,7 @@ export const AuditPage: React.FC = () => {
       <div className="page-head">
         <div>
           <h1 className="page-title">审计日志</h1>
-          <p className="page-sub">登录、查询参数、PCAP 下载与用户变更，最新在前；完整历史见 auth.dir/audit.log</p>
+          <p className="page-sub">登录、查询参数、PCAP 下载、文件下载与用户变更，最新在前；完整历史见 auth.dir/audit.log</p>
         </div>
       </div>
 
