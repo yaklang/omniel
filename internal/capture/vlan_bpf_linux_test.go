@@ -265,12 +265,20 @@ func TestVLANFilterReplaceWithinSocketMemory(t *testing.T) {
 	for _, n := range []int{2, 5, 10, 15, 17, 18, 20, 24, 27, 28} {
 		exprs = append(exprs, vlanPairs(10, n))
 	}
+	var fds []int // of the pair being tested
+	closeAll := func() {
+		for _, fd := range fds {
+			unix.Close(fd)
+		}
+		fds = nil
+	}
+	defer closeAll()
 	newRing := func() *ring {
 		fd, err := scratchSocket()
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { unix.Close(fd) })
+		fds = append(fds, fd)
 		r := &ring{fd: fd, link: link}
 		if err := r.setFilter(dropAll); err != nil {
 			t.Fatal(err)
@@ -305,6 +313,7 @@ func TestVLANFilterReplaceWithinSocketMemory(t *testing.T) {
 	var direct, judged, inexact int
 	for i, from := range filters {
 		for j, to := range filters {
+			closeAll()
 			first, second := newRing(), newRing()
 			e := &Engine{rings: []*ring{first, second}}
 			if err := e.setFilters(from); err != nil {
@@ -359,7 +368,7 @@ func TestSetFilterRestoresAfterDetaching(t *testing.T) {
 		t.Fatal("over-limit program accepted")
 	}
 	j := r.judge.Load()
-	if j == nil || len(j.epochs) != 1 || !j.exact || !slices.Equal(j.epochs[0].prog, dropAll.prog) || !slices.Equal(r.kernel, dropAll.prog) {
+	if j == nil || len(j.epochs) != 2 || !j.exact || !slices.Equal(j.epochs[0].prog, dropAll.prog) || !slices.Equal(j.epochs[1].prog, dropAll.prog) || !slices.Equal(r.kernel, dropAll.prog) {
 		t.Fatalf("judge %+v, kernel %v", j, r.kernel)
 	}
 }
@@ -399,27 +408,50 @@ func TestJudge(t *testing.T) {
 	// The wall clock was set back in between, so no epoch covers ts 150.
 	is(&judge{epochs: []epoch{{prog: ret(1), from: 200, until: 100}, {prog: ret(2), from: 160}}}, 150, 2, true)
 
-	if _, ok := after.settle(); ok {
+	// Frames of a replaced filter may be in any block up to the last one filled
+	// when the grace is over; it is dropped once the reader is past that.
+	filled := uint64(7)
+	settle := func(j *judge, walked uint64) (*judge, bool) {
+		return j.settle(walked, func() uint64 { return filled })
+	}
+	if _, ok := settle(after, 9); ok {
 		t.Error("settled at once")
 	}
-	old := func(j *judge) *judge { c := *j; c.at = c.at.Add(-judgeHistory); return &c }
-	if s, ok := old(after).settle(); !ok || s != nil {
+	old := func(j *judge) *judge {
+		c := &judge{epochs: slices.Clone(j.epochs), exact: j.exact}
+		for i := range c.epochs {
+			if e := &c.epochs[i]; !e.done.IsZero() {
+				e.done = e.done.Add(-judgeGrace)
+			}
+		}
+		return c
+	}
+	marked, ok := settle(old(after), 6)
+	if !ok || marked == nil || len(marked.epochs) != 2 {
+		t.Fatalf("unread block: settled to %v, %v", marked, ok)
+	}
+	filled = 9 // later blocks do not matter
+	if _, ok := settle(marked, 6); ok {
+		t.Error("settled before the block was read")
+	}
+	if s, ok := settle(marked, 7); !ok || s != nil {
 		t.Errorf("exact: settled to %v, %v", s, ok)
 	}
-	s, ok := old(during.finish(false)).settle()
-	if !ok || s == nil {
+	if s, ok := settle(old(base.resume()), 9); !ok || s != nil {
+		t.Errorf("resumed: settled to %v, %v", s, ok)
+	}
+	s, ok := settle(old(during.finish(false)), 9)
+	if !ok || s == nil || len(s.epochs) != 1 {
 		t.Fatalf("inexact: settled to %v, %v", s, ok)
 	}
 	is(s, 0, 2, true)
 	is(s, 0, 1, false)
-	if _, ok := s.settle(); ok {
+	if _, ok := settle(s, 9); ok {
 		t.Error("settled twice")
 	}
-	j := base
-	for i := 0; i < 2*judgeEpochs; i++ {
-		j = j.start(ret(2)).finish(true)
-	}
-	if len(j.epochs) != judgeEpochs {
-		t.Errorf("%d epochs kept", len(j.epochs))
+	// A newer replacement does not hold up older ones.
+	s, ok = settle(old(after).start(ret(3)).finish(true), 9)
+	if !ok || s == nil || len(s.epochs) != 2 {
+		t.Fatalf("two replacements: settled to %v, %v", s, ok)
 	}
 }

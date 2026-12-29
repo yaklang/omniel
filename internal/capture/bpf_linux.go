@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/gopacket/gopacket/layers"
 	"github.com/yaklang/pcap"
@@ -260,10 +261,38 @@ func (r *ring) setFilter(f bpfFilter) error {
 	return nil
 }
 
+// filterBacklogWait bounds how long a replacement waits for the reader.
+const filterBacklogWait = 10 * time.Second
+
+// waitRoom waits until the judge can remember a replacement and its undoing.
+func (r *ring) waitRoom() error {
+	full := func() bool {
+		j := r.judge.Load()
+		return j != nil && len(j.epochs) > judgeEpochs-2
+	}
+	for deadline := time.Now().Add(filterBacklogWait); full(); time.Sleep(5 * time.Millisecond) {
+		r.fdMu.Lock()
+		closed := r.fd < 0
+		if !closed {
+			r.settle()
+		}
+		r.fdMu.Unlock()
+		if closed {
+			return errors.New("capture closed")
+		}
+		if full() && time.Now().After(deadline) {
+			return errors.New("too many filter changes while earlier frames are still unread")
+		}
+	}
+	return nil
+}
+
 // SetBPF replaces the filter on every core's socket while capture runs;
 // an empty expression removes it. Meanwhile every frame is held to the old or
 // the new filter; see ring.setFilter. If a core fails, the ones already changed
-// get their previous filter back. Calls must not overlap.
+// get their previous filter back. After very many changes in a row it waits for
+// the reader to catch up, and fails without changing anything if that takes too
+// long. Calls must not overlap.
 func (e *Engine) SetBPF(expr string) error {
 	if len(e.rings) == 0 {
 		return errors.New("capture closed")
@@ -295,6 +324,11 @@ func (e *Engine) warnUserSpaceFilter() {
 }
 
 func (e *Engine) setFilters(f bpfFilter) error {
+	for i, r := range e.rings {
+		if err := r.waitRoom(); err != nil {
+			return fmt.Errorf("core %d: %w", i, err)
+		}
+	}
 	old := make([]bpfFilter, len(e.rings))
 	for i, r := range e.rings {
 		old[i] = r.filter

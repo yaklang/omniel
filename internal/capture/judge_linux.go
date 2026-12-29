@@ -12,7 +12,6 @@ import (
 type judge struct {
 	epochs []epoch // oldest first
 	exact  bool    // the kernel applies the last epoch's filter by itself
-	at     time.Time
 }
 
 // epoch is the time during which a filter was in effect, in Unix nanoseconds
@@ -20,23 +19,26 @@ type judge struct {
 type epoch struct {
 	prog        []unix.SockFilter // nil accepts everything
 	from, until int64             // 0 when unbounded
+	done        time.Time         // when it was replaced; zero while in effect
+	last        uint64            // last block that may hold its frames, once marked
+	marked      bool
 }
 
 const (
-	// judgeHistory is how long replaced filters are remembered for frames
-	// still in the ring. It is measured on the monotonic clock, so a step of
-	// the wall clock cannot bring an old filter back for longer.
-	judgeHistory = 10 * time.Second
-	// judgeEpochs bounds the filters remembered within that time.
+	// judgeGrace is how long after a replacement the ring is inspected for
+	// frames of the old filter. A frame the kernel is still handling when the
+	// filter changes reaches the ring well within it. It is measured on the
+	// monotonic clock.
+	judgeGrace = time.Second
+	// judgeEpochs bounds the filters remembered for frames still in the ring.
+	// SetBPF waits for the reader rather than forget one too early.
 	judgeEpochs = 256
 )
 
 // start adds a filter that is about to be attached.
 func (j *judge) start(prog []unix.SockFilter) *judge {
-	now := time.Now()
-	epochs := slices.Clone(j.epochs[max(0, len(j.epochs)-judgeEpochs+1):])
-	epochs[0].from = 0
-	return &judge{epochs: append(epochs, epoch{prog: prog, from: now.UnixNano()}), exact: j.exact, at: now}
+	epochs := append(slices.Clone(j.epochs), epoch{prog: prog, from: time.Now().UnixNano()})
+	return &judge{epochs: epochs, exact: j.exact}
 }
 
 // finish ends the previous filter's epoch once the last one is attached.
@@ -44,28 +46,52 @@ func (j *judge) finish(exact bool) *judge {
 	now := time.Now()
 	epochs := slices.Clone(j.epochs)
 	if n := len(epochs); n > 1 {
-		epochs[n-2].until = now.UnixNano()
+		epochs[n-2].until, epochs[n-2].done = now.UnixNano(), now
 	}
-	return &judge{epochs: epochs, exact: exact, at: now}
+	return &judge{epochs: epochs, exact: exact}
 }
 
-// resume returns j for use after a failed replacement.
+// resume returns j for use after a failed replacement. The filter still in
+// effect starts a new epoch, so that frames which arrived while it was
+// detached are checked however long they stay in the ring.
 func (j *judge) resume() *judge {
-	return &judge{epochs: j.epochs, exact: j.exact, at: time.Now()}
+	return j.start(j.epochs[len(j.epochs)-1].prog).finish(j.exact)
 }
 
-// settle forgets replaced filters after judgeHistory. The result is nil when
-// the kernel's filter is all that is needed; ok is false if nothing changes.
-func (j *judge) settle() (settled *judge, ok bool) {
-	last := j.epochs[len(j.epochs)-1]
-	if !j.exact && len(j.epochs) == 1 || time.Since(j.at) < judgeHistory {
+// settle forgets replaced filters once the reader is past every block that may
+// hold their frames. walked is the last block read, filled reports the last
+// one with frames in it. The result is nil when the kernel's filter is all that
+// is needed; ok is false if nothing changes.
+func (j *judge) settle(walked uint64, filled func() uint64) (settled *judge, ok bool) {
+	epochs := j.epochs
+	ripe := 0
+	for ripe < len(epochs) && !epochs[ripe].done.IsZero() && time.Since(epochs[ripe].done) >= judgeGrace {
+		ripe++
+	}
+	if ripe > 0 && !epochs[ripe-1].marked {
+		epochs, ok = slices.Clone(epochs), true
+		last := filled()
+		for i := range epochs[:ripe] {
+			if e := &epochs[i]; !e.marked {
+				e.last, e.marked = last, true
+			}
+		}
+	}
+	n := 0
+	for n < len(epochs) && epochs[n].marked && epochs[n].last <= walked {
+		n++
+	}
+	if n > 0 {
+		epochs, ok = slices.Clone(epochs[n:]), true
+		epochs[0].from = 0
+	}
+	if !ok {
 		return nil, false
 	}
-	if j.exact {
+	if j.exact && len(epochs) == 1 {
 		return nil, true
 	}
-	last.from = 0
-	return &judge{epochs: []epoch{last}, at: j.at}, true
+	return &judge{epochs: epochs, exact: j.exact}, true
 }
 
 // accepts reports whether a filter in effect at ts accepts the frame. If the

@@ -780,3 +780,100 @@ func TestBPFVLANReplaceUnderTraffic(t *testing.T) {
 		})
 	}
 }
+
+// Frames can stay in the ring long after the filter they arrived under was
+// replaced, by time or by number of replacements. They are still held to it.
+func TestBPFVLANReplaceUnreadBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		from, to     string
+		send         []uint16 // before the replacement
+		then         uint16   // after it
+		want         []uint16
+		blockTimeout time.Duration
+		pause        time.Duration
+		changes      int // further replacements in between
+		fanout       uint16
+	}{
+		{"long to short", vlanPairs(10, 100), vlanPairs(10, 2), []uint16{10, 30}, 10, []uint16{10, 10}, 12 * time.Second, 11 * time.Second, 0, 28630},
+		{"short to long", vlanPairs(10, 2), vlanPairs(20, 100), []uint16{10, 30}, 20, []uint16{10, 20}, 12 * time.Second, 11 * time.Second, 0, 28631},
+		{"many changes", vlanPairs(10, 2), vlanPairs(20, 100), []uint16{10, 30}, 20, []uint16{10, 20}, 3 * time.Second, 0, 2 * judgeEpochs, 28632},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tx, rx := newTestVeth(t)
+			send := rawSender(t, tx)
+			var filters [2]bpfFilter
+			for i, expr := range []string{tc.to, vlanPairs(20, 99)} {
+				f, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, expr, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				filters[i] = f
+			}
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: tc.fanout, BPF: tc.from, BlockTimeout: tc.blockTimeout, Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			frame := func(vid uint16) []byte {
+				return withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), vid)
+			}
+			for _, vid := range tc.send {
+				send(frame(vid))
+			}
+			for i := 0; i <= tc.changes; i++ {
+				if err := e.setFilters(filters[i%2]); err != nil {
+					t.Fatalf("replacement %d: %v", i, err)
+				}
+				if j := e.rings[0].judge.Load(); j != nil && len(j.epochs) > judgeEpochs {
+					t.Fatalf("%d filters remembered", len(j.epochs))
+				}
+			}
+			time.Sleep(tc.pause)
+			send(frame(tc.then))
+			for deadline := time.Now().Add(2*tc.blockTimeout + 5*time.Second); col.count() < len(tc.want) && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			var got []uint16
+			for _, f := range col.reset() {
+				vid, _ := frameVLAN(f)
+				got = append(got, vid)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Errorf("captured vlans %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Without traffic nothing is unread, so the reader never holds changes up.
+func TestBPFReplaceOnIdleRing(t *testing.T) {
+	_, rx := newTestVeth(t)
+	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28629, BPF: vlanPairs(10, 100), BlockTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.close()
+	var filters [2]bpfFilter
+	for i := range filters {
+		if filters[i], err = compileBPFForInterface(rx, layers.LinkTypeEthernet, vlanPairs(20, 99+i), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2*judgeEpochs; i++ {
+		if err := e.setFilters(filters[i%2]); err != nil {
+			t.Fatalf("replacement %d: %v", i, err)
+		}
+	}
+}
