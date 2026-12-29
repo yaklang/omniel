@@ -123,5 +123,6 @@ export interface AlertPageResult extends PageResult<Alert> {
 export interface HealthStatus {
   status: string;
   backend: string;
+  assets_enabled?: boolean;
   error?: string;
 }

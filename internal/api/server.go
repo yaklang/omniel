@@ -27,7 +27,8 @@ type ServerConfig struct {
 	Stats       StatsProvider
 	WebFS       fs.FS  // Embedded SPA bundle (web.DistFS); nil disables UI serving.
 	BackendName string // Informational label exposed by /api/v1/health.
-	// Assets serves /api/v1/assets (internal/asset); nil disables it.
+	// Assets serves /api/v1/assets (internal/asset); nil disables it, which
+	// /api/v1/health reports as assets_enabled.
 	Assets http.Handler
 	// Files serves /api/v1/files (internal/files); nil disables it.
 	Files http.Handler
@@ -135,15 +136,17 @@ func (s *Server) registerRoutes() {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Health(r.Context()); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status":  "degraded",
-			"backend": s.backendName,
-			"error":   err.Error(),
+			"status":         "degraded",
+			"backend":        s.backendName,
+			"assets_enabled": s.assets != nil,
+			"error":          err.Error(),
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"backend": s.backendName,
+		"status":         "ok",
+		"backend":        s.backendName,
+		"assets_enabled": s.assets != nil,
 	})
 }
 

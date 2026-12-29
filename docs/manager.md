@@ -85,7 +85,9 @@ per probe table, with the columns that every probe database has, and
 replaces it atomically when they change. While one of them has an older
 schema (a probe not upgraded yet, or the kept database of a deleted one),
 the fleet does without the newer columns: alerts and protocol logs, for
-example, then have no VLAN. After a `probe_prefix` change the
+example, then have no VLAN, and assets of every probe have no identity
+facts (`claims`, `device` and `domains` are empty, and `q` only finds an asset
+by address, host name, MAC or a device behind it). After a `probe_prefix` change the
 tables cover the databases with the new prefix; logs in databases with the
 old one stay there but no longer appear in `omniel_fleet`. A log or asset table no probe has
 yet is created with the manager's own columns, so queries find it empty. The `_database` virtual column tells the

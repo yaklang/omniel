@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -48,6 +49,30 @@ func TestFromPipelineFlow(t *testing.T) {
 		t.Fatalf("unexpected totals: %+v", fl)
 	}
 }
+
+// The web UI offers the asset inventory only where the server has it.
+func TestHealthReportsAssets(t *testing.T) {
+	for _, assets := range []http.Handler{nil, http.NotFoundHandler()} {
+		for name, store := range map[string]Store{"ok": NewMockStore(time.Now()), "degraded": downStore{NewMockStore(time.Now())}} {
+			rec := httptest.NewRecorder()
+			NewServer(ServerConfig{Store: store, Assets: assets}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+			var h struct {
+				Status string
+				Assets *bool `json:"assets_enabled"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
+				t.Fatal(err)
+			}
+			if h.Status != name || h.Assets == nil || *h.Assets != (assets != nil) {
+				t.Errorf("assets served %v, store %s: %s", assets != nil, name, rec.Body)
+			}
+		}
+	}
+}
+
+type downStore struct{ Store }
+
+func (downStore) Health(context.Context) error { return errors.New("store down") }
 
 func TestAPIHealthAndOverview(t *testing.T) {
 	fixed := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)

@@ -37,10 +37,16 @@ type migration struct {
 
 var migrations = []migration{
 	{1, "tls.alpn holds the negotiated protocol, dnp3.func becomes function", func(m *migrator) error {
-		// Both old columns held values the new ones do not (the offered
-		// ALPN list, the raw function code); there is nothing to convert.
-		if err := m.dropColumn("tls", "alpn", "Array(String)"); err != nil {
+		// The old alpn is the offered list, now alpn_offered. The old func
+		// is the raw function code; there is nothing to convert.
+		cols, err := m.columnTypes("tls")
+		if err != nil {
 			return err
+		}
+		if cols["alpn"] == "Array(String)" {
+			if err := m.alter("tls", "RENAME COLUMN alpn TO alpn_offered"); err != nil {
+				return err
+			}
 		}
 		return m.dropColumn("dnp3", "func", "UInt8")
 	}},

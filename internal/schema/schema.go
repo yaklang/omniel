@@ -129,7 +129,8 @@ type DNS struct {
 
 // TLS is one cleartext handshake: ClientHello through the first
 // non-handshake record. ALPN is the negotiated protocol, empty for TLS 1.3
-// where it travels in the encrypted extensions.
+// where it travels in the encrypted extensions; ALPNOffered is the
+// ClientHello's list.
 type TLS struct {
 	Meta
 	ClientVersion uint16    `ch:"client_version"`
@@ -137,6 +138,7 @@ type TLS struct {
 	Cipher        uint16    `ch:"cipher"`
 	SNI           string    `ch:"sni"`
 	ALPN          string    `ch:"alpn" type:"LowCardinality(String)"`
+	ALPNOffered   []string  `ch:"alpn_offered"`
 	JA3           string    `ch:"ja3"`
 	JA3S          string    `ch:"ja3s"`
 	JA4           string    `ch:"ja4"`

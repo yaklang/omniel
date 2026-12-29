@@ -99,4 +99,6 @@ first/last seen, `device` and `claims`; on the manager they are matched to
 the router by probe and IP like services. It holds at most 1000 devices per
 asset, the first by network and MAC; `subdevices_total` counts all of them.
 
-The web UI shows them under 资产清单.
+The web UI shows them under 资产清单. With `assets.enabled: false` the
+server has no `/api/v1/assets`, `GET /api/v1/health` reports
+`"assets_enabled": false` and the UI has no 资产清单 entry.

@@ -169,6 +169,7 @@ func mapTLS(c *msg) {
 		case 1:
 			r.JA3, r.JA4 = str(f["JA3"]), str(f["JA4"])
 			r.ClientVersion = uint16(atoi(str(f["JA3 String"])))
+			r.ALPNOffered = strs(f["Offered ALPN"])
 		case 2:
 			r.Version, r.Cipher = uint16(num(f["Negotiated Version"])), uint16(num(f["Cipher Suite"]))
 			r.JA3S = str(f["JA3S"])
