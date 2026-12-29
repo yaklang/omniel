@@ -153,6 +153,14 @@ func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
 	if err := c.validate(); err != nil {
 		return base, err
 	}
+	// Check a managed interface override before accepting it so an invalid
+	// or down NIC does not break the next restart; leave the local base
+	// interface alone so unrelated changes can still apply.
+	if c.Capture.Interface != base.Capture.Interface {
+		if err := checkInterface(c.Capture.Interface); err != nil {
+			return base, err
+		}
+	}
 	// Sources of the local file alone must not block unrelated changes: a
 	// running engine keeps its indicators while such a file is unreadable.
 	if !reflect.DeepEqual(c.Intel, base.Intel) {

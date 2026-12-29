@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,6 +51,103 @@ func TestManagedOverlay(t *testing.T) {
 		if _, err := overlay(base, agent.ManagedConfig{YAML: doc}); err == nil {
 			t.Errorf("overlay accepted %q", doc)
 		}
+	}
+}
+
+func TestManagedInterfaceValidation(t *testing.T) {
+	base := defaultConfig()
+	base.Capture.Interface = "omniel_base_missing0"
+
+	// Reject a managed change to a nonexistent interface without applying hot keys.
+	n := &node{rules: &ruleSwitch{}}
+	n.rules.on.Store(true)
+	m := &managed{base: base, run: base, n: n}
+	if _, err := m.Apply(agent.ManagedConfig{Version: 2, YAML: "detect: {rules: false}\ncapture: {interface: omniel_no_such_iface0}\n"}); err == nil || !strings.Contains(err.Error(), "capture.interface") || !n.rules.on.Load() || !m.run.Detect.Rules {
+		t.Fatalf("missing interface: rules=%v/%v err=%v", n.rules.on.Load(), m.run.Detect.Rules, err)
+	}
+
+	// Reject a managed change to an interface that exists but is down.
+	origLookup := interfaceByName
+	interfaceByName = func(name string) (*net.Interface, error) {
+		if name == "down0" {
+			return &net.Interface{Name: name, Flags: 0}, nil
+		}
+		return origLookup(name)
+	}
+	t.Cleanup(func() { interfaceByName = origLookup })
+	if _, err := m.Apply(agent.ManagedConfig{Version: 2, YAML: "detect: {rules: false}\ncapture: {interface: down0}\n"}); err == nil || !strings.Contains(err.Error(), "is down") || !n.rules.on.Load() || !m.run.Detect.Rules {
+		t.Fatalf("down interface: rules=%v/%v err=%v", n.rules.on.Load(), m.run.Detect.Rules, err)
+	}
+	interfaceByName = origLookup
+
+	// Unrelated managed changes keep working when capture.interface is unchanged.
+	if _, err := m.Apply(agent.ManagedConfig{Version: 3, YAML: "detect: {rules: false}\n"}); err != nil || n.rules.on.Load() {
+		t.Fatalf("unchanged interface: rules=%v err=%v", n.rules.on.Load(), err)
+	}
+
+	// Changing to an existing up interface succeeds and is reported as pending restart.
+	if _, err := net.InterfaceByName("lo"); err == nil {
+		m2 := &managed{base: base, run: base}
+		pending, err := m2.Apply(agent.ManagedConfig{Version: 4, YAML: "capture: {interface: lo}\n"})
+		if err != nil || !reflect.DeepEqual(pending, []string{"capture.interface"}) {
+			t.Fatalf("valid interface lo: pending=%v err=%v", pending, err)
+		}
+	}
+
+	// On restart, a managed config naming a missing interface falls back to the
+	// last accepted config rather than booting with the broken interface.
+	const token = "0123456789abcdef-token"
+	mgrSrv, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := mgrSrv.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(mgrSrv.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	defer srv.Close()
+	admin := http.NewServeMux()
+	mgrSrv.RegisterAdmin(admin)
+	save := func(doc string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"yaml": doc})
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatal(rec.Body)
+		}
+	}
+	restartBase := defaultConfig()
+	restartBase.Capture.Interface = "eth1"
+	restartBase.Manager = agent.Config{URL: srv.URL, Name: "p1", Token: token, CASHA256: mgrSrv.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+
+	save("capture: {interface: omniel_no_such_iface0}")
+	_, cfg, err := joinManager(context.Background(), restartBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Capture.Interface != "eth1" || cfg.ClickHouse.Database != "omniel_probe_p1" || !cfg.ClickHouse.KeepTTL {
+		t.Fatalf("fallback without prior accepted config = interface %q db %q keepTTL %v", cfg.Capture.Interface, cfg.ClickHouse.Database, cfg.ClickHouse.KeepTTL)
+	}
+
+	save("capture: {bpf: tcp}")
+	if _, cfg, err = joinManager(context.Background(), restartBase); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Capture.BPF != "tcp" || cfg.Capture.Interface != "eth1" {
+		t.Fatalf("accepted config = bpf %q interface %q", cfg.Capture.BPF, cfg.Capture.Interface)
+	}
+
+	save("capture: {interface: omniel_no_such_iface0, bpf: udp}")
+	if _, cfg, err = joinManager(context.Background(), restartBase); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Capture.Interface != "eth1" || cfg.Capture.BPF != "tcp" {
+		t.Fatalf("fallback to last accepted config = interface %q bpf %q", cfg.Capture.Interface, cfg.Capture.BPF)
 	}
 }
 
