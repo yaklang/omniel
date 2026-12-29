@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1147,4 +1148,99 @@ func TestEveReaderCopyTruncatedTwiceWhileWaiting(t *testing.T) {
 	h.read(db)
 	h.read(db)
 	h.waitSIDs(1, 2, 3, 4)
+}
+
+// Many rotated files are read sequentially without holding a descriptor per file.
+func TestEveReaderManyRotationsLowFDLimit(t *testing.T) {
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("/proc/self/fd unavailable:", err)
+	}
+	var orig syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+		t.Skip("getrlimit unavailable:", err)
+	}
+
+	h := newEveHarness(t)
+	base := time.Now().Add(-2 * time.Hour)
+	h.append(eveLine(1))
+	if err := os.Chtimes(h.path, base, base); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	if err := os.Rename(h.path, h.path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	const rotated = 40
+	want := []int{1}
+	for i := 1; i <= rotated; i++ {
+		p := fmt.Sprintf("%s.%03d", h.path, i)
+		h.write(p, os.O_TRUNC, eveLine(i+1))
+		mt := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, i+1)
+	}
+	h.append(eveLine(rotated + 2))
+	mt := base.Add(time.Duration(rotated+1) * time.Second)
+	if err := os.Chtimes(h.path, mt, mt); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, rotated+2)
+
+	low := orig
+	low.Cur = uint64(len(fds) + 15)
+	if low.Cur >= orig.Cur {
+		t.Skip("current RLIMIT_NOFILE is already low")
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig) })
+
+	h.start()
+	defer h.stop()
+	h.waitSIDs(want...)
+}
+
+// A rotated file that temporarily cannot be opened is not skipped past the checkpoint.
+func TestEveReaderUnreadableRotatedFilePreserved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	h.rotate(base)
+	h.append(eveLine(2))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(3))
+
+	unreadable := h.path + ".1"
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	if err := r.Run(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run err = %v, want open error for unreadable rotated file", err)
+	}
+
+	if err := os.Chmod(unreadable, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3)
 }
