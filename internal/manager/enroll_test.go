@@ -170,6 +170,18 @@ func TestFailedEnrollCloseSaveKeepsStateConsistent(t *testing.T) {
 	}
 }
 
+func TestEnrollRejectsGlobalName(t *testing.T) {
+	m, _, _ := startManager(t)
+	rec := probeDo(t, m, nil, agent.PathEnroll, agent.EnrollRequest{
+		Token: testToken,
+		Name:  GlobalScope,
+		CSR:   newCSR(t, GlobalScope),
+	})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "reserved") {
+		t.Fatalf("enroll global = %d %s, want 400 with reserved-name error", rec.Code, rec.Body)
+	}
+}
+
 func newCSR(t *testing.T, name string) []byte {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

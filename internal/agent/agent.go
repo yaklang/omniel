@@ -84,6 +84,9 @@ func New(cfg Config) (*Agent, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("manager.url %q: want https://host:port", cfg.URL)
 	}
+	if cfg.Name == reservedName {
+		return nil, fmt.Errorf("manager.name %q is reserved for the global configuration scope", cfg.Name)
+	}
 	if !ValidName(cfg.Name) {
 		return nil, fmt.Errorf("manager.name %q: want 1-32 of [a-z0-9_], starting with a letter or digit", cfg.Name)
 	}

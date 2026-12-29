@@ -188,7 +188,11 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "wrong enrollment token")
 		return
 	}
-	if !agent.ValidName(req.Name) || req.Name == GlobalScope {
+	if req.Name == GlobalScope {
+		writeError(w, http.StatusBadRequest, `probe name "global" is reserved`)
+		return
+	}
+	if !agent.ValidName(req.Name) {
 		writeError(w, http.StatusBadRequest, "invalid probe name")
 		return
 	}
