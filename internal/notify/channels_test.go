@@ -237,6 +237,28 @@ func TestWebhookChannel(t *testing.T) {
 	}
 }
 
+func TestWebhookHostHeader(t *testing.T) {
+	const host = "alerts.example.test"
+	var target string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != host {
+			t.Errorf("%s: Host = %q, want %q", r.URL.Path, r.Host, host)
+		}
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+		}
+	}))
+	target = "http://" + srv.Listener.Addr().String() + "/new"
+	srv.Start()
+	defer srv.Close()
+	client := newHTTPClient()
+	defer client.CloseIdleConnections()
+	s := newWebhookSender(ChannelConfig{URL: srv.URL, Headers: map[string]string{"hOsT": host}}, client)
+	if err := s.Send(context.Background(), Notification{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHTTPChannelRedirects(t *testing.T) {
 	alert := sampleAlert("Redirected", detect.SeverityHigh, "10.0.0.1", "10.0.0.2")
 	for _, typ := range []string{ChannelWebhook, ChannelFeishu} {
@@ -247,6 +269,12 @@ func TestHTTPChannelRedirects(t *testing.T) {
 			wantSent bool
 		}{
 			{"307 same host", http.StatusTemporaryRedirect, "https://127.0.0.1", "https://127.0.0.1", true},
+			{"308 same port", http.StatusPermanentRedirect, "https://example.com:8443", "https://example.com:8443", true},
+			{"307 explicit default", http.StatusTemporaryRedirect, "https://example.com", "https://example.com:443", true},
+			{"307 different port", http.StatusTemporaryRedirect, "https://example.com:8443", "https://example.com:9443", false},
+			{"308 different port", http.StatusPermanentRedirect, "https://example.com", "https://example.com:8443", false},
+			{"308 nonstandard upgrade", http.StatusPermanentRedirect, "http://example.com", "https://example.com:8443", false},
+			{"308 explicit upgrade", http.StatusPermanentRedirect, "http://example.com:80", "https://example.com:443", true},
 			{"308 upgrade", http.StatusPermanentRedirect, "http://127.0.0.1", "https://127.0.0.1", true},
 			{"301 same host", http.StatusMovedPermanently, "https://127.0.0.1", "https://127.0.0.1", false},
 			{"302 same host", http.StatusFound, "https://127.0.0.1", "https://127.0.0.1", false},
@@ -255,10 +283,9 @@ func TestHTTPChannelRedirects(t *testing.T) {
 		} {
 			t.Run(typ+" "+tc.name, func(t *testing.T) {
 				var reached, delivered atomic.Int32
-				var target string
 				h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/old" {
-						http.Redirect(w, r, target, tc.status)
+						http.Redirect(w, r, tc.to+"/new", tc.status)
 						return
 					}
 					reached.Add(1)
@@ -269,24 +296,20 @@ func TestHTTPChannelRedirects(t *testing.T) {
 				plain, secure := httptest.NewServer(h), httptest.NewTLSServer(h)
 				defer plain.Close()
 				defer secure.Close()
-				addr := func(base string) string {
-					srv := plain
-					if strings.HasPrefix(base, "https:") {
-						srv = secure
-					}
-					return base + srv.URL[strings.LastIndexByte(srv.URL, ':'):]
-				}
-				target = addr(tc.to) + "/new"
 
 				client := newHTTPClient()
 				tr := secure.Client().Transport.(*http.Transport).Clone()
 				tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 					_, port, _ := net.SplitHostPort(address)
-					return new(net.Dialer).DialContext(ctx, network, "127.0.0.1:"+port)
+					srv := secure
+					if port == "80" {
+						srv = plain
+					}
+					return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
 				}
 				client.Transport = tr
 				defer client.CloseIdleConnections()
-				s, err := buildSender(ChannelConfig{Type: typ, URL: addr(tc.from) + "/old"}, client)
+				s, err := buildSender(ChannelConfig{Type: typ, URL: tc.from + "/old"}, client)
 				if err != nil {
 					t.Fatal(err)
 				}

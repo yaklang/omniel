@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,17 +158,34 @@ func newDispatcher(cfg Config, customSenders []Sender, now func() time.Time) (*D
 	return d, nil
 }
 
-// newHTTPClient follows a redirect only if it repeats the POST (307, 308) to
-// the same host and does not leave HTTPS. Any other redirect is returned to
-// the sender, which treats it as a failed delivery.
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+// newHTTPClient follows 307/308 redirects on the same host and port.
+// Only an HTTP to HTTPS upgrade may change ports, from 80 to 443.
+// HTTPS redirects must stay on HTTPS.
 func newHTTPClient() *http.Client {
 	return &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			last := via[len(via)-1].URL
+			from, to := effectivePort(last), effectivePort(req.URL)
+			upgrade := last.Scheme == "http" && req.URL.Scheme == "https" && from == "80" && to == "443"
 			if len(via) >= 10 || req.Method != http.MethodPost ||
 				!strings.EqualFold(req.URL.Hostname(), last.Hostname()) ||
+				from != to && !upgrade ||
 				last.Scheme == "https" && req.URL.Scheme != "https" {
 				return http.ErrUseLastResponse
+			}
+			// net/http resets a custom Host on absolute redirects.
+			if first := via[0]; first.Host != first.URL.Host {
+				req.Host = first.Host
 			}
 			return nil
 		},

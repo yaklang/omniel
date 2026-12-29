@@ -142,6 +142,7 @@ const lockTable = "schema_migrations_lock"
 var lockExpiry = 2 * time.Minute
 
 const (
+	codeBadArguments = 36
 	codeTableExists  = 57
 	codeUnknownTable = 60
 )
@@ -396,7 +397,14 @@ func (m *migrator) setTTL(table, column string, ttlDays int) error {
 	case ttlDays == 0 && !strings.Contains(engine, " TTL "):
 		return nil
 	case ttlDays == 0:
-		return m.alter(table, "REMOVE TTL")
+		err := m.alter(table, "REMOVE TTL")
+		if isCode(err, codeBadArguments) {
+			// Another instance may have removed the TTL since we read it.
+			if engine, checkErr := m.engine(table); checkErr == nil && !strings.Contains(engine, " TTL ") {
+				return nil
+			}
+		}
+		return err
 	case cur != nil && cur[1] == column && cur[2] == strconv.Itoa(ttlDays):
 		return nil
 	}
