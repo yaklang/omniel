@@ -858,6 +858,65 @@ func TestBPFVLANReplaceUnreadBlock(t *testing.T) {
 }
 
 // Without traffic nothing is unread, so the reader never holds changes up.
+func TestBPFVLANReplaceUnreadBlockRepeatedly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pairs  []int // length of each filter in turn
+		fanout uint16
+	}{
+		{"kernel only", []int{2, 2, 2}, 28633},
+		{"then user space", []int{2, 2, 100}, 28634},
+		{"several, then user space", []int{2, 2, 2, 2, 100}, 28635},
+		{"user space and back", []int{2, 2, 100, 2, 2}, 28636},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tx, rx := newTestVeth(t)
+			send := rawSender(t, tx)
+			col := &frameCollector{}
+			vid := func(i int) uint16 { return uint16(10 * (i + 1)) }
+			e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: tc.fanout, BPF: vlanPairs(int(vid(0)), tc.pairs[0]), BlockTimeout: 2 * time.Second, Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			var want []uint16
+			for i, n := range tc.pairs {
+				if i > 0 {
+					if err := e.SetBPF(vlanPairs(int(vid(i)), n)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Under each filter, send a frame for every one of them.
+				for k := range tc.pairs {
+					send(withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), vid(k)))
+				}
+				want = append(want, vid(i))
+			}
+			for deadline := time.Now().Add(10 * time.Second); col.count() < len(want) && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			var got []uint16
+			for _, f := range col.reset() {
+				v, _ := frameVLAN(f)
+				got = append(got, v)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("captured vlans %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestBPFReplaceOnIdleRing(t *testing.T) {
 	_, rx := newTestVeth(t)
 	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: 28629, BPF: vlanPairs(10, 100), BlockTimeout: time.Minute})

@@ -35,6 +35,15 @@ const (
 	judgeEpochs = 256
 )
 
+// newJudge returns a judge for a ring that the kernel has filtered exactly so
+// far, with prog since the given time. Unread frames from before that passed the
+// filter of their time, whichever it was, so they are all accepted.
+func newJudge(prog []unix.SockFilter, since time.Time) *judge {
+	// A later time than now means that the wall clock was set back.
+	from := min(since.UnixNano(), time.Now().UnixNano())
+	return &judge{epochs: []epoch{{until: from, done: since}, {prog: prog, from: from}}, exact: true}
+}
+
 // start adds a filter that is about to be attached.
 func (j *judge) start(prog []unix.SockFilter) *judge {
 	epochs := append(slices.Clone(j.epochs), epoch{prog: prog, from: time.Now().UnixNano()})

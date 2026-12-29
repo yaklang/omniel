@@ -368,7 +368,7 @@ func TestSetFilterRestoresAfterDetaching(t *testing.T) {
 		t.Fatal("over-limit program accepted")
 	}
 	j := r.judge.Load()
-	if j == nil || len(j.epochs) != 2 || !j.exact || !slices.Equal(j.epochs[0].prog, dropAll.prog) || !slices.Equal(j.epochs[1].prog, dropAll.prog) || !slices.Equal(r.kernel, dropAll.prog) {
+	if j == nil || len(j.epochs) != 3 || !j.exact || j.epochs[0].until != j.epochs[1].from || !slices.Equal(j.epochs[1].prog, dropAll.prog) || !slices.Equal(j.epochs[2].prog, dropAll.prog) || !slices.Equal(r.kernel, dropAll.prog) {
 		t.Fatalf("judge %+v, kernel %v", j, r.kernel)
 	}
 }
@@ -405,6 +405,15 @@ func TestJudge(t *testing.T) {
 		is(during.resume(), until+1, k, k != 3)
 		is(base.resume(), until+1, k, k == 1)
 	}
+	// The kernel filtered exactly up to the time a new judge starts from.
+	since := time.Now().Add(-time.Minute)
+	fresh := newJudge(ret(1), since)
+	is(fresh, since.UnixNano()-1, 3, true)
+	is(fresh, since.UnixNano()+1, 3, false)
+	is(fresh, since.UnixNano()+1, 1, true)
+	// Unless the wall clock was set back since.
+	is(newJudge(ret(1), time.Now().Add(time.Hour)), time.Now().Add(time.Minute).UnixNano(), 3, false)
+
 	// The wall clock was set back in between, so no epoch covers ts 150.
 	is(&judge{epochs: []epoch{{prog: ret(1), from: 200, until: 100}, {prog: ret(2), from: 160}}}, 150, 2, true)
 

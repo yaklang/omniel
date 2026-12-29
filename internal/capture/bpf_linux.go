@@ -226,7 +226,10 @@ func (r *ring) setFilter(f bpfFilter) error {
 	exact, detached := true, false
 	if errors.Is(err, unix.ENOMEM) {
 		if before == nil {
-			before = &judge{epochs: []epoch{{prog: r.filter.prog}}, exact: true}
+			// Frames from before the current filter are trusted. Let those still
+			// in the kernel pass its filter before that is detached.
+			time.Sleep(time.Until(r.attached.Add(filterSettle)))
+			before = newJudge(r.filter.prog, r.attached)
 			r.judge.Store(before.start(f.prog))
 		}
 		if derr := r.attach(nil); derr != nil {
@@ -254,12 +257,16 @@ func (r *ring) setFilter(f bpfFilter) error {
 		}
 		return err
 	}
-	r.filter, r.kernel, r.exact = f, kernel, exact
+	r.filter, r.kernel, r.exact, r.attached = f, kernel, exact, time.Now()
 	if j := r.judge.Load(); j != nil {
 		r.judge.Store(j.finish(exact))
 	}
 	return nil
 }
+
+// filterSettle is the least time between attaching a filter and detaching it.
+// A frame may be timestamped shortly before the kernel filters it.
+const filterSettle = 10 * time.Millisecond
 
 // filterBacklogWait bounds how long a replacement waits for the reader.
 const filterBacklogWait = 10 * time.Second

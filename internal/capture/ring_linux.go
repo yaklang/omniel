@@ -31,6 +31,7 @@ type ring struct {
 	filter    bpfFilter             // in effect, only touched by setFilter
 	kernel    []unix.SockFilter     // attached for filter, only touched by setFilter
 	exact     bool                  // kernel is all of filter, only touched by setFilter
+	attached  time.Time             // when filter took effect, only touched by setFilter
 	judge     atomic.Pointer[judge] // nil while the kernel filters exactly
 	walked    atomic.Uint64         // sequence number of the last block read
 }
