@@ -28,6 +28,7 @@ type ring struct {
 	next      int
 	scratch   []byte     // frame with its offloaded VLAN tag restored
 	fdMu      sync.Mutex // close against SetBPF from another goroutine
+	filter    bpfFilter  // in effect, only touched by setFilter
 }
 
 type ringConfig struct {

@@ -392,7 +392,7 @@ func TestCompileBPFRejectsIPBroadcast(t *testing.T) {
 		if err := CheckBPF("lo", expr); err == nil {
 			t.Errorf("CheckBPF(lo, %q) = nil, want netmask error", expr)
 		}
-		if _, _, err := compileBPFForInterface("lo", layers.LinkTypeEthernet, expr, true); err == nil {
+		if _, err := compileBPFForInterface("lo", layers.LinkTypeEthernet, expr, true); err == nil {
 			t.Errorf("compileBPFForInterface(lo, %q, true) = nil, want netmask error", expr)
 		}
 	}
@@ -471,7 +471,7 @@ func TestCompileBPFRequiresLiveHandleOnlyForVLAN(t *testing.T) {
 
 	for _, expr := range []string{"udp port 53", "udp port 33024 or udp port 34984 or udp port 37120"} {
 		liveCalls = 0
-		if _, _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, true); err != nil {
+		if _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, true); err != nil {
 			t.Fatalf("non-VLAN filter %q failed when live handle fails: %v", expr, err)
 		}
 		if liveCalls != 0 {
@@ -481,13 +481,13 @@ func TestCompileBPFRequiresLiveHandleOnlyForVLAN(t *testing.T) {
 
 	for _, expr := range []string{"vlan 10", "udp port 53 and not vlan 10"} {
 		liveCalls = 0
-		if _, _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, true); err == nil {
+		if _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, true); err == nil {
 			t.Fatalf("VLAN filter %q compiled with requireLiveVLAN=true despite simulated open failure", expr)
 		}
 		if liveCalls == 0 {
 			t.Fatalf("VLAN filter %q did not try live handle", expr)
 		}
-		if _, _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, false); err != nil {
+		if _, err := compileBPFForInterface("any0", layers.LinkTypeEthernet, expr, false); err != nil {
 			t.Fatalf("VLAN filter %q failed with requireLiveVLAN=false: %v", expr, err)
 		}
 	}
@@ -513,7 +513,7 @@ func TestBPFLongVLANFilter(t *testing.T) {
 	if err := CheckBPF(rx, expr); err != nil {
 		t.Fatalf("CheckBPF(600 hosts): %v", err)
 	}
-	if _, _, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, longVLANHostExpr(1500), true); err == nil {
+	if _, err := compileBPFForInterface(rx, layers.LinkTypeEthernet, longVLANHostExpr(1500), true); err == nil {
 		t.Fatal("over-limit VLAN filter accepted")
 	}
 
@@ -629,5 +629,63 @@ func TestBPFLongVLANFilter(t *testing.T) {
 				t.Fatalf("600 hosts or VLAN: captured %d frames, want %d", got, want)
 			}
 		})
+	}
+}
+
+// Combined conditions grow when merged. They must still start and replace
+// each other, and keep seeing offloaded tags where memory allows.
+func TestBPFVLANPairsReplace(t *testing.T) {
+	tx, rx := newTestVeth(t)
+	send := rawSender(t, tx)
+	col := &frameCollector{}
+	e, err := Open(Config{Interface: rx, Cores: 2, FanoutID: 28619, BPF: vlanPairs(10, 28) + " and not ether host 00:11:22:33:44:55", Options: Options{Packets: col}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, step := range []struct {
+		expr string
+		vid  uint16 // of the frames to match, 0 when offloaded tags may be missed
+	}{
+		{"udp port 53", 0},
+		{vlanPairs(10, 27), 0},
+		{"udp port 53", 0},
+		{vlanPairs(10, 15), 10},
+		{vlanPairs(20, 15), 20},
+		{vlanPairs(10, 15), 10},
+	} {
+		if err := e.SetBPF(step.expr); err != nil {
+			t.Fatalf("SetBPF(%.40q): %v", step.expr, err)
+		}
+		if step.vid == 0 {
+			continue
+		}
+		col.reset()
+		for _, vid := range []uint16{10, 20} {
+			send(withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), vid))
+			send(withVLANTCI(udpFrame(t, "10.0.0.15", "10.250.0.1", 40001, 1014, []byte("b")), vid))
+			send(withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1001, []byte("c")), vid))
+		}
+		for deadline := time.Now().Add(2 * time.Second); col.count() < 2 && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		got := col.reset()
+		if len(got) != 2 {
+			t.Fatalf("vlan %d: captured %d frames, want 2", step.vid, len(got))
+		}
+		for _, f := range got {
+			if vid, ok := frameVLAN(f); !ok || vid != step.vid {
+				t.Errorf("captured vlan (%d, %v), want %d", vid, ok, step.vid)
+			}
+		}
 	}
 }

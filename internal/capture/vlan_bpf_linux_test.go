@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,15 @@ func runBPF(t *testing.T, prog []unix.SockFilter, pkt []byte, tagged bool, tci u
 	}
 	t.Fatal("ran off the end of the program")
 	return false
+}
+
+func kernelAccepts(f []unix.SockFilter) bool {
+	fd, err := scratchSocket()
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	return attachFilter(fd, f) == nil
 }
 
 // needLive skips tests that need libpcap's live code generation.
@@ -330,18 +340,18 @@ func TestVLANFilterFallsBackToInline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, inlineOnly, err := compileBPFForInterface(dev, link, expr, true)
+	f, err := compileBPFForInterface(dev, link, expr, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !inlineOnly || len(f) != len(want) {
-		t.Fatalf("inlineOnly %v with %d instructions, want the offline program of %d", inlineOnly, len(f), len(want))
+	if !f.inlineOnly || len(f.prog) != len(want) {
+		t.Fatalf("inlineOnly %v with %d instructions, want the offline program of %d", f.inlineOnly, len(f.prog), len(want))
 	}
 	if err := CheckBPF(dev, expr); err != nil {
 		t.Fatal(err)
 	}
-	if f, inlineOnly, err := compileBPFForInterface(dev, link, "vlan 10", true); err != nil || inlineOnly || len(f) == 0 {
-		t.Fatalf("vlan 10: %d instructions, inlineOnly %v, %v", len(f), inlineOnly, err)
+	if f, err := compileBPFForInterface(dev, link, "vlan 10", true); err != nil || f.inlineOnly || len(f.prog) == 0 {
+		t.Fatalf("vlan 10: %d instructions, inlineOnly %v, %v", len(f.prog), f.inlineOnly, err)
 	}
 }
 
@@ -364,5 +374,117 @@ func TestMergeVLANFilterLongestIsQuick(t *testing.T) {
 		t.Fatalf("took %v", d)
 	} else {
 		t.Log(d)
+	}
+}
+
+// vlanPairs is a filter whose merged program is clearly larger than the
+// offline one, unlike that of a long address list.
+func vlanPairs(vid, n int) string {
+	var terms []string
+	for i := 0; i < n; i++ {
+		terms = append(terms, fmt.Sprintf("(src host 10.0.%d.%d and udp dst port %d)", i%7, i+1, 1000+i))
+	}
+	return fmt.Sprintf("vlan %d and (%s)", vid, strings.Join(terms, " or "))
+}
+
+// The kernel counts the old filter's memory until the new one is attached.
+// Merged programs must not make a start or a replacement fail that works with
+// the offline ones, and a failure on a later core restores the earlier ones.
+func TestVLANFilterReplaceWithinSocketMemory(t *testing.T) {
+	dev := needLive(t)
+	const link = layers.LinkTypeEthernet
+	exprs := []string{
+		"", "udp port 53", "vlan 10", longVLANHostExpr(20), longVLANHostExpr(300), longVLANHostExpr(600),
+		longHostExpr(600) + " or (vlan 10 and udp port 53)", vlanPairs(10, 28) + " and not ether host 00:11:22:33:44:55",
+	}
+	for _, n := range []int{5, 10, 15, 17, 18, 20, 24, 27, 28} {
+		exprs = append(exprs, vlanPairs(10, n))
+	}
+	newRing := func() *ring {
+		fd, err := scratchSocket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { unix.Close(fd) })
+		r := &ring{fd: fd, link: link}
+		if err := r.setFilter(dropAll); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	offline, filters := make([]bpfFilter, len(exprs)), make([]bpfFilter, len(exprs))
+	var merged, stepped, inlineOnly, replaced int
+	for i, expr := range exprs {
+		if expr == "" {
+			continue
+		}
+		f, err := compileBPFForInterface(dev, link, expr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case f.inlineOnly:
+			inlineOnly++
+		case f.step != nil:
+			stepped++
+		case usesVLANKeyword(expr):
+			merged++
+		}
+		filters[i] = f
+		ins, err := pcap.CompileBPFFilter(link, bpfSnapLen, expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offline[i].prog = toSockFilters(ins)
+	}
+	for i, from := range filters {
+		base := newRing()
+		if err := base.setFilter(offline[i]); err != nil {
+			continue // did not start before either
+		}
+		if err := newRing().setFilter(from); err != nil {
+			t.Errorf("start with filter %d: %v", i, err)
+			continue
+		}
+		for j, to := range filters {
+			if err := base.setFilter(offline[i]); err != nil {
+				base = newRing()
+				if err := base.setFilter(offline[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			works := base.setFilter(offline[j]) == nil
+			first, second := newRing(), newRing()
+			e := &Engine{rings: []*ring{first, second}}
+			for _, r := range e.rings {
+				if err := r.setFilter(from); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.setFilters(to); err != nil {
+				if works {
+					t.Errorf("replace filter %d with %d: %v", i, j, err)
+				}
+				if !slices.Equal(first.filter.prog, from.prog) {
+					t.Errorf("filter %d is gone after failing to set %d", i, j)
+				}
+				continue
+			}
+			replaced++
+			// Undo on the first ring when the second one fails.
+			first, second = newRing(), &ring{fd: -1, link: link}
+			if err := first.setFilter(from); err != nil {
+				t.Fatal(err)
+			}
+			e.rings = []*ring{first, second}
+			err := e.setFilters(to)
+			if err == nil || strings.Contains(err.Error(), "restore") || !slices.Equal(first.filter.prog, from.prog) {
+				t.Errorf("filter %d not restored after failing to set %d on every core: %v", i, j, err)
+			}
+		}
+	}
+	t.Logf("%d merged, %d merged with a step, %d inline only; %d replacements", merged, stepped, inlineOnly, replaced)
+	if stepped == 0 {
+		t.Error("no filter needed a step")
 	}
 }
