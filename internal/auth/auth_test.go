@@ -462,6 +462,18 @@ func TestCSRFHeaderRequiredForCookies(t *testing.T) {
 	}
 }
 
+func TestCreateUserRejectsDotSegments(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	for _, name := range []string{".", ".."} {
+		body := map[string]string{"name": name, "role": "viewer", "password": "viewer-password"}
+		if w := e.do("POST", "/api/v1/auth/users", admin, body); w.Code != http.StatusBadRequest {
+			t.Errorf("create %q: got %d, want 400", name, w.Code)
+		}
+	}
+	e.addUser(admin, "a.b", RoleViewer)
+}
+
 func TestUserChangesTakeEffect(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
