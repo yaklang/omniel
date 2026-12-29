@@ -448,4 +448,18 @@ func TestFleetFlowProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec("SELECT encapsulation FROM " + db + ".alerts")
+
+	// Both probes recorded the same event.
+	for _, probe := range []string{"east", "west"} {
+		exec("INSERT INTO " + f.database(probe) + ".dns (community_id) VALUES ('shared')")
+		exec("INSERT INTO " + f.database(probe) + ".alerts (community_id) VALUES ('shared')")
+	}
+	logs, err := store.QueryProtocols(ctx, api.ProtocolFilter{CommunityID: "shared", Protocol: "dns"})
+	if err != nil || len(logs.Items) != 2 || logs.Items[0].ID == logs.Items[1].ID {
+		t.Errorf("expected distinct protocol IDs across probes, got %+v, %v", logs.Items, err)
+	}
+	alerts, err := store.QueryAlerts(ctx, api.AlertFilter{CommunityID: "shared"})
+	if err != nil || len(alerts.Items) != 2 || alerts.Items[0].ID == alerts.Items[1].ID {
+		t.Errorf("expected distinct alert IDs across probes, got %+v, %v", alerts.Items, err)
+	}
 }

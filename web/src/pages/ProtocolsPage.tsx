@@ -6,6 +6,7 @@ import { formatTimeNs } from '../format';
 import type { PageResult, ProtocolLog } from '../types';
 
 interface ProtocolsPageProps {
+  manager: boolean;
   onOpenFlow: (cid: string, probe?: string) => void;
 }
 
@@ -13,7 +14,7 @@ const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb', 'ntlm', 'kerberos', '
   'grpc', 'rdp', 'ntp', 'icmp', 'dhcp', 'mdns', 'llmnr', 'nbns', 'dcerpc', 'arp', 'postgresql', 'modbus', 'dnp3', 's7comm',
   'iec104', 'protocol_events'];
 
-export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
+export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ manager, onOpenFlow }) => {
   const [protocol, setProtocol] = useState('');
   const [ip, setIp] = useState('');
   const [q, setQ] = useState('');
@@ -130,6 +131,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
             <thead>
               <tr>
                 <th>时间 (UTC)</th>
+                {manager && <th>探针</th>}
                 <th>协议</th>
                 <th>端点</th>
                 <th>事件摘要</th>
@@ -139,22 +141,24 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
             <tbody>
               {!data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="empty-inline">
+                  <td colSpan={manager ? 6 : 5} className="empty-inline">
                     {loading ? '正在查询协议日志…' : '没有匹配的协议日志'}
                   </td>
                 </tr>
               ) : (
                 data.items.map((pl) => {
-                  const isOpen = expandedId === pl.id;
+                  const rowId = `${pl.probe}/${pl.id}`;
+                  const isOpen = expandedId === rowId;
                   return (
-                    <React.Fragment key={pl.id}>
+                    <React.Fragment key={rowId}>
                       <tr
                         className="clickable"
-                        onClick={() => setExpandedId(isOpen ? null : pl.id)}
+                        onClick={() => setExpandedId(isOpen ? null : rowId)}
                       >
                         <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                           {formatTimeNs(pl.ts_ns).replace(' UTC', '')}
                         </td>
+                        {manager && <td className="mono">{pl.probe}</td>}
                         <td>
                           <span className="badge badge-proto">{pl.protocol}</span>
                         </td>
@@ -187,7 +191,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
                       </tr>
                       {isOpen && (
                         <tr>
-                          <td colSpan={5} style={{ background: 'var(--surface-2)', padding: 12 }}>
+                          <td colSpan={manager ? 6 : 5} style={{ background: 'var(--surface-2)', padding: 12 }}>
                             <ProtocolTree fields={pl.fields} defaultExpandDepth={2} />
                           </td>
                         </tr>

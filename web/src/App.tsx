@@ -213,7 +213,8 @@ export const App: React.FC = () => {
         <main className="main-area">
           {route.page === 'overview' && (
             <OverviewPage
-              manager={health?.backend === 'manager'}
+              manager={manager}
+              windowedDrops={health?.backend === 'mock'}
               onOpenFlow={canQuery ? openFlow : undefined}
               onFilterProtocol={canQuery ? (proto) => navigate({ page: 'flows', protocol: proto }) : undefined}
               onGoAlerts={() => navigate({ page: 'alerts' })}
@@ -241,8 +242,8 @@ export const App: React.FC = () => {
               }
             />
           )}
-          {route.page === 'protocols' && <ProtocolsPage onOpenFlow={openFlow} />}
-          {route.page === 'alerts' && <AlertsPage onOpenFlow={canQuery ? openFlow : undefined} />}
+          {route.page === 'protocols' && <ProtocolsPage manager={manager} onOpenFlow={openFlow} />}
+          {route.page === 'alerts' && <AlertsPage manager={manager} onOpenFlow={canQuery ? openFlow : undefined} />}
           {route.page === 'link' && isAdmin && health && (health.managed_probe ? <div className="empty-inline">请在管理端配置产品对接</div> : <LinkPage />)}
           {route.page === 'users' && <UsersPage />}
           {route.page === 'audit' && <AuditPage />}

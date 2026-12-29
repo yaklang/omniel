@@ -220,7 +220,7 @@ func (s *ClickHouseStore) QueryProtocols(ctx context.Context, f ProtocolFilter) 
 	params["limit"] = strconv.Itoa(pageSize)
 	params["offset"] = strconv.Itoa(pageOffset(page, pageSize))
 	var raw []chProtocolRow
-	err = s.queryRows(ctx, `SELECT hex(cityHash64(protocol, ts, community_id, fields)) AS id, protocol,
+	err = s.queryRows(ctx, `SELECT hex(cityHash64(protocol, ts, community_id, fields`+s.probeColumn()+`)) AS id, protocol,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, transport,
 	toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, fields`+s.probeColumn()+`
 FROM (`+union+`)
@@ -308,7 +308,7 @@ func (s *ClickHouseStore) QueryAlerts(ctx context.Context, f AlertFilter) (Alert
 	if f.StartNs > 0 && f.StartNs == f.EndNs {
 		order += ", id, src_addr, dst_addr, transport"
 	}
-	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail)) AS id,
+	err = s.queryRows(ctx, `SELECT hex(cityHash64(ts, community_id, source, type, signature_id, signature, src_port, dst_port, detail`+s.probeColumn()+`)) AS id,
 	toUnixTimestamp64Nano(ts) AS ts_ns, community_id, source, type, signature_id, signature, category, severity,
 	transport, toString(src_ip) AS src_addr, src_port, toString(dst_ip) AS dst_addr, dst_port, app_proto, action, detail,
 	JSONExtractString(`+alertJSON+`, 'forwarded_for') AS xff, JSONExtractString(`+alertJSON+`, 'encapsulation') AS encap`+s.probeColumn()+`

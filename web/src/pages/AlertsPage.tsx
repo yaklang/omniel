@@ -5,13 +5,14 @@ import { formatTimeNs, severityLabel } from '../format';
 import type { AlertPageResult, Severity } from '../types';
 
 interface AlertsPageProps {
+  manager: boolean;
   onOpenFlow?: (cid: string, probe?: string) => void; // absent when the user may not query flows
 }
 
 const SEVERITIES: Severity[] = ['high', 'medium', 'low'];
 const SOURCE_LABEL: Record<string, string> = { suricata: 'Suricata', rule: '内置规则', intel: '威胁情报' };
 
-export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
+export const AlertsPage: React.FC<AlertsPageProps> = ({ manager, onOpenFlow }) => {
   const [severity, setSeverity] = useState('');
   const [source, setSource] = useState('');
   const [ip, setIp] = useState('');
@@ -147,6 +148,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
             <thead>
               <tr>
                 <th>时间 (UTC)</th>
+                {manager && <th>探针</th>}
                 <th>等级</th>
                 <th>告警</th>
                 <th>分类</th>
@@ -158,20 +160,21 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
             <tbody>
               {!data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={onOpenFlow ? 7 : 6} className="empty-inline">
+                  <td colSpan={6 + (manager ? 1 : 0) + (onOpenFlow ? 1 : 0)} className="empty-inline">
                     {loading ? '加载中' : '没有符合条件的告警'}
                   </td>
                 </tr>
               ) : (
                 data.items.map((al) => (
                   <tr
-                    key={al.id}
+                    key={`${al.probe}/${al.id}`}
                     className={onOpenFlow ? 'clickable' : ''}
                     onClick={() => onOpenFlow?.(al.community_id, al.probe)}
                   >
                     <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(al.ts_ns).replace(' UTC', '')}
                     </td>
+                    {manager && <td className="mono">{al.probe}</td>}
                     <td>
                       <span className={`badge badge-${al.severity}`}>
                         {severityLabel(al.severity)}
