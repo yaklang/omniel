@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -275,6 +276,132 @@ func TestRestartWithRejectedManagedConfig(t *testing.T) {
 	// Without the manager the outcome is the same.
 	srv.Close()
 	start("tcp", 365, false)
+}
+
+// setInterfaces makes checkInterface see only the given interfaces, by name
+// and whether they are up. The map may change during the test.
+func setInterfaces(t *testing.T, up map[string]bool) {
+	t.Helper()
+	orig := interfaceByName
+	t.Cleanup(func() { interfaceByName = orig })
+	interfaceByName = func(name string) (*net.Interface, error) {
+		isUp, ok := up[name]
+		if !ok {
+			return nil, errors.New("no such network interface")
+		}
+		iface := &net.Interface{Name: name}
+		if isUp {
+			iface.Flags = net.FlagUp
+		}
+		return iface, nil
+	}
+}
+
+// A running probe rejects a managed config that changes capture.interface
+// to one it cannot capture on, before any hot key applies.
+func TestApplyChecksChangedInterface(t *testing.T) {
+	up := map[string]bool{"eth2": true, "down0": false}
+	setInterfaces(t, up)
+	base := defaultConfig()
+	base.Capture.Interface = "eth1" // missing: only a change is checked
+	rules := &ruleSwitch{}
+	rules.on.Store(true)
+	m := &managed{base: base, run: base, n: &node{rules: rules}}
+	for name, want := range map[string]string{"missing0": "no such network interface", "down0": "is down"} {
+		_, err := m.Apply(agent.ManagedConfig{Version: 2, YAML: "detect: {rules: false}\ncapture: {interface: " + name + "}"})
+		if err == nil || !strings.Contains(err.Error(), want) || !rules.on.Load() || !m.run.Detect.Rules {
+			t.Errorf("%s: rules on %v, err %v", name, rules.on.Load(), err)
+		}
+	}
+	if pending, err := m.Apply(agent.ManagedConfig{Version: 3, YAML: "capture: {interface: eth2}"}); err != nil || strings.Join(pending, ",") != "capture.interface" {
+		t.Errorf("usable interface: pending %v, err %v", pending, err)
+	}
+	if pending, err := m.Apply(agent.ManagedConfig{Version: 4, YAML: "detect: {rules: false}"}); err != nil || len(pending) != 0 || rules.on.Load() {
+		t.Errorf("unchanged interface: pending %v, rules on %v, err %v", pending, rules.on.Load(), err)
+	}
+
+	// With eth2 accepted and pending a restart, going back to the interface
+	// still in use is a change too.
+	ag, err := agent.New(agent.Config{URL: "https://127.0.0.1:1", Name: "p1", Token: "0123456789abcdef-token",
+		CASHA256: strings.Repeat("0", 64), StateDir: t.TempDir(), Heartbeat: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.agent = ag
+	ag.Applied(agent.ManagedConfig{Version: 5, YAML: "capture: {interface: eth2}"}, []string{"capture.interface"}, nil)
+	if _, err := m.Apply(agent.ManagedConfig{Version: 6}); err == nil || !strings.Contains(err.Error(), "eth1") {
+		t.Errorf("back to a missing interface: err %v", err)
+	}
+	up["eth1"] = true
+	if _, err := m.Apply(agent.ManagedConfig{Version: 6}); err != nil {
+		t.Errorf("back to a usable interface: %v", err)
+	}
+}
+
+// A starting probe does not accept a managed config that changes
+// capture.interface to one it cannot capture on.
+func TestRestartChecksChangedInterface(t *testing.T) {
+	up := map[string]bool{"eth2": true, "down0": false}
+	setInterfaces(t, up)
+	const token = "0123456789abcdef-token"
+	m, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := m.AgentTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(m.AgentHandler())
+	srv.TLS = tc
+	srv.StartTLS()
+	defer srv.Close()
+	admin := http.NewServeMux()
+	m.RegisterAdmin(admin)
+	base := defaultConfig()
+	base.Capture.Interface = "eth1" // missing: only a change is checked
+	base.Manager = agent.Config{URL: srv.URL, Name: "p1", Token: token, CASHA256: m.CAFingerprint(),
+		StateDir: t.TempDir(), Heartbeat: 20 * time.Millisecond}
+	start := func(doc, iface, bpf, accepted string, keepTTL bool) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"yaml": doc})
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/fleet/config/global", strings.NewReader(string(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatal(rec.Body)
+		}
+		for range 2 { // the outcome of a restart is the same
+			mgr, cfg, err := joinManager(context.Background(), base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Capture.Interface != iface || cfg.Capture.BPF != bpf || cfg.ClickHouse.KeepTTL != keepTTL ||
+				cfg.ClickHouse.Database != "omniel_probe_p1" {
+				t.Fatalf("%q: started with interface %q, bpf %q, keep TTL %v, database %q", doc, cfg.Capture.Interface,
+					cfg.Capture.BPF, cfg.ClickHouse.KeepTTL, cfg.ClickHouse.Database)
+			}
+			if last := mgr.agent.LastApplied(); !strings.Contains(last.YAML, accepted) || accepted == "" && last.Version != 0 {
+				t.Fatalf("%q: last accepted config %+v", doc, last)
+			}
+		}
+	}
+
+	// Nothing accepted before: start with the local config.
+	start("capture: {interface: missing0, bpf: udp}", "eth1", "", "", true)
+	start("capture: {interface: down0, bpf: udp}", "eth1", "", "", true)
+	// The local interface is not checked, a usable new one is accepted.
+	start("capture: {bpf: tcp}", "eth1", "tcp", "bpf: tcp", false)
+	start("capture: {interface: eth2, bpf: tcp}", "eth2", "tcp", "interface: eth2", false)
+	// Later ones fall back to the last accepted config, also when the
+	// managed interface is removed and the local one is missing.
+	start("capture: {interface: missing0, bpf: udp}", "eth2", "tcp", "interface: eth2", false)
+	start("capture: {interface: down0, bpf: udp}", "eth2", "tcp", "interface: eth2", false)
+	start("capture: {bpf: udp}", "eth2", "tcp", "interface: eth2", false)
+	// An accepted interface that went down does not block other changes, and
+	// is not replaced by the local one when another config is rejected.
+	up["eth2"] = false
+	start("capture: {interface: eth2, bpf: icmp}", "eth2", "icmp", "bpf: icmp", false)
+	start("capture: {interface: missing0}", "eth2", "icmp", "bpf: icmp", false)
 }
 
 // A probe that kept the retention of existing tables sets it on the next

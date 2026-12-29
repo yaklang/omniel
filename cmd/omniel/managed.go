@@ -90,6 +90,9 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		return m, cfg, nil
 	}
 	eff, err := overlay(cfg, mc)
+	if err == nil && eff.Capture.Interface != acceptedInterface(ag, cfg) {
+		err = checkInterface(eff.Capture.Interface)
+	}
 	version := mc.Version
 	if err != nil {
 		eff, version = fallbackConfig(ag, cfg, mc)
@@ -164,6 +167,20 @@ func overlay(base Config, mc agent.ManagedConfig) (Config, error) {
 	return c, nil
 }
 
+// acceptedInterface returns the capture interface of the last managed config
+// the probe accepted, or else of its local config. A new managed config that
+// keeps it is not checked, so unrelated changes apply while it is down.
+func acceptedInterface(ag *agent.Agent, base Config) string {
+	if ag != nil {
+		if last := ag.LastApplied(); last.Version != 0 {
+			if c, err := overlay(base, last); err == nil {
+				return c.Capture.Interface
+			}
+		}
+	}
+	return base.Capture.Interface
+}
+
 // changedKeys lists the YAML keys whose values differ between a and b.
 func changedKeys(a, b reflect.Value, prefix string, out *[]string) {
 	t := a.Type()
@@ -195,6 +212,11 @@ func (m *managed) Apply(mc agent.ManagedConfig) ([]string, error) {
 	next, err := overlay(m.base, mc)
 	if err != nil {
 		return nil, err
+	}
+	if name := next.Capture.Interface; name != m.run.Capture.Interface || name != acceptedInterface(m.agent, m.base) {
+		if err := checkInterface(name); err != nil {
+			return nil, err
+		}
 	}
 	for _, k := range diff(m.run, next) {
 		if apply := hotKeys[k]; apply != nil {

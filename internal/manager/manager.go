@@ -121,7 +121,7 @@ func (m *Manager) AgentTLS() (*tls.Config, error) {
 func (m *Manager) AgentHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+agent.PathEnroll, m.handleEnroll)
-	mux.HandleFunc("POST "+agent.PathRenew, m.probeOnly(m.handleRenew))
+	mux.HandleFunc("POST "+agent.PathRenew, m.handleRenew)
 	mux.HandleFunc("POST "+agent.PathHeartbeat, m.probeOnly(m.handleHeartbeat))
 	mux.HandleFunc("GET "+agent.PathIndicators, m.probeOnly(func(w http.ResponseWriter, _ *http.Request, _ string) {
 		m.mu.Lock()
@@ -136,22 +136,22 @@ func (m *Manager) AgentHandler() http.Handler {
 	return mux
 }
 
-// probeOnly admits requests whose verified client certificate is the
-// current one of an enrolled probe, or the one it replaced until the probe
-// first uses the current one.
-func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
-			writeError(w, http.StatusUnauthorized, "client certificate required")
-			return
-		}
-		c := r.TLS.VerifiedChains[0][0]
-		name, serial := c.Subject.CommonName, serialString(c)
-		m.mu.Lock()
-		p := m.st.Probes[name]
-		ok := p.accepts(serial)
-		renewed := ok && len(p.Serials) > 1 && p.Serials[0] == serial
-		if renewed || ok && p.EnrollKey != "" {
+// authProbe verifies the probe's client certificate, retires a replaced
+// certificate once the probe presents the new one, and returns the probe name,
+// presented certificate serial, and active serial observed in the same lock.
+func (m *Manager) authProbe(w http.ResponseWriter, r *http.Request) (name, serial, active string, ok bool) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+		writeError(w, http.StatusUnauthorized, "client certificate required")
+		return "", "", "", false
+	}
+	c := r.TLS.VerifiedChains[0][0]
+	name, serial = c.Subject.CommonName, serialString(c)
+	m.mu.Lock()
+	p := m.st.Probes[name]
+	ok = p.accepts(serial)
+	if ok {
+		renewed := len(p.Serials) > 1 && p.Serials[0] == serial
+		if renewed || p.EnrollKey != "" {
 			prev := *p
 			if renewed {
 				// The probe holds its renewed certificate: retire the old one.
@@ -163,12 +163,26 @@ func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) 
 				m.mu.Unlock()
 				slog.Error("saving state", "err", err)
 				writeError(w, http.StatusInternalServerError, err.Error())
-				return
+				return "", "", "", false
 			}
 		}
-		m.mu.Unlock()
+		active = p.Serials[0]
+	}
+	m.mu.Unlock()
+	if !ok {
+		writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
+		return "", "", "", false
+	}
+	return name, serial, active, true
+}
+
+// probeOnly admits requests whose verified client certificate is the
+// current one of an enrolled probe, or the one it replaced until the probe
+// first uses the current one.
+func (m *Manager) probeOnly(h func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name, _, _, ok := m.authProbe(w, r)
 		if !ok {
-			writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
 			return
 		}
 		h(w, r, name)
@@ -228,9 +242,20 @@ func (m *Manager) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, agent.CertResponse{Cert: cert.Raw})
 }
 
-func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request, name string) {
+func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request) {
+	name, serial, before, ok := m.authProbe(w, r)
+	if !ok {
+		return
+	}
+	m.renewAuthenticated(w, r, name, serial, before)
+}
+
+func (m *Manager) renewAuthenticated(w http.ResponseWriter, r *http.Request, name, serial, before string) {
 	var req agent.RenewRequest
 	if !readJSON(w, r, &req) {
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	cert, err := m.ca.signProbe(req.CSR, name)
@@ -240,9 +265,16 @@ func (m *Manager) handleRenew(w http.ResponseWriter, r *http.Request, name strin
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, serial := m.st.Probes[name], serialString(r.TLS.VerifiedChains[0][0])
+	if r.Context().Err() != nil {
+		return
+	}
+	p := m.st.Probes[name]
 	if !p.accepts(serial) { // deleted or replaced while the request was in flight
 		writeError(w, http.StatusForbidden, "certificate revoked or probe deleted on the manager")
+		return
+	}
+	if p.Serials[0] != before { // a concurrent renewal already updated the active serial
+		writeError(w, http.StatusConflict, "certificate renewal superseded by a concurrent request")
 		return
 	}
 	prev := *p
@@ -292,7 +324,7 @@ func (m *Manager) handleConfig(w http.ResponseWriter, _ *http.Request, name stri
 func (m *Manager) liveLocked(name string) *liveProbe {
 	lp := m.live[name]
 	if lp == nil {
-		lp = &liveProbe{queue: make(chan *task, 8)}
+		lp = &liveProbe{queue: make(chan *task, maxProbeTasks)}
 		m.live[name] = lp
 	}
 	return lp

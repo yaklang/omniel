@@ -403,8 +403,10 @@ func (n *node) close() error {
 	return errors.Join(errs...)
 }
 
+var interfaceByName = net.InterfaceByName
+
 func checkInterface(name string) error {
-	iface, err := net.InterfaceByName(name)
+	iface, err := interfaceByName(name)
 	if err != nil {
 		return fmt.Errorf("capture.interface %q: %w", name, err)
 	}
