@@ -213,7 +213,8 @@ export const App: React.FC = () => {
         <main className="main-area">
           {route.page === 'overview' && (
             <OverviewPage
-              manager={health?.backend === 'manager'}
+              manager={manager}
+              windowedDrops={health?.backend === 'mock'}
               onOpenFlow={canQuery ? openFlow : undefined}
               onFilterProtocol={canQuery ? (proto) => navigate({ page: 'flows', protocol: proto }) : undefined}
               onGoAlerts={() => navigate({ page: 'alerts' })}

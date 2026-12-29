@@ -223,6 +223,35 @@ for (const [component, action] of [
   });
 }
 
+for (const manager of [false, true]) {
+  test(`OverviewPage: ${manager ? 'fleet' : 'sensor'} drops are independent of the window`, async () => {
+    await act(async () => root.render(createElement(OverviewPage, { manager })));
+    for (const range of ['1h', '24h']) {
+      if (range === '24h') await click(range);
+      const data = overview(1);
+      data.metrics.dropped_packets = 123;
+      await requests.at(-1).reply({ ...data, window: range });
+      const card = [...document.querySelectorAll('.kpi-card')].find((el) => el.textContent.includes('123 pkts'));
+      assert.equal(card.querySelector('.kpi-label').textContent, manager ? '在线探针自启动累计丢包' : '自启动累计丢包');
+      assert.match(card.textContent, /最近采样丢包率/);
+      const chart = document.querySelector('.chart-box');
+      await act(async () => chart.querySelector('rect').dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })));
+      assert.doesNotMatch(chart.closest('section').textContent, /丢包/);
+    }
+  });
+}
+
+test('OverviewPage: windowed drop data retains its bucket readout', async () => {
+  await act(async () => root.render(createElement(OverviewPage, { manager: false, windowedDrops: true })));
+  const data = overview(1);
+  data.metrics.dropped_packets = data.timeline[0].dropped_packets = 4;
+  await requests[0].reply(data);
+  assert.match(document.querySelector('.kpi-grid').textContent, /丢包统计 \(1h\)/);
+  const hit = document.querySelector('.chart-svg rect[fill="transparent"]');
+  await act(async () => hit.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })));
+  assert.match(document.querySelector('.chart-readout').textContent, /丢包 4/);
+});
+
 test('OverviewPage: a hovered bucket missing from the next window is no longer marked', async () => {
   await render(OverviewPage);
   await requests[0].reply(overview(3));

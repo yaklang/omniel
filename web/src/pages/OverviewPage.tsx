@@ -14,6 +14,7 @@ import type { Overview } from '../types';
 
 interface OverviewPageProps {
   manager: boolean;
+  windowedDrops: boolean;
   // Absent when the user may not query flows.
   onOpenFlow?: (cid: string, probe?: string) => void;
   onFilterProtocol?: (proto: string) => void;
@@ -24,6 +25,7 @@ const WINDOWS = ['15m', '1h', '6h', '24h'] as const;
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   manager,
+  windowedDrops,
   onOpenFlow,
   onFilterProtocol,
   onGoAlerts,
@@ -114,7 +116,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             </div>
 
             <div className="kpi-card">
-              <div className="kpi-label">丢包统计 ({windowKey})</div>
+              <div className="kpi-label">
+                {windowedDrops ? `丢包统计 (${windowKey})` : manager ? '在线探针自启动累计丢包' : '自启动累计丢包'}
+              </div>
               <div
                 className={`kpi-value mono ${
                   data.metrics.drop_rate > 0.001 ? 'text-danger' : 'text-warn'
@@ -123,7 +127,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                 {formatNumber(data.metrics.dropped_packets)} pkts
               </div>
               <div className="kpi-sub mono">
-                <span>丢包率 {(data.metrics.drop_rate * 100).toFixed(5)}%</span>
+                <span>{windowedDrops ? '丢包率' : '最近采样丢包率'} {(data.metrics.drop_rate * 100).toFixed(5)}%</span>
               </div>
             </div>
 
@@ -147,11 +151,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           <div className="grid-main">
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">吞吐速率与丢包趋势</h2>
+                <h2 className="panel-title">{windowedDrops ? '吞吐速率与丢包趋势' : '吞吐速率趋势'}</h2>
                 <span className="mono text-3">{data.timeline.length} 个采样桶</span>
               </div>
               <div className="panel-body">
-                <TrafficChart points={data.timeline} />
+                <TrafficChart points={data.timeline} showDrops={windowedDrops} />
               </div>
             </section>
 
