@@ -6,7 +6,7 @@ import { formatTimeNs } from '../format';
 import type { PageResult, ProtocolLog } from '../types';
 
 interface ProtocolsPageProps {
-  onOpenFlow: (cid: string) => void;
+  onOpenFlow: (cid: string, probe?: string) => void;
 }
 
 const PROTOCOLS = ['', 'tls', 'http', 'dns', 'ssh', 'smb', 'ntlm', 'kerberos', 'ldap', 'mysql', 'redis', 'quic',
@@ -169,7 +169,7 @@ export const ProtocolsPage: React.FC<ProtocolsPageProps> = ({ onOpenFlow }) => {
                               className="btn-ghost-xs"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onOpenFlow(pl.community_id);
+                                onOpenFlow(pl.community_id, pl.probe);
                               }}
                             >
                               所属会话

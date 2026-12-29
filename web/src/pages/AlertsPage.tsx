@@ -5,7 +5,7 @@ import { formatTimeNs, severityLabel } from '../format';
 import type { AlertPageResult, Severity } from '../types';
 
 interface AlertsPageProps {
-  onOpenFlow?: (cid: string) => void; // absent when the user may not query flows
+  onOpenFlow?: (cid: string, probe?: string) => void; // absent when the user may not query flows
 }
 
 const SEVERITIES: Severity[] = ['high', 'medium', 'low'];
@@ -167,7 +167,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                   <tr
                     key={al.id}
                     className={onOpenFlow ? 'clickable' : ''}
-                    onClick={() => onOpenFlow?.(al.community_id)}
+                    onClick={() => onOpenFlow?.(al.community_id, al.probe)}
                   >
                     <td className="mono text-2" style={{ whiteSpace: 'nowrap' }}>
                       {formatTimeNs(al.ts_ns).replace(' UTC', '')}
@@ -208,7 +208,7 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ onOpenFlow }) => {
                             className="btn-ghost-xs"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onOpenFlow(al.community_id);
+                              onOpenFlow(al.community_id, al.probe);
                             }}
                           >
                             关联会话

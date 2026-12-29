@@ -229,7 +229,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                         <tr
                           key={al.id}
                           className={onOpenFlow ? 'clickable' : ''}
-                          onClick={() => onOpenFlow?.(al.community_id)}
+                          onClick={() => onOpenFlow?.(al.community_id, al.probe)}
                         >
                           <td>
                             <span className={`badge badge-${al.severity}`}>

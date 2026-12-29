@@ -162,6 +162,27 @@ const overview = (buckets) => ({
   },
 });
 
+for (const [component, action] of [
+  [ProtocolsPage, 'button'],
+  [AlertsPage, 'button'],
+  [AlertsPage, 'row'],
+  [OverviewPage, 'row'],
+]) {
+  test(`${component.name}: opening a flow via ${action} keeps the row's probe`, async () => {
+    const opened = [];
+    const onOpenFlow = (...args) => opened.push(args);
+    const row = { id: 'a', ts_ns: 1, community_id: '1:x', probe: 'east', severity: 'low', type: 'alert', protocol: 'dns' };
+    await act(async () => root.render(createElement(component, { manager: true, onOpenFlow })));
+    await requests[0].reply(component === OverviewPage
+      ? { ...overview(1), recent_alerts: [row] }
+      : { ...result(1), items: [row] });
+
+    if (action === 'row') await act(async () => document.querySelector('tr.clickable').click());
+    else await click(component === ProtocolsPage ? '所属会话' : '关联会话');
+    assert.deepEqual(opened, [['1:x', 'east']]);
+  });
+}
+
 test('OverviewPage: a hovered bucket missing from the next window is no longer marked', async () => {
   await render(OverviewPage);
   await requests[0].reply(overview(3));
