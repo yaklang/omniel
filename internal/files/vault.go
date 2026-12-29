@@ -97,23 +97,64 @@ func (v *Vault) add(hash string, size int64) {
 const maxRollbackBytes = 64 << 20
 
 type evictedFile struct {
-	hash    string
-	size    int64
-	modTime time.Time
-	content []byte
+	hash      string
+	size      int64
+	mode      fs.FileMode
+	modTime   time.Time
+	content   []byte
+	afterHash string // last kept hash preceding this file in v.order, or ""
+}
+
+func diskBytes(fi fs.FileInfo, fallback int64) int64 {
+	sz := fallback
+	if fi != nil {
+		if fi.Size() > sz {
+			sz = fi.Size()
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+			if blocks := st.Blocks * 512; blocks > sz {
+				sz = blocks
+			}
+		}
+	}
+	return max(sz, 1)
 }
 
 // evictBytes deletes the oldest files until at least need bytes are freed or
 // every stored file has been tried. Files it cannot delete stay stored. It runs
 // under mu, or before the vault is shared.
 func (v *Vault) evictBytes(need int64) (removed int, failed error) {
-	removed, _, failed = v.evictBytesBackup(need, 0)
+	if need <= 0 {
+		return 0, nil
+	}
+	kept := v.order[:0]
+	var freed int64
+	tried := 0
+	for ; freed < need && tried < len(v.order); tried++ {
+		hash := v.order[tried]
+		err := os.Remove(v.path(hash))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			kept, failed = append(kept, hash), err
+			continue
+		}
+		sz := v.sizes[hash]
+		v.used -= sz
+		freed += sz
+		removed++
+		delete(v.sizes, hash)
+	}
+	// Move the kept files up to the untried ones, without copying those.
+	tried -= len(kept)
+	copy(v.order[tried:], kept)
+	v.order = v.order[tried:]
 	return removed, failed
 }
 
-// evictBytesBackup works like evictBytes and keeps up to backupBudget bytes of
-// evicted file contents in memory so they can be restored if a commit fails.
-func (v *Vault) evictBytesBackup(need int64, backupBudget int64) (removed int, backed []evictedFile, failed error) {
+// evictForSpace deletes the oldest files until at least need bytes of disk
+// space are freed, every stored file has been tried, or the next file cannot
+// be backed up within backupBudget. Files that cannot be backed up or deleted
+// stay on disk and in the index. It runs under mu.
+func (v *Vault) evictForSpace(need int64, backupBudget int64) (removed int, backed []evictedFile, failed error) {
 	if need <= 0 {
 		return 0, nil, nil
 	}
@@ -124,28 +165,59 @@ func (v *Vault) evictBytesBackup(need int64, backupBudget int64) (removed int, b
 		hash := v.order[tried]
 		p := v.path(hash)
 		sz := v.sizes[hash]
-		var rec evictedFile
-		var haveBackup bool
-		if backupBudget > 0 && backedBytes+sz <= backupBudget {
-			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
-				if data, err := os.ReadFile(p); err == nil {
-					rec = evictedFile{hash: hash, size: sz, modTime: fi.ModTime(), content: data}
-					haveBackup = true
-				}
-			}
+		fi, err := os.Stat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			v.used -= sz
+			delete(v.sizes, hash)
+			continue
 		}
-		err := os.Remove(p)
+		if err != nil {
+			failed = err
+			break
+		}
+		if !fi.Mode().IsRegular() {
+			failed = &os.PathError{Op: "read", Path: p, Err: syscall.EINVAL}
+			break
+		}
+		if backedBytes+max(sz, fi.Size()) > backupBudget {
+			break
+		}
+		data, err := os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			v.used -= sz
+			delete(v.sizes, hash)
+			continue
+		}
+		if err != nil {
+			failed = err
+			break
+		}
+		if backedBytes+int64(len(data)) > backupBudget {
+			break
+		}
+		err = os.Remove(p)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			kept, failed = append(kept, hash), err
 			continue
 		}
-		if err == nil && haveBackup {
-			backed = append(backed, rec)
-			backedBytes += sz
+		if err == nil {
+			var afterHash string
+			if len(kept) > 0 {
+				afterHash = kept[len(kept)-1]
+			}
+			backed = append(backed, evictedFile{
+				hash:      hash,
+				size:      sz,
+				mode:      fi.Mode().Perm(),
+				modTime:   fi.ModTime(),
+				content:   data,
+				afterHash: afterHash,
+			})
+			backedBytes += int64(len(data))
+			freed += diskBytes(fi, sz)
+			removed++
 		}
 		v.used -= sz
-		freed += sz
-		removed++
 		delete(v.sizes, hash)
 	}
 	// Move the kept files up to the untried ones, without copying those.
@@ -156,19 +228,26 @@ func (v *Vault) evictBytesBackup(need int64, backupBudget int64) (removed int, b
 }
 
 // restoreEvicted writes backed-up files back to disk and restores them to the
-// front of the vault index. It runs under mu.
-func (v *Vault) restoreEvicted(evicted []evictedFile) {
+// vault index in their original order. It runs under mu.
+func (v *Vault) restoreEvicted(evicted []evictedFile) error {
 	if len(evicted) == 0 {
-		return
+		return nil
 	}
-	restored := make([]string, 0, len(evicted))
+	var errs []error
+	restored := make([]evictedFile, 0, len(evicted))
 	for _, e := range evicted {
 		if err := os.MkdirAll(v.subdir(e.hash), 0o700); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		p := v.path(e.hash)
-		if err := os.WriteFile(p, e.content, 0o600); err != nil {
+		perm := e.mode
+		if perm == 0 {
+			perm = 0o600
+		}
+		if err := os.WriteFile(p, e.content, perm); err != nil {
 			os.Remove(p)
+			errs = append(errs, err)
 			continue
 		}
 		if !e.modTime.IsZero() {
@@ -176,11 +255,36 @@ func (v *Vault) restoreEvicted(evicted []evictedFile) {
 		}
 		v.sizes[e.hash] = e.size
 		v.used += e.size
-		restored = append(restored, e.hash)
+		restored = append(restored, e)
 	}
 	if len(restored) > 0 {
-		v.order = append(restored, v.order...)
+		allFront := true
+		for _, e := range restored {
+			if e.afterHash != "" {
+				allFront = false
+				break
+			}
+		}
+		if allFront {
+			front := make([]string, len(restored))
+			for i, e := range restored {
+				front[i] = e.hash
+			}
+			v.order = append(front, v.order...)
+		} else {
+			for i := len(restored) - 1; i >= 0; i-- {
+				e := restored[i]
+				idx := 0
+				if e.afterHash != "" {
+					if pos := slices.Index(v.order, e.afterHash); pos >= 0 {
+						idx = pos + 1
+					}
+				}
+				v.order = slices.Insert(v.order, idx, e.hash)
+			}
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // checkTarget verifies that the target path and its shard directory can hold
@@ -227,24 +331,37 @@ func (v *Vault) writeTemp(hash string, content []byte) (string, error) {
 	if v.writeTempFn != nil {
 		return v.writeTempFn(hash, content)
 	}
+	name, _, err := v.writeTempFile(hash, content)
+	return name, err
+}
+
+func (v *Vault) writeTempProgress(hash string, content []byte) (string, int64, error) {
+	if v.writeTempFn != nil {
+		name, err := v.writeTempFn(hash, content)
+		return name, 0, err
+	}
+	return v.writeTempFile(hash, content)
+}
+
+func (v *Vault) writeTempFile(hash string, content []byte) (string, int64, error) {
 	sub := v.subdir(hash)
 	if err := os.MkdirAll(sub, 0o700); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	tmp, err := os.CreateTemp(sub, ".tmp-*")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	name := tmp.Name()
-	_, err = tmp.Write(content)
+	n, err := tmp.Write(content)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(name)
-		return "", err
+		return "", int64(n), err
 	}
-	return name, nil
+	return name, int64(n), nil
 }
 
 func isNoSpace(err error) bool {
@@ -269,40 +386,44 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	}
 	var evicted []evictedFile
 	var backedBytes int64
-	tmpPath, err := v.writeTemp(hash, content)
+	var evictErr error
+	tmpPath, written, err := v.writeTempProgress(hash, content)
 	for isNoSpace(err) {
+		need := int64(1)
+		if written > 0 && written < size {
+			need = size - written
+		}
 		v.mu.Lock()
-		need := max(v.used+size-v.maxBytes, max(size, 1))
-		removed, backed, _ := v.evictBytesBackup(need, max(maxRollbackBytes-backedBytes, 0))
+		removed, backed, failed := v.evictForSpace(need, max(maxRollbackBytes-backedBytes, 0))
 		v.mu.Unlock()
 		for _, e := range backed {
-			backedBytes += e.size
+			backedBytes += int64(len(e.content))
 		}
 		evicted = append(evicted, backed...)
 		if removed == 0 {
+			evictErr = failed
 			break
 		}
-		tmpPath, err = v.writeTemp(hash, content)
+		tmpPath, written, err = v.writeTempProgress(hash, content)
 	}
 	if err != nil {
-		if !isNoSpace(err) && len(evicted) > 0 {
+		var restoreErr error
+		if len(evicted) > 0 {
 			v.mu.Lock()
-			v.restoreEvicted(evicted)
+			restoreErr = v.restoreEvicted(evicted)
 			v.mu.Unlock()
 		}
-		return false, err
+		return false, errors.Join(err, evictErr, restoreErr)
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := os.Rename(tmpPath, v.path(hash)); err != nil {
 		os.Remove(tmpPath)
-		v.restoreEvicted(evicted)
-		return false, err
+		return false, errors.Join(err, v.restoreEvicted(evicted))
 	}
 	if err := v.evict(size); err != nil {
 		os.Remove(v.path(hash))
-		v.restoreEvicted(evicted)
-		return false, err
+		return false, errors.Join(err, v.restoreEvicted(evicted))
 	}
 	v.add(hash, size)
 	return true, nil

@@ -785,8 +785,208 @@ func TestVaultPutEvictsOnNoSpace(t *testing.T) {
 		if attempts != 2 {
 			t.Fatalf("attempts = %d, want 2", attempts)
 		}
-		if n, used := v.Usage(); n != 0 || used != 0 {
-			t.Fatalf("state: %d files, %d bytes", n, used)
+		if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(shaA) || v.Has(shaB) {
+			t.Fatalf("state: %d files, %d bytes, hasA=%v hasB=%v", n, used, v.Has(shaA), v.Has(shaB))
+		}
+		if got, err := os.ReadFile(v.path(shaA)); err != nil || !bytes.Equal(got, a) {
+			t.Fatalf("existing file not restored after ENOSPC: err=%v len=%d", err, len(got))
+		}
+	})
+
+	t.Run("evicts only needed space and restores all on final no-space", func(t *testing.T) {
+		dir := t.TempDir()
+		v, err := OpenVault(dir, 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := bytes.Repeat([]byte("a"), 8<<10)
+		b := bytes.Repeat([]byte("b"), 8<<10)
+		c := bytes.Repeat([]byte("c"), 16<<10)
+		d := bytes.Repeat([]byte("d"), 32<<10)
+		_, shaA := hashes(a)
+		_, shaB := hashes(b)
+		_, shaC := hashes(c)
+		_, shaD := hashes(d)
+		if _, err := v.Put(shaA, a); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Put(shaB, b); err != nil {
+			t.Fatal(err)
+		}
+
+		// Disk budget for vault is 24 KiB (16 KiB used + 8 KiB free).
+		diskCap := int64(24 << 10)
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			_, used := v.Usage()
+			if used+int64(len(content)) > diskCap {
+				return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+			}
+			p, _, err := v.writeTempFile(hash, content)
+			return p, err
+		}
+
+		// Writing 32 KiB cannot fit even if all 16 KiB are evicted: must fail
+		// and restore both a and b.
+		if ok, err := v.Put(shaD, d); !errors.Is(err, syscall.ENOSPC) || ok {
+			t.Fatalf("Put 32KiB: ok=%v err=%v, want ENOSPC", ok, err)
+		}
+		if n, used := v.Usage(); n != 2 || used != 16<<10 || !v.Has(shaA) || !v.Has(shaB) {
+			t.Fatalf("after failed 32KiB put: %d files, %d bytes", n, used)
+		}
+		reopened, err := OpenVault(dir, 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, used := reopened.Usage(); n != 2 || used != 16<<10 || !reopened.Has(shaA) || !reopened.Has(shaB) {
+			t.Fatalf("reopened after failed 32KiB put: %d files, %d bytes", n, used)
+		}
+
+		// Writing 16 KiB only needs 8 KiB freed: must evict only a, keeping b.
+		if ok, err := v.Put(shaC, c); err != nil || !ok {
+			t.Fatalf("Put 16KiB: ok=%v err=%v", ok, err)
+		}
+		if n, used := v.Usage(); n != 2 || used != 24<<10 || v.Has(shaA) || !v.Has(shaB) || !v.Has(shaC) {
+			t.Fatalf("after 16KiB put: %d files, %d bytes, hasA=%v hasB=%v hasC=%v", n, used, v.Has(shaA), v.Has(shaB), v.Has(shaC))
+		}
+	})
+
+	t.Run("stops evicting when rollback budget is exceeded", func(t *testing.T) {
+		dir := t.TempDir()
+		v, err := OpenVault(dir, 100<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const chunk = 13 << 20
+		var shas []string
+		for i := range 5 {
+			buf := bytes.Repeat([]byte{byte('1' + i)}, chunk)
+			_, sha := hashes(buf)
+			if _, err := v.Put(sha, buf); err != nil {
+				t.Fatal(err)
+			}
+			shas = append(shas, sha)
+		}
+		c := bytes.Repeat([]byte("z"), chunk)
+		_, shaC := hashes(c)
+
+		// Fail with ENOSPC while more than 13 MiB remains used, forcing eviction
+		// attempts up to the 64 MiB rollback budget; the 5th file must not be
+		// deleted without backup and the 4 evicted files must be restored.
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			_, used := v.Usage()
+			if used > 0 {
+				return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+			}
+			v.writeTempFn = nil
+			tmp, err := v.writeTemp(hash, content)
+			if err != nil {
+				return "", err
+			}
+			if err := os.MkdirAll(filepath.Join(v.path(hash), "block"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return tmp, nil
+		}
+		if ok, err := v.Put(shaC, c); err == nil || ok {
+			t.Fatalf("Put succeeded unexpectedly: ok=%v err=%v", ok, err)
+		}
+		if n, used := v.Usage(); n != 5 || used != 5*chunk {
+			t.Fatalf("after rollback budget stop: %d files, %d bytes, want 5 files", n, used)
+		}
+		for i, sha := range shas {
+			if !v.Has(sha) {
+				t.Fatalf("file %d missing from index", i)
+			}
+			if fi, err := os.Stat(v.path(sha)); err != nil || fi.Size() != chunk {
+				t.Fatalf("file %d missing on disk: err=%v fi=%v", i, err, fi)
+			}
+		}
+	})
+
+	t.Run("stops evicting when existing file is unreadable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file permissions")
+		}
+		dir := t.TempDir()
+		v, err := OpenVault(dir, 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := bytes.Repeat([]byte("a"), 1024)
+		b := bytes.Repeat([]byte("b"), 1024)
+		_, shaA := hashes(a)
+		_, shaB := hashes(b)
+		if _, err := v.Put(shaA, a); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(v.path(shaA), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(v.path(shaA), 0o600) })
+
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+		}
+		if ok, err := v.Put(shaB, b); !errors.Is(err, syscall.ENOSPC) || ok {
+			t.Fatalf("Put with unreadable old file: ok=%v err=%v", ok, err)
+		}
+		if n, used := v.Usage(); n != 1 || used != 1024 || !v.Has(shaA) {
+			t.Fatalf("unreadable file evicted: %d files, %d bytes, hasA=%v", n, used, v.Has(shaA))
+		}
+		if _, err := os.Stat(v.path(shaA)); err != nil {
+			t.Fatalf("unreadable file removed from disk: %v", err)
+		}
+	})
+
+	t.Run("returns restore error when rollback write fails", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		dir := t.TempDir()
+		v, err := OpenVault(dir, 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := bytes.Repeat([]byte("a"), 32<<10)
+		b := bytes.Repeat([]byte("b"), 32<<10)
+		c := bytes.Repeat([]byte("c"), 32<<10)
+		_, shaA := hashes(a)
+		_, shaB := hashes(b)
+		_, shaC := hashes(c)
+		if _, err := v.Put(shaA, a); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Put(shaB, b); err != nil {
+			t.Fatal(err)
+		}
+		subA := v.subdir(shaA)
+		t.Cleanup(func() { _ = os.Chmod(subA, 0o700) })
+
+		v.writeTempFn = func(hash string, content []byte) (string, error) {
+			_, used := v.Usage()
+			if used+int64(len(content)) > 64<<10 {
+				return "", &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+			}
+			v.writeTempFn = nil
+			tmp, err := v.writeTemp(hash, content)
+			if err != nil {
+				return "", err
+			}
+			// Block both rename of c and restoring a.
+			if err := os.MkdirAll(filepath.Join(v.path(hash), "block"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(subA, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			return tmp, nil
+		}
+		ok, err := v.Put(shaC, c)
+		if ok || err == nil {
+			t.Fatalf("Put succeeded despite rename and restore failure: ok=%v err=%v", ok, err)
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Put err = %v, want restore permission error included", err)
 		}
 	})
 
