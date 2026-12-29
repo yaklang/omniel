@@ -19,7 +19,8 @@ import (
 // Schema upgrades. Tables follow schema.Tables, so most changes need no
 // migration: every start creates missing tables, adds missing columns (in
 // struct order), skip indexes and the insert deduplication window, and sets
-// every table's TTL to TTLDays, unless KeepTTL is set.
+// every table's TTL to TTLDays. With KeepTTL, existing tables keep their TTL
+// and new ones wait for SetTTL or SetPendingTTL to set one.
 //
 // What cannot be derived from the row structs, a column changing type,
 // renamed or removed, is a versioned migration. Pending migrations run once
@@ -320,10 +321,15 @@ func (m *migrator) dropColumn(table, column, typ string) error {
 }
 
 // reconcile creates t or adds its missing columns and indexes, checks the
-// remaining columns and sets the deduplication window and, without
-// keepTTL, the TTL.
+// remaining columns and sets the deduplication window and the TTL. With
+// keepTTL it leaves the TTL of an existing t alone and that of a new one
+// pending.
 func (m *migrator) reconcile(t schema.Table, ttlDays int, keepTTL bool) error {
-	if err := m.exec(createTable(m.db, t, ttlDays)); err != nil {
+	create := createTable(m.db, t, ttlDays)
+	if keepTTL {
+		create = PendingTTL(createTable(m.db, t, 0))
+	}
+	if err := m.exec(create); err != nil {
 		return err
 	}
 	have, err := m.columnTypes(t.Name)
@@ -363,11 +369,15 @@ func (m *migrator) reconcile(t schema.Table, ttlDays int, keepTTL bool) error {
 }
 
 func (m *migrator) engine(table string) (string, error) {
-	var engine string
-	if err := m.conn.QueryRow(m.ctx, "SELECT engine_full FROM system.tables WHERE database = ? AND name = ?", m.db, table).Scan(&engine); err != nil {
-		return "", fmt.Errorf("clickhouse: %s.%s: %w", m.db, table, err)
+	engine, _, err := m.engineComment(table)
+	return engine, err
+}
+
+func (m *migrator) engineComment(table string) (engine, comment string, err error) {
+	if err := m.conn.QueryRow(m.ctx, "SELECT engine_full, comment FROM system.tables WHERE database = ? AND name = ?", m.db, table).Scan(&engine, &comment); err != nil {
+		return "", "", fmt.Errorf("clickhouse: %s.%s: %w", m.db, table, err)
 	}
-	return engine, nil
+	return engine, comment, nil
 }
 
 // setDedupWindow leaves a window that is already set alone.
@@ -379,6 +389,28 @@ func (m *migrator) setDedupWindow(table string) error {
 	return m.alter(table, fmt.Sprintf("MODIFY SETTING non_replicated_deduplication_window = %d", dedupWindow))
 }
 
+// ttlPending is the comment of a table created without a TTL by a start that
+// may still fail or fall back to another configuration. It is in the database
+// because the start that sets the TTL may be a later one.
+const ttlPending = "omniel: TTL pending"
+
+// PendingTTL makes a CREATE TABLE statement without a TTL leave the TTL of the
+// table it creates pending until SetTTL or SetPendingTTL sets it.
+func PendingTTL(createTable string) string {
+	return createTable + "\nCOMMENT '" + ttlPending + "'"
+}
+
+// SetPendingTTL is SetTTL for a table whose TTL is pending; it leaves any
+// other table alone.
+func SetPendingTTL(ctx context.Context, conn driver.Conn, db, table, column string, ttlDays int) error {
+	m := &migrator{ctx: ctx, conn: conn, db: db}
+	engine, comment, err := m.engineComment(table)
+	if err != nil || comment != ttlPending || strings.Contains(engine, " TTL ") {
+		return err
+	}
+	return m.setTTL(table, column, ttlDays)
+}
+
 // SetTTL makes the rows of the existing table db.table expire ttlDays after
 // column; 0 removes the TTL. A table that already has this TTL is left alone.
 func SetTTL(ctx context.Context, conn driver.Conn, db, table, column string, ttlDays int) error {
@@ -388,14 +420,20 @@ func SetTTL(ctx context.Context, conn driver.Conn, db, table, column string, ttl
 var ttlDaysRe = regexp.MustCompile(`TTL toDateTime\((\w+)\) \+ toIntervalDay\((\d+)\)`)
 
 func (m *migrator) setTTL(table, column string, ttlDays int) error {
-	engine, err := m.engine(table)
+	engine, comment, err := m.engineComment(table)
 	if err != nil {
 		return err
+	}
+	settle := func() error {
+		if comment != ttlPending {
+			return nil
+		}
+		return m.alter(table, "MODIFY COMMENT ''")
 	}
 	cur := ttlDaysRe.FindStringSubmatch(engine)
 	switch {
 	case ttlDays == 0 && !strings.Contains(engine, " TTL "):
-		return nil
+		return settle()
 	case ttlDays == 0:
 		err := m.alter(table, "REMOVE TTL")
 		if isCode(err, codeBadArguments) {
@@ -406,12 +444,16 @@ func (m *migrator) setTTL(table, column string, ttlDays int) error {
 		}
 		return err
 	case cur != nil && cur[1] == column && cur[2] == strconv.Itoa(ttlDays):
-		return nil
+		return settle()
 	}
 	// Existing parts only get their TTL recalculated, not rewritten;
 	// ttl_only_drop_parts then drops whole expired parts.
 	if err := m.alter(table, "MODIFY SETTING materialize_ttl_recalculate_only = 1"); err != nil {
 		return err
 	}
-	return m.alter(table, fmt.Sprintf("MODIFY TTL toDateTime(%s) + INTERVAL %d DAY", column, ttlDays))
+	modify := fmt.Sprintf("MODIFY TTL toDateTime(%s) + INTERVAL %d DAY", column, ttlDays)
+	if comment == ttlPending {
+		modify += ", MODIFY COMMENT ''"
+	}
+	return m.alter(table, modify)
 }

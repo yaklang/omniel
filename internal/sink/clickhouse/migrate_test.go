@@ -92,7 +92,8 @@ func TestMigrateFromFirstSchema(t *testing.T) {
 }
 
 // KeepTTL leaves the retention of existing tables, and so their rows, alone;
-// tables it creates get TTLDays. A later start without it sets TTLDays again.
+// tables it creates have none until SetPendingTTL sets it, on them alone. A
+// later start without it sets TTLDays on every table again.
 func TestKeepTTL(t *testing.T) {
 	addr := testAddr(t)
 	ctx := context.Background()
@@ -125,14 +126,33 @@ func TestKeepTTL(t *testing.T) {
 	must(t, conn.Exec(ctx, "INSERT INTO "+db+".conn (ts) SELECT now64(9) - INTERVAL 60 DAY FROM numbers(50)"))
 	must(t, conn.Exec(ctx, "DROP TABLE "+db+".http"))
 	start(30, true)
+	start(30, true)
 	check("conn", "toIntervalDay(365) ")
-	check("http", "toIntervalDay(30) ")
+	if engine := engines(t, conn, db)["http"]; engine == "" || strings.Contains(engine, " TTL ") {
+		t.Fatalf("new table: %q, want no TTL", engine)
+	}
+	pending := func(ttlDays int) {
+		t.Helper()
+		s, err := New(ctx, Config{Addr: []string{addr}, Database: db, TTLDays: ttlDays, KeepTTL: true})
+		must(t, err)
+		must(t, s.SetPendingTTL(ctx, ttlDays))
+		must(t, s.Close())
+	}
+	pending(90)
+	pending(30) // no longer pending
+	check("conn", "toIntervalDay(365) ")
+	check("http", "toIntervalDay(90) ")
 	if n := rows(); n != 50 {
 		t.Fatalf("%d of 50 rows left", n)
 	}
 
-	start(0, false)
+	must(t, conn.Exec(ctx, "DROP TABLE "+db+".http"))
 	start(30, true)
+	start(0, false) // settles http without a TTL
+	pending(30)
+	if engine := engines(t, conn, db)["http"]; engine == "" || strings.Contains(engine, " TTL ") {
+		t.Fatalf("TTL added: %q", engine)
+	}
 	if engine := engines(t, conn, db)["conn"]; strings.Contains(engine, " TTL ") {
 		t.Fatalf("TTL added: %s", engine)
 	}

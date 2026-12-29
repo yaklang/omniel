@@ -1216,7 +1216,7 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 	if native == "" || endpoint == "" {
 		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
 	}
-	const token, db = "0123456789abcdef-token", "omniel_probe_ttl1"
+	const token, db, fresh = "0123456789abcdef-token", "omniel_probe_ttl1", "omniel_probe_ttl2"
 	ctx := context.Background()
 	query := func(q string) string {
 		t.Helper()
@@ -1231,11 +1231,16 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 		}
 		return strings.TrimSpace(string(b))
 	}
-	query("DROP DATABASE IF EXISTS " + db)
-	t.Cleanup(func() { query("DROP DATABASE IF EXISTS " + db) })
-	tables := func(days int) string {
-		return query(fmt.Sprintf("SELECT count() FROM system.tables WHERE database = '%s' AND engine_full LIKE '%%toIntervalDay(%d)%%'", db, days))
+	for _, d := range []string{db, fresh} {
+		query("DROP DATABASE IF EXISTS " + d)
+		t.Cleanup(func() { query("DROP DATABASE IF EXISTS " + d) })
 	}
+	count := func(db, where string) string {
+		return query("SELECT count() FROM system.tables WHERE database = '" + db + "' AND " + where)
+	}
+	const pending, anyTTL = "comment = 'omniel: TTL pending'", "engine_full LIKE '% TTL %'"
+	ttl := func(days int) string { return fmt.Sprintf("engine_full LIKE '%%toIntervalDay(%d)%%'", days) }
+	tables := func(days int) string { return count(db, ttl(days)) }
 
 	m, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
 	if err != nil {
@@ -1280,9 +1285,22 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 	if err := run(ctx, base); err == nil || !strings.Contains(err.Error(), "capture gone1") {
 		t.Fatalf("err = %v, want a capture failure", err)
 	}
-	all := tables(365)
-	if all == "0" {
-		t.Fatal("no tables")
+	all := count(db, pending)
+	if all == "0" || count(db, anyTTL) != "0" {
+		t.Fatalf("%s tables wait for a TTL, %s have the TTL of a config that did not start", all, count(db, anyTTL))
+	}
+	// Give them a TTL like an earlier start.
+	earlier := &node{cfg: base}
+	earlier.cfg.Capture.Interface = "gone1"
+	earlier.cfg.ClickHouse.Database, earlier.cfg.ClickHouse.TTLDays = db, 365
+	if err := earlier.open(ctx); err == nil || !strings.Contains(err.Error(), "capture gone1") {
+		t.Fatalf("err = %v, want a capture failure", err)
+	}
+	if err := earlier.close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tables(365); got != all || count(db, pending) != "0" {
+		t.Fatalf("%s of %s tables have a TTL, %s wait for one", got, all, count(db, pending))
 	}
 	query("INSERT INTO " + db + ".conn (ts) SELECT now() - INTERVAL 60 DAY FROM numbers(50)")
 
@@ -1308,26 +1326,52 @@ func TestManagedTTLAppliesOnceStarted(t *testing.T) {
 		t.Errorf("%s of 50 rows left", got)
 	}
 
-	save("lo", 90)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- run(runCtx, base) }()
-	for deadline := time.Now().Add(30 * time.Second); tables(90) != all; time.Sleep(50 * time.Millisecond) {
-		select {
-		case err := <-done:
-			if errors.Is(err, syscall.EPERM) {
-				t.Skip("the start needs CAP_NET_RAW")
+	// start runs cfg until every table of db has a TTL of days.
+	start := func(cfg Config, db string, days int) {
+		t.Helper()
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- run(runCtx, cfg) }()
+		for deadline := time.Now().Add(30 * time.Second); count(db, ttl(days)) != all; time.Sleep(50 * time.Millisecond) {
+			select {
+			case err := <-done:
+				if errors.Is(err, syscall.EPERM) {
+					t.Skip("the start needs CAP_NET_RAW")
+				}
+				t.Fatalf("stopped: %v", err)
+			default:
 			}
-			t.Fatalf("stopped: %v", err)
-		default:
+			if time.Now().After(deadline) {
+				t.Fatalf("%s of %s tables have a TTL of %d days", count(db, ttl(days)), all, days)
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the TTL of %s of %s tables follows ttl_days", tables(90), all)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
 		}
 	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	save("lo", 90)
+	start(base, db, 90)
+
+	// On an empty database the tables get the TTL of the local config once it
+	// started, not that of the managed config that failed, even if the start
+	// that created them failed altogether.
+	local := base
+	local.Manager.Name, local.Manager.StateDir = "ttl2", t.TempDir()
+	local.ClickHouse.TTLDays = 365
+	save("gone4", 30)
+	if err := run(ctx, local); err == nil || !strings.Contains(err.Error(), "capture gone0") {
+		t.Fatalf("err = %v, want a capture failure", err)
+	}
+	if got := count(fresh, pending); got != all || count(fresh, anyTTL) != "0" {
+		t.Fatalf("%s of %s new tables wait for a TTL, %s have one", got, all, count(fresh, anyTTL))
+	}
+	local.Capture.Interface = "lo"
+	start(local, fresh, 365)
+	query("INSERT INTO " + fresh + ".conn (ts) SELECT now() - INTERVAL 60 DAY FROM numbers(50)")
+	query("OPTIMIZE TABLE " + fresh + ".conn FINAL")
+	if got := query("SELECT countIf(ts < now() - INTERVAL 59 DAY) FROM " + fresh + ".conn"); got != "50" {
+		t.Errorf("%s of 50 rows left", got)
 	}
 }

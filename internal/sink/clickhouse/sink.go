@@ -36,7 +36,7 @@ type Config struct {
 	Username string   // [default]
 	Password string
 	TTLDays  int  // retention of every table, at most MaxTTLDays; 0 keeps data forever
-	KeepTTL  bool // TTLDays only applies to tables New creates
+	KeepTTL  bool // leave existing tables' TTL alone and that of new ones pending, see SetPendingTTL
 	Cores    int  // number of worker cores calling the sink [1]
 	// StartTimeout bounds New, except for the time it waits for another
 	// instance's migration lock [no limit but the context]
@@ -132,6 +132,15 @@ func (s *Sink) SetTTL(ctx context.Context, ttlDays int) error {
 	var errs []error
 	for _, t := range schema.Tables {
 		errs = append(errs, SetTTL(ctx, s.conn, s.cfg.Database, t.Name, "ts", ttlDays))
+	}
+	return errors.Join(errs...)
+}
+
+// SetPendingTTL is SetTTL for only the tables that KeepTTL left without one.
+func (s *Sink) SetPendingTTL(ctx context.Context, ttlDays int) error {
+	var errs []error
+	for _, t := range schema.Tables {
+		errs = append(errs, SetPendingTTL(ctx, s.conn, s.cfg.Database, t.Name, "ts", ttlDays))
 	}
 	return errors.Join(errs...)
 }

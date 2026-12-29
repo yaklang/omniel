@@ -178,7 +178,7 @@ func (m *managed) hasFailed(c Config) bool {
 
 // localFallbackConfig is cfg with the database mc assigns. The local ttl_days
 // may be shorter than the one the logs there were kept with, so it only
-// applies to new tables. Likewise the local size limits may be smaller than
+// applies to new tables, including those left by starts that failed. Likewise the local size limits may be smaller than
 // those the stored packets and files were kept under, so these stay, and the
 // limits of started, which the probe last ran with, go on in the same
 // directories. Releases without started.json only left applied, which may

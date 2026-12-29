@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,7 @@ type SinkConfig struct {
 	Username      string   // [default]
 	Password      string
 	TTLDays       int           // forget assets not seen for this long; 0 keeps them
-	KeepTTL       bool          // TTLDays only applies to tables New creates
+	KeepTTL       bool          // leave existing tables' TTL alone and that of new ones pending, see SetPendingTTL
 	FlushInterval time.Duration // [10s]
 	CloseTimeout  time.Duration // longest Close keeps inserting [10s]
 }
@@ -76,7 +77,14 @@ func New(ctx context.Context, cfg SinkConfig) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, stmt := range DDL(cfg.Database, cfg.TTLDays) {
+	ttlDays := cfg.TTLDays
+	if cfg.KeepTTL {
+		ttlDays = 0
+	}
+	for _, stmt := range DDL(cfg.Database, ttlDays) {
+		if cfg.KeepTTL && strings.HasPrefix(stmt, "CREATE TABLE ") {
+			stmt = clickhouse.PendingTTL(stmt)
+		}
 		if err := conn.Exec(ctx, stmt); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("asset tables: %w", err)
@@ -94,6 +102,16 @@ func New(ctx context.Context, cfg SinkConfig) (*Sink, error) {
 // SetTTL forgets assets not seen for ttlDays; 0 keeps them.
 func (s *Sink) SetTTL(ctx context.Context, ttlDays int) error {
 	return setTTL(ctx, s.conn, s.db, ttlDays)
+}
+
+// SetPendingTTL is SetTTL for only the tables that KeepTTL left without one.
+func (s *Sink) SetPendingTTL(ctx context.Context, ttlDays int) error {
+	for _, t := range Tables {
+		if err := clickhouse.SetPendingTTL(ctx, s.conn, s.db, t.Name, "last_seen", ttlDays); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func setTTL(ctx context.Context, conn driver.Conn, db string, ttlDays int) error {

@@ -77,8 +77,9 @@ another one fetches it and lays it over its local file and flags:
   any: these stay until new ones replace them, and the limits the probe
   last ran with go on in the same directories. With the
   local configuration, existing tables keep their retention and the local
-  `clickhouse.ttl_days` only applies to tables created by that start, so no
-  stored logs expire early. The next start with an accepted configuration
+  `clickhouse.ttl_days` only applies to new tables, including those left by
+  starts that failed, so no stored logs expire early. New tables have no
+  retention until the probe has started. The next start with an accepted configuration
   sets `clickhouse.ttl_days` on every table again; until then it is
   reported as pending a restart.
 

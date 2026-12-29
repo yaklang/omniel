@@ -392,19 +392,17 @@ func (n *node) trimStored(ctx context.Context) {
 	}
 }
 
-// keepTTL reports whether opening leaves the TTL of existing tables alone. A
-// managed probe may still fail to start or fall back to another configuration,
-// so applyTTL sets it once the node opened.
+// keepTTL reports whether opening leaves the TTL of existing tables alone and
+// that of new ones pending. A managed probe may still fail to start or fall
+// back to another configuration, so applyTTL sets it once the node opened.
 func (n *node) keepTTL() bool { return n.mgr != nil || n.cfg.ClickHouse.KeepTTL }
 
-// applyTTL sets clickhouse.ttl_days on every table of a managed probe that
-// started, retrying until ctx is done. The local fallback never does.
+// applyTTL sets clickhouse.ttl_days on the tables of a managed probe that
+// started, retrying until ctx is done. The local fallback only sets it on
+// tables that no configuration has started with yet.
 func (n *node) applyTTL(ctx context.Context) {
-	if n.cfg.ClickHouse.KeepTTL {
-		return
-	}
 	for {
-		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays)
+		err := n.setTTL(ctx, n.cfg.ClickHouse.TTLDays, n.cfg.ClickHouse.KeepTTL)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
@@ -417,13 +415,26 @@ func (n *node) applyTTL(ctx context.Context) {
 	}
 }
 
-func (n *node) setTTL(ctx context.Context, days int) error {
-	errs := []error{n.ch.SetTTL(ctx, days)}
+// setTTL sets the TTL of every table, or only where it is pending.
+func (n *node) setTTL(ctx context.Context, days int, pendingOnly bool) error {
+	type store interface {
+		SetTTL(ctx context.Context, ttlDays int) error
+		SetPendingTTL(ctx context.Context, ttlDays int) error
+	}
+	stores := []store{n.ch}
 	if n.assets != nil {
-		errs = append(errs, n.assets.SetTTL(ctx, days))
+		stores = append(stores, n.assets)
 	}
 	if n.files != nil {
-		errs = append(errs, n.files.store.SetTTL(ctx, days))
+		stores = append(stores, n.files.store)
+	}
+	var errs []error
+	for _, s := range stores {
+		if pendingOnly {
+			errs = append(errs, s.SetPendingTTL(ctx, days))
+		} else {
+			errs = append(errs, s.SetTTL(ctx, days))
+		}
 	}
 	return errors.Join(errs...)
 }
