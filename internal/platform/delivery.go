@@ -96,6 +96,9 @@ type cursor struct {
 	Delivered               map[int64]int
 	Last, Checked, Verified time.Time
 	Verification            string
+
+	// Earliest timestamp to revisit when each reader advances.
+	ProbeReplay map[string]int64 `json:",omitempty"`
 }
 
 func (s *Service) stateFile() string { return filepath.Join(s.dir, "link-state.json") }
@@ -192,7 +195,11 @@ func (s *Service) saveCursor(c *cursor) error {
 	if c.Next > 0 {
 		complete = min(complete, c.Next-1)
 	}
-	c.Floor = max(c.Floor, prune(c.Seen, c.Through-overlap, complete), prune(c.Sent, c.Through-overlap-repeat, complete))
+	cut := c.Through - overlap
+	for _, from := range c.ProbeReplay {
+		cut = min(cut, from)
+	}
+	c.Floor = max(c.Floor, prune(c.Seen, cut, complete), prune(c.Sent, cut-repeat, complete))
 	snapshot := *c
 	snapshot.Generation = uuid.NewString()
 	b, err := json.Marshal(snapshot)
@@ -434,11 +441,36 @@ func (s *Service) forward(ctx context.Context, r *round, items []api.Alert) erro
 	return s.deliver(ctx, r)
 }
 
+// Keep scanning recent alerts even when a probe is offline. Widen one scan
+// when its reader advances, retaining the usual overlap and deduplication
+// keys for the gap. Next carries any interrupted scan across restarts.
+func (c *cursor) fleetStart(start, end int64, until map[string]time.Time) int64 {
+	replay := make(map[string]int64, len(until))
+	normal := start
+	for name, t := range until {
+		from, ok := c.ProbeReplay[name]
+		if !ok {
+			from = normal
+		}
+		if t.After(time.Unix(0, end)) {
+			t = time.Unix(0, end)
+		}
+		if t.After(time.Unix(0, from+overlap)) {
+			start = min(start, from)
+			from = t.UnixNano() - overlap
+		}
+		replay[name] = max(from, end-oldest, c.Floor+1)
+	}
+	c.ProbeReplay = replay
+	return start
+}
+
 func (s *Service) report(ctx context.Context, r *round, now time.Time) error {
 	end := now.Add(-15 * time.Second).UnixNano()
 	cutoff := now.UnixNano() - oldest
 	c := &s.cur
-	if c.Through == 0 {
+	first := c.Through == 0
+	if first {
 		c.Next = end - overlap
 		c.Through = c.Next - 1
 	} else if c.Through > end {
@@ -460,7 +492,7 @@ func (s *Service) report(ctx context.Context, r *round, now time.Time) error {
 	if err := s.deliver(ctx, r); err != nil {
 		return err
 	}
-	start := max(cutoff, c.Through-overlap, c.Floor+1, c.Next)
+	start := max(c.Through-overlap, c.Next)
 	if s.AlertsUntil != nil {
 		// Alerts stored later than overlap after their time would be missed.
 		if until := s.AlertsUntil(); until.IsZero() {
@@ -469,6 +501,15 @@ func (s *Service) report(ctx context.Context, r *round, now time.Time) error {
 			end = min(end, until.UnixNano())
 		}
 	}
+	if s.ProbeAlertsUntil != nil {
+		if !first && c.Next > 0 {
+			// An interrupted replay can start before the normal overlap.
+			start = c.Next
+		} else {
+			start = c.fleetStart(start, end, s.ProbeAlertsUntil())
+		}
+	}
+	start = max(cutoff, c.Floor+1, start)
 	if start > end {
 		return nil
 	}

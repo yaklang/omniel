@@ -279,3 +279,67 @@ func TestUnknownDirectionIsOnlyAWarning(t *testing.T) {
 		t.Fatal("direction warning persisted into a clean round")
 	}
 }
+
+func TestFleetReplaysAfterProbeCatchesUp(t *testing.T) {
+	now := time.Now()
+	east := now
+	var offline time.Time
+	dir := t.TempDir()
+	store := &memoryStore{}
+	sink := &eventSink{seen: map[string]bool{}}
+	open := func() *Service {
+		s := New(dir, "test", true, store, nil, func([]byte) {})
+		s.ProbeAlertsUntil = func() map[string]time.Time {
+			return map[string]time.Time{"east": east, "west": now, "offline": offline}
+		}
+		if err := s.activate(config{PlatformURL: testOrigin, Grants: []grant{testGrant(fakeToken, "alerts")}, Least: 3}); err != nil {
+			t.Fatal(err)
+		}
+		s.client = &http.Client{Transport: sink}
+		return s
+	}
+	s := open()
+	check := func(want int) {
+		t.Helper()
+		if err := s.report(context.Background(), &round{}, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.seen) != want {
+			t.Fatalf("delivered %d alerts, want %d", len(sink.seen), want)
+		}
+	}
+	alert := func(probe string) api.Alert {
+		return api.Alert{Probe: probe, Type: "alert", Source: "suricata", SeverityNum: 1, TimestampNs: now.UnixNano()}
+	}
+	check(0)
+	now = now.Add(time.Minute)
+	late := alert("east")
+	now = now.Add(time.Minute)
+	store.alerts = append(store.alerts, alert("west"))
+	now = now.Add(time.Minute)
+	check(1)
+	now = now.Add(25 * time.Minute)
+	check(1)
+	s = open()
+	east = time.Time{}
+	check(1)
+	store.alerts = append(store.alerts, late)
+	east = now
+	s.store = &busyStore{} // Interrupt the widened scan before its first page.
+	if err := s.report(context.Background(), &round{}, now); err != errStore || s.checkpoint() != nil {
+		t.Fatal("failed to checkpoint the interrupted replay")
+	}
+	s = open()
+	check(2)
+	check(2)
+
+	expired := alert("offline")
+	now = now.Add(8 * 24 * time.Hour)
+	check(2)
+	store.alerts = append(store.alerts, expired)
+	offline = now
+	check(2)
+}
