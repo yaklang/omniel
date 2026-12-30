@@ -36,6 +36,10 @@ type DetailJSON struct {
 
 const maxSightings = 200
 
+// downloadWriteTimeout bounds how long one write of a download may block on a
+// client that stopped reading.
+var downloadWriteTimeout = 30 * time.Second
+
 // Handler serves
 //
 //	GET /api/v1/files?q=&protocol=&mime=&ip=&community_id=&stored=1&page=&page_size=
@@ -128,7 +132,19 @@ func (h *handler) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+hash+`.bin"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
-	http.ServeContent(w, r, "", time.Time{}, f)
+	http.ServeContent(&deadlineWriter{w, http.NewResponseController(w)}, r, "", time.Time{}, f)
+}
+
+// deadlineWriter renews the write deadline before each write, so the server's
+// WriteTimeout does not cut off a large download that is still moving.
+type deadlineWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (w *deadlineWriter) Write(b []byte) (int, error) {
+	_ = w.rc.SetWriteDeadline(time.Now().Add(downloadWriteTimeout))
+	return w.ResponseWriter.Write(b)
 }
 
 func toJSON(rows []Row) []FileJSON {

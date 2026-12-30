@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"runtime"
@@ -121,8 +122,8 @@ func interfaceLink(name string) (layers.LinkType, error) {
 	}
 }
 
-// Run captures until ctx is done, then flushes every analyzer and releases
-// the rings. Sinks are not closed. The Engine cannot be reused.
+// Run captures until ctx is done, drains ready blocks, then flushes every
+// analyzer and releases the rings. Sinks are not closed. The Engine cannot be reused.
 func (e *Engine) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -153,6 +154,22 @@ func runCore(ctx context.Context, r *ring, w *Worker) error {
 			w.Busy(time.Since(start))
 		}
 		collectRingStats(r, w)
+	}
+	if err == nil {
+		if stopErr := r.stopInput(); stopErr != nil {
+			slog.Warn("stopping capture input", "core", w.core, "err", stopErr)
+		}
+		// Finish each block we start, but never wait for a partial block
+		// or follow new arrivals if the filter could not be installed.
+		start := time.Now()
+		for left := r.readyBlocks(); left > 0; left-- {
+			if time.Since(start) >= 5*time.Second {
+				slog.Warn("capture drain timed out", "core", w.core, "remaining_blocks", left)
+				break
+			}
+			r.walk(w.Feed)
+		}
+		w.Busy(time.Since(start))
 	}
 	collectRingStats(r, w)
 	r.close()

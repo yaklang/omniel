@@ -148,13 +148,13 @@ func (s *Store) withServices(r *http.Request, hosts []HostRow) ([]AssetJSON, err
 		byHost[key] = append(byHost[key], ServiceJSON{
 			Transport: v.Transport, Port: v.Port,
 			Protocols:   nonNil(v.Protocols),
-			Software:    nonNil(addAll(nil, v.Software)),
+			Software:    nonNil(dedupAll(v.Software)),
 			FirstSeenNs: v.FirstSeen.UnixNano(), LastSeenNs: v.LastSeen.UnixNano(), Flows: v.Flows,
 		})
 	}
 	out := make([]AssetJSON, len(hosts))
 	for i, h := range hosts {
-		hints := addAll(nil, h.OSHints)
+		hints := dedupAll(h.OSHints)
 		slices.Sort(hints)
 		slices.Sort(h.Identity)
 		claims := Claims(h.Identity)
@@ -162,7 +162,7 @@ func (s *Store) withServices(r *http.Request, hosts []HostRow) ([]AssetJSON, err
 		domains, device := summarize(claims)
 		out[i] = AssetJSON{
 			Probe: strings.TrimPrefix(h.Database, s.probePrefix),
-			IP:    h.IP.String(), Hostnames: nonNil(addAll(nil, h.Hostnames)), MACs: nonNil(h.MACs),
+			IP:    h.IP.String(), Hostnames: nonNil(dedupAll(h.Hostnames)), MACs: nonNil(h.MACs),
 			OS: os, OSHints: nonNil(hints), OSSource: osSource, Domains: nonNil(domains), Device: device, Claims: nonNil(claims),
 			ICS: nonNil(h.ICS), VLANs: nonNil(h.VLANs),
 			FirstSeenNs: h.FirstSeen.UnixNano(), LastSeenNs: h.LastSeen.UnixNano(), Flows: h.Flows,
@@ -183,7 +183,7 @@ func summarize(claims []Claim) (domains []string, device map[string]string) {
 	for _, c := range claims {
 		switch c.Attribute {
 		case "domain":
-			domains = add(domains, c.Value)
+			domains = dedup(domains, c.Value)
 		case "os", "hostname", "dhcp_fingerprint":
 		default:
 			if device[c.Attribute] == "" {
@@ -192,6 +192,27 @@ func summarize(claims []Claim) (domains []string, device map[string]string) {
 		}
 	}
 	return domains, device
+}
+
+func dedup(set []string, v string) []string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return set
+	}
+	for _, s := range set {
+		if strings.EqualFold(s, v) {
+			return set
+		}
+	}
+	return append(set, v)
+}
+
+func dedupAll(vs []string) []string {
+	var set []string
+	for _, v := range vs {
+		set = dedup(set, v)
+	}
+	return set
 }
 
 func nonNil[T any](s []T) []T {

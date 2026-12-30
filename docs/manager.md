@@ -74,6 +74,13 @@ another one fetches it and lays it over its local file and flags:
   stored logs expire early. The next start with an accepted configuration
   sets `clickhouse.ttl_days` on every table again; until then it is
   reported as pending a restart.
+  For the same storage directories, local fallback also keeps the previous
+  PCAP block size and the larger of the local and previous size limits.
+  The probe saves these settings in `retention.json` in the manager state
+  directory after startup. On upgrade it can recover them from a valid
+  previous download. Fallback always reserves enough space for the blocks
+  and files already present. An accepted configuration sets the limits
+  again on restart.
 
 The `manager` section is always local. A probe that starts while the
 manager is unreachable uses the last configuration it fetched (cached in

@@ -25,16 +25,29 @@ func (s *fanoutSink) WriteFlow(int, *pipeline.FlowRecord) error {
 
 func (*fanoutSink) Close() error { return nil }
 
+type fanoutCloseSink struct {
+	fanoutSink
+	closed int
+}
+
+func (s *fanoutCloseSink) CloseTCPFlow(int, pipeline.TCPFlowClose) {
+	s.closed++
+}
+
 func TestEventFanout(t *testing.T) {
-	first, middle, last := &fanoutSink{}, &fanoutSink{}, &fanoutSink{}
+	first, middle, last := &fanoutSink{}, &fanoutCloseSink{}, &fanoutSink{}
 	f := eventFanout{first, middle, last}
 	e, r := new(shark.Event), new(pipeline.FlowRecord)
 	if n := testing.AllocsPerRun(100, func() {
 		if f.WriteEvent(0, e) != nil || f.WriteFlow(0, r) != nil {
 			t.Fatal("unexpected sink error")
 		}
+		f.CloseTCPFlow(0, pipeline.TCPFlowClose{TCPFlowID: 1})
 	}); n != 0 {
 		t.Fatalf("successful fanout allocated %g times", n)
+	}
+	if middle.closed == 0 {
+		t.Fatal("CloseTCPFlow was not forwarded to TCPFlowCloseSink")
 	}
 
 	first.err, last.err = errors.New("first"), errors.New("last")

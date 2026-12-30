@@ -55,6 +55,14 @@ func (f fanout) WriteFlow(c int, r *pipeline.FlowRecord) error {
 	return nil
 }
 
+func (f fanout) CloseTCPFlow(c int, closed pipeline.TCPFlowClose) {
+	for _, s := range f {
+		if cs, ok := s.(pipeline.TCPFlowCloseSink); ok {
+			cs.CloseTCPFlow(c, closed)
+		}
+	}
+}
+
 func (f fanout) Close() error {
 	for _, s := range f {
 		s.Close()

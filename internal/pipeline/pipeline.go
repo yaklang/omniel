@@ -28,6 +28,24 @@ type EventSink interface {
 	Close() error
 }
 
+// TCPFlowClose identifies a closed TCP connection by its full capture domain,
+// stream generation and 4-tuple. FlowRecord carries only the outermost VLAN
+// and no stream ID, so sinks that track per-connection TCP state across events
+// implement TCPFlowCloseSink.
+type TCPFlowClose struct {
+	Domain       pcaputil.CaptureDomain
+	TCPFlowID    uint64
+	SrcIP, DstIP netip.Addr
+	SrcPort      uint16
+	DstPort      uint16
+}
+
+// TCPFlowCloseSink is an optional extension of EventSink notified whenever a
+// TCP flow closes with its full capture domain and stream generation.
+type TCPFlowCloseSink interface {
+	CloseTCPFlow(core int, f TCPFlowClose)
+}
+
 // FlowRecord is the per-connection summary emitted when a flow closes.
 // CommunityID (Community ID v1) joins flows, protocol logs, PCAP retrieval
 // and Suricata alerts.

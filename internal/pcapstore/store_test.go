@@ -151,7 +151,15 @@ func TestSmallerBlockBytes(t *testing.T) {
 				must(t, os.Remove(b.path+".idx"))
 			}
 		}
-		cfg.BlockBytes, cfg.MaxBytes = 128, 128*6
+		cfg.BlockBytes, cfg.MaxBytes = 128, 128
+		kept, err := OpenWithRetention(cfg, true)
+		must(t, err)
+		must(t, kept.Close())
+		exported(t, kept, Query{Tuple: &flow}, 1, 2, 3, 4, 5, 6)
+		if kept.MaxBytes() != 128*6 {
+			t.Fatalf("fallback capacity %d, want %d", kept.MaxBytes(), 128*6)
+		}
+		cfg.MaxBytes = 128 * 6
 		s = openStore(t, cfg)
 		exported(t, s, Query{Tuple: &flow}, 1, 2, 3, 4, 5, 6)
 		must(t, s.WritePacket(0, info(7, len(d)), eth, d))

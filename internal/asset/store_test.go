@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -286,4 +287,97 @@ func TestNewSetsTTL(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAPIQueryPreservesStoredEvidence(t *testing.T) {
+	ip := netip.MustParseAddr("10.0.0.5")
+	hostnames := make([]string, 0, 7)
+	wantHostnames := make([]string, 0, 6)
+	for i := range 6 {
+		name := fmt.Sprintf("host-%d-%s.example.org", i, strings.Repeat("a", 180))
+		hostnames = append(hostnames, name)
+		wantHostnames = append(wantHostnames, name)
+	}
+	hostnames = append(hostnames, strings.ToUpper(wantHostnames[0]))
+
+	longSoftware := "OpenSSH/9.8 " + strings.Repeat("s", 288)
+	longHint := "ua: " + strings.Repeat("x", 260) + " Linux"
+	var identity []string
+	var wantDomains []string
+	for i := range 6 {
+		d := fmt.Sprintf("dept-%d-%s.example.org", i, strings.Repeat("d", 170))
+		identity = append(identity, "ntlm DNS Domain Name: "+d)
+		wantDomains = append(wantDomains, d)
+	}
+	identity = append(identity, "ntlm DNS Domain Name: "+strings.ToUpper(wantDomains[0]))
+
+	s := &Store{
+		db: "omniel",
+		query: func(_ context.Context, sql string, _ map[string]string, dst any) error {
+			switch {
+			case strings.Contains(sql, "SELECT count() AS n"):
+				return json.Unmarshal([]byte(`[{"n":1}]`), dst)
+			case strings.Contains(sql, "FROM omniel.assets FINAL"):
+				rows := []HostRow{{Host: Host{
+					IP:        ip,
+					FirstSeen: t0,
+					LastSeen:  t0,
+					Hostnames: hostnames,
+					OSHints:   []string{longHint, strings.ToUpper(longHint)},
+					Identity:  identity,
+				}}}
+				b, err := json.Marshal(rows)
+				if err != nil {
+					return err
+				}
+				return json.Unmarshal(b, dst)
+			case strings.Contains(sql, "FROM omniel.asset_services FINAL"):
+				rows := []ServiceRow{{Service: Service{
+					IP:        ip,
+					Transport: "tcp",
+					Port:      22,
+					FirstSeen: t0,
+					LastSeen:  t0,
+					Protocols: []string{"ssh"},
+					Software:  []string{longSoftware, strings.ToUpper(longSoftware)},
+					Flows:     1,
+				}}}
+				b, err := json.Marshal(rows)
+				if err != nil {
+					return err
+				}
+				return json.Unmarshal(b, dst)
+			case strings.Contains(sql, "FROM omniel.asset_subdevices FINAL"):
+				return json.Unmarshal([]byte(`[]`), dst)
+			default:
+				return fmt.Errorf("unexpected query: %s", sql)
+			}
+		},
+	}
+
+	checkAsset := func(label string, a AssetJSON) {
+		t.Helper()
+		if !slices.Equal(a.Hostnames, wantHostnames) {
+			t.Errorf("%s hostnames count=%d, want %d", label, len(a.Hostnames), len(wantHostnames))
+		}
+		if len(a.Services) != 1 || !slices.Equal(a.Services[0].Software, []string{longSoftware}) {
+			t.Errorf("%s software = %q (len=%d), want len %d", label, a.Services[0].Software, len(a.Services[0].Software[0]), len(longSoftware))
+		}
+		if !slices.Equal(a.OSHints, []string{longHint}) {
+			t.Errorf("%s os_hints = %q (len=%d), want len %d", label, a.OSHints, len(a.OSHints[0]), len(longHint))
+		}
+		if a.OS != "Linux" {
+			t.Errorf("%s os = %q, want Linux", label, a.OS)
+		}
+		if !slices.EqualFunc(a.Domains, wantDomains, strings.EqualFold) {
+			t.Errorf("%s domains = %q (count=%d), want %d", label, a.Domains, len(a.Domains), len(wantDomains))
+		}
+	}
+
+	page := handlerJSON[pageJSON](t, s, "/api/v1/assets")
+	if len(page.Items) != 1 {
+		t.Fatalf("list items = %d, want 1", len(page.Items))
+	}
+	checkAsset("list", page.Items[0])
+	checkAsset("detail", handlerJSON[AssetJSON](t, s, "/api/v1/assets/detail?ip=10.0.0.5"))
 }

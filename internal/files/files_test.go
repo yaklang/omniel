@@ -2,11 +2,13 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -412,6 +414,15 @@ func TestVaultEvictsOldest(t *testing.T) {
 		t.Fatal("duplicate stored again", err)
 	}
 	os.WriteFile(filepath.Join(dir, keys[1][:2], ".tmp-x"), nil, 0o600)
+
+	// A fallback start keeps both files even if the local limit is lower.
+	v, err = OpenVaultWithRetention(dir, 15, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 2 || used != 20 || v.MaxBytes() != 20 {
+		t.Fatalf("fallback: %d files, %d bytes", n, used)
+	}
 
 	// Reopening with less room keeps the newest file only.
 	v, err = OpenVault(dir, 15)
@@ -991,5 +1002,69 @@ func TestDownload(t *testing.T) {
 		if w := get(c.h, c.query); w.Code != c.code {
 			t.Errorf("%s: %d, want %d", c.query, w.Code, c.code)
 		}
+	}
+}
+
+// The server's WriteTimeout covers a whole response. A download that keeps
+// moving must outlive it, and one whose client stops reading must not.
+func TestDownloadWriteDeadline(t *testing.T) {
+	orig := downloadWriteTimeout
+	downloadWriteTimeout = time.Second
+	t.Cleanup(func() { downloadWriteTimeout = orig })
+
+	v, err := OpenVault(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := bytes.Repeat([]byte("0123456789abcdef"), 2<<20/16)
+	_, sha := hashes(content)
+	v.Put(sha, content)
+	done := make(chan struct{}, 1)
+	h := Handler(nil, v)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r)
+		done <- struct{}{}
+	}))
+	srv.Config.WriteTimeout = 300 * time.Millisecond
+	srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		_ = c.(*net.TCPConn).SetWriteBuffer(64 << 10)
+		return ctx
+	}
+	srv.Start()
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := new(net.Dialer).DialContext(ctx, network, addr)
+		if err == nil {
+			_ = c.(*net.TCPConn).SetReadBuffer(64 << 10)
+		}
+		return c, err
+	}}}
+	defer client.CloseIdleConnections()
+	get := func() *http.Response {
+		resp, err := client.Get(srv.URL + "/api/v1/files/download?sha256=" + sha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := get()
+	var got bytes.Buffer
+	for err == nil {
+		_, err = io.CopyN(&got, resp.Body, 64<<10)
+		time.Sleep(30 * time.Millisecond)
+	}
+	resp.Body.Close()
+	<-done
+	if err != io.EOF || !bytes.Equal(got.Bytes(), content) {
+		t.Fatalf("moving download: %d of %d bytes, %v", got.Len(), len(content), err)
+	}
+
+	resp = get()
+	defer resp.Body.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled download still running")
 	}
 }

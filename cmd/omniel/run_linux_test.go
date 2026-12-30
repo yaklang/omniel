@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -32,5 +33,18 @@ func TestCheckInterfaceDown(t *testing.T) {
 	}
 	if err := checkInterface("lo"); err != nil {
 		t.Errorf("interface up: %v", err)
+	}
+}
+
+func TestAPIServerTimeouts(t *testing.T) {
+	srv := newAPIServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("api server timeouts not set: readHeader=%v write=%v idle=%v",
+			srv.ReadHeaderTimeout, srv.WriteTimeout, srv.IdleTimeout)
+	}
+	dbg := newDebugServer("127.0.0.1:6060", http.NotFoundHandler())
+	if dbg.ReadHeaderTimeout <= 0 || dbg.IdleTimeout <= 0 {
+		t.Fatalf("debug server timeouts not set: readHeader=%v idle=%v",
+			dbg.ReadHeaderTimeout, dbg.IdleTimeout)
 	}
 }
