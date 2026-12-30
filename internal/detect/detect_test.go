@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"bytes"
 	"encoding/hex"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/shark"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 type alerts struct {
@@ -131,6 +134,68 @@ func TestCleartextCredentials(t *testing.T) {
 		expect(t, c.name, got, 9100006, c.detail)
 		if len(got) == 1 && got[0].DstPort != c.port {
 			t.Errorf("%s: alert dst port %d", c.name, got[0].DstPort)
+		}
+	}
+}
+
+// h2Headers returns SETTINGS and one header block on stream 1. The fields
+// alternate names and values.
+func h2Headers(t *testing.T, fields ...string) string {
+	t.Helper()
+	var out, block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	for i := 0; i < len(fields); i += 2 {
+		if err := enc.WriteField(hpack.HeaderField{Name: fields[i], Value: fields[i+1]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fr := http2.NewFramer(&out, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+func TestCleartextCredentialsHTTP2(t *testing.T) {
+	const basic = "Basic Ym9iOnNlY3JldA=="
+	for _, c := range []struct {
+		name, proto       string
+		client            int
+		request, response []string
+		detail            string
+	}{
+		{"authorization", "http2", 0, []string{"authorization", basic}, nil, "http basic auth"},
+		{"proxy authorization", "http2", 0, []string{"proxy-authorization", basic}, nil, "http basic auth"},
+		{"scheme case", "http2", 0, []string{"authorization", "bASIC  Ym9iOnNlY3JldA=="}, nil, "http basic auth"},
+		{"server seen first", "http2", 1, []string{"authorization", basic}, nil, "http basic auth"},
+		{"grpc", "grpc", 0, []string{"content-type", "application/grpc", "authorization", basic}, []string{"content-type", "application/grpc", "grpc-status", "0"}, "http basic auth"},
+		{"bearer", "http2", 0, []string{"authorization", "Bearer x"}, nil, ""},
+		{"other scheme", "http2", 0, []string{"authorization", "Basically x"}, nil, ""},
+		{"other header", "http2", 0, []string{"x-note", basic}, nil, ""},
+		{"no credentials", "http2", 0, nil, nil, ""},
+		{"response header", "http2", 0, nil, []string{"authorization", basic}, ""},
+	} {
+		request := append([]string{":method", "GET", ":scheme", "http", ":authority", "a.test", ":path", "/"}, c.request...)
+		response := append([]string{":status", "200"}, c.response...)
+		events := sessionEvents(t, 80,
+			msg{c.client, http2.ClientPreface + h2Headers(t, request...)},
+			msg{1 - c.client, h2Headers(t, response...)})
+		blocks := 0
+		for _, e := range events {
+			if e.Protocol == c.proto && e.Status == "decoded" && e.Session["Headers"] != nil {
+				blocks++
+			}
+		}
+		if blocks != 2 {
+			t.Errorf("%s: %d decoded %s header blocks, want 2", c.name, blocks, c.proto)
+		}
+		got := run(events...)
+		expect(t, c.name, got, 9100006, c.detail)
+		if len(got) == 1 && got[0].AppProto != c.proto {
+			t.Errorf("%s: alert protocol %q", c.name, got[0].AppProto)
 		}
 	}
 }

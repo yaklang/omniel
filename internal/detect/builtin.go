@@ -19,7 +19,7 @@ func BuiltinRules() []Rule {
 		{ID: 9100003, Signature: "OMNIEL TLS ClientHello on non-standard port", Category: "Suspicious encrypted channel", Severity: SeverityLow, Protocols: []string{"tls"}, Event: tlsOddPort},
 		{ID: 9100004, Signature: "OMNIEL SMB executable written to remote share", Category: "Lateral movement", Severity: SeverityMedium, Protocols: []string{"smb2"}, Event: smbExecutableWrite},
 		{ID: 9100005, Signature: "OMNIEL SMB PsExec-style service pipe opened", Category: "Lateral movement", Severity: SeverityHigh, Protocols: []string{"smb2"}, Event: smbRemoteExecPipe},
-		{ID: 9100006, Signature: "OMNIEL Cleartext credentials", Category: "Credential exposure", Severity: SeverityMedium, Protocols: []string{"ftp", "pop3", "imap", "smtp", "http"}, Event: cleartextCredentials},
+		{ID: 9100006, Signature: "OMNIEL Cleartext credentials", Category: "Credential exposure", Severity: SeverityMedium, Protocols: []string{"ftp", "pop3", "imap", "smtp", "http", "http2", "grpc"}, Event: cleartextCredentials},
 		{ID: 9100007, Signature: "OMNIEL ICS write or control command", Category: "ICS control", Severity: SeverityMedium, Protocols: []string{"modbus", "s7comm", "dnp3"}, Event: icsWrite},
 		{ID: 9100008, Signature: "OMNIEL Large upload to external host", Category: "Possible exfiltration", Severity: SeverityLow, Flow: largeUpload},
 	}
@@ -226,15 +226,25 @@ func smbCreate(e *Event, match func(name string, f map[string]any) (string, bool
 // the mechanism and never the secret.
 func cleartextCredentials(e *Event) (string, bool) {
 	raw := e.Raw
-	if e.Protocol == "http" {
+	switch e.Protocol {
+	case "http2", "grpc":
+		// Shark decodes the header block into Session. Raw holds HPACK.
+		if e.Direction != e.Session["Client Direction"] {
+			return "", false
+		}
+		for _, h := range list(e.Session["Headers"]) {
+			name, _ := h["Name"].(string)
+			value, _ := h["Value"].(string)
+			if basicAuth([]byte(name), []byte(value)) {
+				return "http basic auth", true
+			}
+		}
+		return "", false
+	case "http":
 		head, _, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
 		for _, line := range bytes.Split(head, []byte("\r\n")) {
 			name, value, _ := bytes.Cut(line, []byte(":"))
-			if !bytes.EqualFold(name, []byte("authorization")) && !bytes.EqualFold(name, []byte("proxy-authorization")) {
-				continue
-			}
-			value = bytes.TrimLeft(value, " \t")
-			if i := bytes.IndexAny(value, " \t"); i >= 0 && bytes.EqualFold(value[:i], []byte("basic")) {
+			if basicAuth(name, value) {
 				return "http basic auth", true
 			}
 		}
@@ -266,6 +276,16 @@ func cleartextCredentials(e *Event) (string, bool) {
 		return "imap AUTHENTICATE " + cleartextMechanism(third), true
 	}
 	return "", false
+}
+
+// basicAuth reports whether an HTTP header carries Basic credentials.
+func basicAuth(name, value []byte) bool {
+	if !bytes.EqualFold(name, []byte("authorization")) && !bytes.EqualFold(name, []byte("proxy-authorization")) {
+		return false
+	}
+	value = bytes.TrimLeft(value, " \t")
+	i := bytes.IndexAny(value, " \t")
+	return i >= 0 && bytes.EqualFold(value[:i], []byte("basic"))
 }
 
 // cutWord returns the first word of line and what follows it. Words are
