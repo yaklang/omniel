@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -107,11 +108,18 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		return nil, fmt.Errorf("clickhouse: TTLDays %d above %d, use 0 to keep data forever", cfg.TTLDays, MaxTTLDays)
 	}
 	cfg = withDefaults(cfg)
+	var startupDone atomic.Bool
 	conn, err := ch.Open(&ch.Options{
 		Addr:         cfg.Addr,
 		Auth:         ch.Auth{Database: "default", Username: cfg.Username, Password: cfg.Password},
 		Compression:  &ch.Compression{Method: ch.CompressionLZ4},
 		MaxOpenConns: cfg.Writers + 1,
+		DialStrategy: func(ctx context.Context, connID int, opt *ch.Options, dial ch.Dial) (ch.DialResult, error) {
+			if startupDone.Load() {
+				return ch.DefaultDialStrategy(ctx, connID, opt, dial)
+			}
+			return ctxBoundDialStrategy(ctx, connID, opt, dial)
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -121,10 +129,51 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		defer m.setTimeout(cfg.StartTimeout)()
 	}
 	if err := m.migrate(cfg.TTLDays, cfg.KeepTTL); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
+	startupDone.Store(true)
 	return start(cfg, conn), nil
+}
+
+// ctxBoundDialStrategy bounds each dial and native handshake to the active
+// context's remaining deadline and cancellation.
+func ctxBoundDialStrategy(ctx context.Context, connID int, opt *ch.Options, dial ch.Dial) (ch.DialResult, error) {
+	return ch.DefaultDialStrategy(ctx, connID, opt, func(ctx context.Context, addr string, opt *ch.Options) (ch.DialResult, error) {
+		if err := ctx.Err(); err != nil {
+			return ch.DialResult{}, err
+		}
+		attempt := *opt
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return ch.DialResult{}, context.DeadlineExceeded
+			}
+			if attempt.DialTimeout <= 0 || rem < attempt.DialTimeout {
+				attempt.DialTimeout = rem
+			}
+		}
+		var raw net.Conn
+		var stop func() bool
+		attempt.DialContext = func(ctx context.Context, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{Timeout: attempt.DialTimeout}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			raw = c
+			stop = context.AfterFunc(ctx, func() { _ = c.Close() })
+			return c, nil
+		}
+		res, err := dial(ctx, addr, &attempt)
+		if stop != nil && !stop() {
+			_ = raw.Close()
+			return ch.DialResult{}, ctx.Err()
+		}
+		if err != nil && raw != nil {
+			_ = raw.Close()
+		}
+		return res, err
+	})
 }
 
 func start(cfg Config, conn driver.Conn) *Sink {

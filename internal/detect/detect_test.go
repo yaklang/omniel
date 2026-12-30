@@ -119,6 +119,12 @@ func TestCleartextCredentials(t *testing.T) {
 		{"imap long tag authenticate", 143, []msg{{1, "* OK hi\r\n"}, {0, longTag + " AUTHENTICATE PLAIN\r\n"}, {1, "+ \r\n"}}, "imap AUTHENTICATE PLAIN"},
 		{"imap tabs", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1\tlogin\tbob secret\r\n"}, {1, "a1 OK done\r\n"}}, "imap LOGIN"},
 		{"imap literal lines", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 FETCH 1 BODY[]\r\n"}, {1, imapLiteral(body)}, {1, "a1 OK done\r\n"}}, ""},
+		{"imap fetch literal auth line", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 FETCH 1 BODY[]\r\n"}, {1, imapLiteral("AUTH PLAIN AGJvYgBzZWNyZXQ=\r\n")}, {1, "a1 OK done\r\n"}}, ""},
+		{"imap fetch literal login line", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 FETCH 1 BODY[]\r\n"}, {1, imapLiteral("a1 LOGIN bob secret\r\n")}, {1, "a1 OK done\r\n"}}, ""},
+		{"imap append literal login line", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 APPEND INBOX {21}\r\n"}, {1, "+ ready\r\n"}, {0, "a1 LOGIN bob secret\r\n"}, {0, "\r\n"}, {1, "a1 OK done\r\n"}}, ""},
+		{"smtp data body auth plain", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250 ok\r\n"}, {0, "MAIL FROM:<a@b>\r\n"}, {1, "250 ok\r\n"}, {0, "RCPT TO:<c@d>\r\n"}, {1, "250 ok\r\n"}, {0, "DATA\r\n"}, {1, "354 go\r\n"}, {0, "AUTH PLAIN AGJvYgBzZWNyZXQ=\r\n.\r\n"}, {1, "250 ok\r\n"}}, ""},
+		{"smtp data body auth login", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250 ok\r\n"}, {0, "MAIL FROM:<a@b>\r\n"}, {1, "250 ok\r\n"}, {0, "RCPT TO:<c@d>\r\n"}, {1, "250 ok\r\n"}, {0, "DATA\r\n"}, {1, "354 go\r\n"}, {0, "AUTH LOGIN\r\n.\r\n"}, {1, "250 ok\r\n"}}, ""},
+		{"pop3 retr body pass line", 110, []msg{{1, "+OK hi\r\n"}, {0, "RETR 1\r\n"}, {1, "+OK\r\n"}, {1, "PASS secret\r\n.\r\n"}}, ""},
 		{"http bearer", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer x\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, ""},
 	} {
 		got := run(sessionEvents(t, c.port, c.msgs...)...)
@@ -275,6 +281,43 @@ func TestDNSTunnelOverTCP(t *testing.T) {
 		msg{0, frame("\x01\x00", "\x00\x01\x00\x00", short)},
 		msg{1, frame("\x81\x80", "\x00\x01\x00\x01", short+answer)})...),
 		9100002, "name=a.test txt_bytes=201")
+}
+
+func TestDNSLongNameEscapedLabels(t *testing.T) {
+	tcpQuery := func(labels ...string) []*shark.Event {
+		var q strings.Builder
+		for _, l := range labels {
+			q.WriteByte(byte(len(l)))
+			q.WriteString(l)
+		}
+		q.WriteString("\x00\x00\x10\x00\x01")
+		m := "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + q.String()
+		framed := string([]byte{byte(len(m) >> 8), byte(len(m))}) + m
+		return sessionEvents(t, 53, msg{0, framed})
+	}
+
+	dotLabel := strings.Repeat("a", 25) + "." + strings.Repeat("b", 25) // 51 wire bytes
+	escapedDot := strings.Repeat("a", 25) + `\.` + strings.Repeat("b", 25)
+	expect(t, "51-byte label with dot", run(tcpQuery(dotLabel, "test")...), 9100001, "query="+escapedDot+".test")
+
+	binLabel := strings.Repeat("\x01", 26)
+	expect(t, "short binary label", run(tcpQuery(binLabel, strings.Repeat("a", 30))...), 0, "")
+
+	backslashBin := strings.Repeat(`\`, 20) + strings.Repeat("\x01", 20) // 40 wire bytes
+	expect(t, "escaped backslash and binary label", run(tcpQuery(backslashBin, "test")...), 0, "")
+
+	expect(t, "100-byte name at limit", run(tcpQuery(strings.Repeat("a", 49), strings.Repeat("b", 50))...), 0, "")
+	expect(t, "101-byte name over limit", run(tcpQuery(strings.Repeat("a", 50), strings.Repeat("b", 50))...),
+		9100001, "query="+strings.Repeat("a", 50)+"."+strings.Repeat("b", 50))
+
+	// Fallback when Name Wire is not populated on a synthetic event.
+	raw := make([]byte, 128)
+	synth := func(name string) *shark.Event {
+		return &shark.Event{Protocol: "dns", Transport: "udp", Source: "10.0.0.1:5353", Destination: "10.0.0.53:53", Raw: raw,
+			Fields: map[string]any{"Response": false, "Questions": []any{map[string]any{"Name": name, "Type": 16}}}}
+	}
+	expect(t, "synthetic escaped dot", run(synth(escapedDot+".test")), 9100001, "query="+escapedDot+".test")
+	expect(t, "synthetic escaped binary", run(synth(strings.Repeat(`\001`, 26)+"."+strings.Repeat("a", 30))), 0, "")
 }
 
 func TestTLSOddPort(t *testing.T) {
