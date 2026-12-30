@@ -312,3 +312,40 @@ func TestFlowProtocolFilterMatchesOverview(t *testing.T) {
 	})
 	t.Run("clickhouse", func(t *testing.T) { check(t, overviewStore(t, "omniel_test_api_protocol", flows)) })
 }
+
+// Every part of the overview covers the flows that started in the window. The
+// flow list also has those that started earlier and were still active in it.
+func TestOverviewCoversFlowsStartedInWindow(t *testing.T) {
+	inside, across := testFlow("tcp", "tls"), testFlow("tcp", "ssh")
+	across.FirstSeenNs -= int64(2 * time.Hour)
+	across.Bytes = [2]uint64{900, 3000} // the largest flow
+	flows := []*pipeline.FlowRecord{inside, across}
+	check := func(t *testing.T, store Store) {
+		ctx := context.Background()
+		ov, err := store.QueryOverview(ctx, time.Hour)
+		must(t, err)
+		if ov.Metrics.TotalFlows != 1 {
+			t.Errorf("%d flows in total, want 1", ov.Metrics.TotalFlows)
+		}
+		if len(ov.Protocols) != 1 || ov.Protocols[0].Protocol != "tls" {
+			t.Errorf("protocols %+v, want tls only", ov.Protocols)
+		}
+		if len(ov.TopFlows) != 1 || ov.TopFlows[0].ApplicationProtocol != "tls" {
+			t.Errorf("top flows %+v, want tls only", ov.TopFlows)
+		}
+		list, err := store.QueryFlows(ctx, FlowFilter{StartNs: time.Now().Add(-time.Hour).UnixNano(), Page: 1, PageSize: 10})
+		must(t, err)
+		if list.Total != 2 {
+			t.Errorf("%d flows in the list, want 2", list.Total)
+		}
+	}
+	t.Run("mock", func(t *testing.T) {
+		store := NewMockStore(time.Now())
+		store.flows = nil
+		for _, f := range flows {
+			store.flows = append(store.flows, FromPipelineFlow(f))
+		}
+		check(t, store)
+	})
+	t.Run("clickhouse", func(t *testing.T) { check(t, overviewStore(t, "omniel_test_api_window", flows)) })
+}

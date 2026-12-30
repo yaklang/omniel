@@ -225,7 +225,7 @@ func (s *MockStore) QueryOverview(_ context.Context, window time.Duration) (Over
 	protoMap := map[string]*ProtocolStat{}
 	windowFlows := make([]Flow, 0, len(s.flows))
 	for _, fl := range s.flows {
-		if fl.LastSeenNs < startNs {
+		if fl.FirstSeenNs < startNs {
 			continue
 		}
 		windowFlows = append(windowFlows, fl)

@@ -171,6 +171,7 @@ type Overview struct {
 
 // FlowFilter defines query parameters for session retrieval.
 type FlowFilter struct {
+	startedNs   int64 // restrict the overview to flows that started since
 	StartNs     int64
 	EndNs       int64
 	IP          string
