@@ -311,3 +311,89 @@ func TestOpenStoreSetsTTL(t *testing.T) {
 		}
 	}
 }
+
+type recordSelectConn struct {
+	driver.Conn
+	queries []string
+	args    [][]any
+}
+
+func (c *recordSelectConn) Select(_ context.Context, dest any, query string, args ...any) error {
+	c.queries = append(c.queries, query)
+	c.args = append(c.args, slices.Clone(args))
+	if out, ok := dest.(*[]struct {
+		N uint64 `ch:"n"`
+	}); ok {
+		*out = []struct {
+			N uint64 `ch:"n"`
+		}{{N: 0}}
+	}
+	return nil
+}
+
+// A 32-, 40- or 64-hex query in list search matches both the corresponding
+// hash column and filename/URI/host substrings.
+func TestFilterWhereHexQuery(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		q    string
+		col  string
+	}{
+		{"md5", "0123456789ABCDEF0123456789abcdef", "md5"},
+		{"sha1", "0123456789abcdef0123456789abcdef01234567", "sha1"},
+		{"sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "sha256"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			where, args, err := (Filter{Query: c.q}).where()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(where, c.col+" = ?") {
+				t.Errorf("where %q missing %s match", where, c.col)
+			}
+			for _, field := range []string{"positionCaseInsensitive(filename, ?) > 0", "positionCaseInsensitive(uri, ?) > 0", "positionCaseInsensitive(host, ?) > 0"} {
+				if !strings.Contains(where, field) {
+					t.Errorf("where %q missing %s", where, field)
+				}
+			}
+			wantArgs := []any{strings.ToLower(c.q), c.q, c.q, c.q}
+			if !slices.Equal(args, wantArgs) {
+				t.Errorf("args = %v, want %v", args, wantArgs)
+			}
+		})
+	}
+	t.Run("non-hash", func(t *testing.T) {
+		where, args, err := (Filter{Query: "report.pdf"}).where()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(where, "md5") || strings.Contains(where, "sha1") || strings.Contains(where, "sha256") {
+			t.Errorf("where %q should not query hash columns", where)
+		}
+		if !slices.Equal(args, []any{"report.pdf", "report.pdf", "report.pdf"}) {
+			t.Errorf("args = %v", args)
+		}
+	})
+}
+
+// GET /api/v1/files/detail queries only sha256 = ?, never filename/URI/host.
+func TestDetailUsesExactSHA256Filter(t *testing.T) {
+	conn := &recordSelectConn{}
+	s := &Store{conn: conn, db: "omniel"}
+	hash := strings.Repeat("a", 64)
+	w := httptest.NewRecorder()
+	Handler(s, nil).ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/files/detail?sha256="+hash, nil))
+	if w.Code != 404 {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+	if len(conn.queries) == 0 {
+		t.Fatal("no queries recorded")
+	}
+	q := conn.queries[0]
+	if !strings.Contains(q, "WHERE sha256 = ?") || strings.Contains(q, "filename") || strings.Contains(q, "md5") {
+		t.Errorf("detail query = %q, want exact sha256 match only", q)
+	}
+	if len(conn.args[0]) != 1 || conn.args[0][0] != hash {
+		t.Errorf("detail args = %v, want [%s]", conn.args[0], hash)
+	}
+}

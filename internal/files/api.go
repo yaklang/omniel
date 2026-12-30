@@ -90,7 +90,7 @@ func (h *handler) detail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sha256 must be 64 hex digits"})
 		return
 	}
-	rows, total, err := h.store.List(r.Context(), Filter{Query: hash, Limit: maxSightings})
+	rows, total, err := h.store.List(r.Context(), Filter{SHA256: hash, Limit: maxSightings})
 	if err != nil {
 		writeError(w, err)
 		return
