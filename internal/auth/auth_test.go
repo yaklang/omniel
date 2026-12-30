@@ -1147,6 +1147,51 @@ func TestPasswordHash(t *testing.T) {
 	}
 }
 
+func TestPasswordLengthCountsRunes(t *testing.T) {
+	const r3 = "\u4e16" // 3-byte UTF-8 rune
+	for _, tc := range []struct {
+		name string
+		pw   string
+		ok   bool
+	}{
+		{"9 multibyte runes", strings.Repeat(r3, minPasswordLen-1), false},
+		{"10 multibyte runes", strings.Repeat(r3, minPasswordLen), true},
+		{"100 multibyte runes", strings.Repeat(r3, 100), true},
+		{"256 multibyte runes", strings.Repeat(r3, maxPasswordLen), true},
+		{"257 multibyte runes", strings.Repeat(r3, maxPasswordLen+1), false},
+		{"256 ascii chars", strings.Repeat("a", maxPasswordLen), true},
+		{"257 ascii chars", strings.Repeat("a", maxPasswordLen+1), false},
+	} {
+		err := validPassword(tc.pw)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: validPassword err=%v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+
+	pw100 := strings.Repeat(r3, 100)
+	pw257 := strings.Repeat(r3, maxPasswordLen+1)
+	if err := (Config{Dir: "x", TLS: TLSOff, SessionTTL: time.Hour, InitialAdminPassword: pw100}).Validate(); err != nil {
+		t.Errorf("Validate 100-rune password: %v", err)
+	}
+	if err := (Config{Dir: "x", TLS: TLSOff, SessionTTL: time.Hour, InitialAdminPassword: pw257}).Validate(); err == nil {
+		t.Error("Validate accepted 257-rune password")
+	}
+
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	if w := e.do("POST", "/api/v1/auth/users", admin, map[string]string{
+		"name": "utf8user", "role": "viewer", "password": pw100,
+	}); w.Code != http.StatusCreated {
+		t.Fatalf("create user with 100-rune password: %d %s", w.Code, w.Body)
+	}
+	e.mustLogin("utf8user", pw100)
+	if w := e.do("POST", "/api/v1/auth/users", admin, map[string]string{
+		"name": "toolong", "role": "viewer", "password": pw257,
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("create user with 257-rune password: %d, want 400", w.Code)
+	}
+}
+
 // flowStore answers GetFlow for a single Community ID.
 type flowStore struct {
 	api.Store

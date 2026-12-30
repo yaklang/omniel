@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -59,7 +60,7 @@ func checkPassword(phc, pw string) bool {
 var dummyHash = hashPassword("omniel-dummy-password")
 
 func validPassword(pw string) error {
-	if n := len([]rune(pw)); n < minPasswordLen || len(pw) > maxPasswordLen {
+	if n := utf8.RuneCountInString(pw); n < minPasswordLen || n > maxPasswordLen {
 		return fmt.Errorf("password must be %d to %d characters", minPasswordLen, maxPasswordLen)
 	}
 	return nil
