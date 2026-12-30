@@ -3,6 +3,7 @@ package detect
 import (
 	"bytes"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,6 +129,8 @@ func TestCleartextCredentials(t *testing.T) {
 		{"smtp data body auth plain", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250 ok\r\n"}, {0, "MAIL FROM:<a@b>\r\n"}, {1, "250 ok\r\n"}, {0, "RCPT TO:<c@d>\r\n"}, {1, "250 ok\r\n"}, {0, "DATA\r\n"}, {1, "354 go\r\n"}, {0, "AUTH PLAIN AGJvYgBzZWNyZXQ=\r\n.\r\n"}, {1, "250 ok\r\n"}}, ""},
 		{"smtp data body auth login", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250 ok\r\n"}, {0, "MAIL FROM:<a@b>\r\n"}, {1, "250 ok\r\n"}, {0, "RCPT TO:<c@d>\r\n"}, {1, "250 ok\r\n"}, {0, "DATA\r\n"}, {1, "354 go\r\n"}, {0, "AUTH LOGIN\r\n.\r\n"}, {1, "250 ok\r\n"}}, ""},
 		{"pop3 retr body pass line", 110, []msg{{1, "+OK hi\r\n"}, {0, "RETR 1\r\n"}, {1, "+OK\r\n"}, {1, "PASS secret\r\n.\r\n"}}, ""},
+		{"http doh", 80, []msg{{0, "GET /dns-query?dns=" + dnsQuery + " HTTP/1.1\r\nHost: a\r\nAuthorization: Basic Ym9iOnNlY3JldA==\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, "http basic auth"},
+		{"http doh response header", 80, []msg{{0, "GET /dns-query?dns=" + dnsQuery + " HTTP/1.1\r\nHost: a\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nAuthorization: Basic Ym9iOnNlY3JldA==\r\nContent-Length: 0\r\n\r\n"}}, ""},
 		{"http bearer", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer x\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, ""},
 	} {
 		got := run(sessionEvents(t, c.port, c.msgs...)...)
@@ -138,8 +141,8 @@ func TestCleartextCredentials(t *testing.T) {
 	}
 }
 
-// h2Headers returns SETTINGS and one header block on stream 1. The fields
-// alternate names and values.
+// h2Headers returns SETTINGS and one header block on stream 1, which stays
+// open. The fields alternate names and values.
 func h2Headers(t *testing.T, fields ...string) string {
 	t.Helper()
 	var out, block bytes.Buffer
@@ -153,14 +156,19 @@ func h2Headers(t *testing.T, fields ...string) string {
 	if err := fr.WriteSettings(); err != nil {
 		t.Fatal(err)
 	}
-	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
 		t.Fatal(err)
 	}
 	return out.String()
 }
 
+// dnsQuery is an A query for a.test in base64url.
+const dnsQuery = "AAABAAABAAAAAAAAAWEEdGVzdAAAAQAB"
+
 func TestCleartextCredentialsHTTP2(t *testing.T) {
 	const basic = "Basic Ym9iOnNlY3JldA=="
+	const dnsPath = "/dns-query?dns=" + dnsQuery
+	dnsMedia := []string{"content-type", "application/dns-message"}
 	for _, c := range []struct {
 		name, proto       string
 		client            int
@@ -172,17 +180,38 @@ func TestCleartextCredentialsHTTP2(t *testing.T) {
 		{"scheme case", "http2", 0, []string{"authorization", "bASIC  Ym9iOnNlY3JldA=="}, nil, "http basic auth"},
 		{"server seen first", "http2", 1, []string{"authorization", basic}, nil, "http basic auth"},
 		{"grpc", "grpc", 0, []string{"content-type", "application/grpc", "authorization", basic}, []string{"content-type", "application/grpc", "grpc-status", "0"}, "http basic auth"},
+		{"doh", "doh", 0, []string{":path", dnsPath, "authorization", basic}, dnsMedia, "http basic auth"},
+		{"doh proxy authorization", "doh", 0, []string{":path", dnsPath, "proxy-authorization", basic}, dnsMedia, "http basic auth"},
+		{"doh server seen first", "doh", 1, []string{":path", dnsPath, "authorization", basic}, dnsMedia, "http basic auth"},
+		{"doh other path", "doh", 0, []string{":path", "/v1/a?dns=" + dnsQuery, "authorization", basic}, dnsMedia, "http basic auth"},
+		{"doh post", "doh", 0, []string{":method", "POST", "content-type", "application/dns-message", "authorization", basic}, dnsMedia, "http basic auth"},
+		{"doh grpc", "doh", 0, []string{":path", dnsPath, "content-type", "application/grpc", "authorization", basic}, dnsMedia, "http basic auth"},
+		{"doh bearer", "doh", 0, []string{":path", dnsPath, "authorization", "Bearer x"}, dnsMedia, ""},
+		{"doh response header", "doh", 0, []string{":path", dnsPath}, append([]string{"authorization", basic}, dnsMedia...), ""},
 		{"bearer", "http2", 0, []string{"authorization", "Bearer x"}, nil, ""},
 		{"other scheme", "http2", 0, []string{"authorization", "Basically x"}, nil, ""},
 		{"other header", "http2", 0, []string{"x-note", basic}, nil, ""},
 		{"no credentials", "http2", 0, nil, nil, ""},
 		{"response header", "http2", 0, nil, []string{"authorization", basic}, ""},
 	} {
-		request := append([]string{":method", "GET", ":scheme", "http", ":authority", "a.test", ":path", "/"}, c.request...)
+		// A case may start with its own method and path.
+		request := []string{":scheme", "http", ":authority", "a.test"}
+		if !slices.Contains(c.request, ":method") {
+			request = append(request, ":method", "GET")
+		}
+		if !slices.Contains(c.request, ":path") {
+			request = append(request, ":path", "/")
+		}
+		request = append(request, c.request...)
 		response := append([]string{":status", "200"}, c.response...)
-		events := sessionEvents(t, 80,
-			msg{c.client, http2.ClientPreface + h2Headers(t, request...)},
-			msg{1 - c.client, h2Headers(t, response...)})
+		msgs := []msg{
+			{c.client, http2.ClientPreface + h2Headers(t, request...)},
+			{1 - c.client, h2Headers(t, response...)}}
+		if c.client == 1 {
+			// An empty SETTINGS frame from the server arrives first.
+			msgs = append([]msg{{0, unhex("000000040000000000")}}, msgs...)
+		}
+		events := sessionEvents(t, 80, msgs...)
 		blocks := 0
 		for _, e := range events {
 			if e.Protocol == c.proto && e.Status == "decoded" && e.Session["Headers"] != nil {

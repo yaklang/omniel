@@ -19,7 +19,7 @@ func BuiltinRules() []Rule {
 		{ID: 9100003, Signature: "OMNIEL TLS ClientHello on non-standard port", Category: "Suspicious encrypted channel", Severity: SeverityLow, Protocols: []string{"tls"}, Event: tlsOddPort},
 		{ID: 9100004, Signature: "OMNIEL SMB executable written to remote share", Category: "Lateral movement", Severity: SeverityMedium, Protocols: []string{"smb2"}, Event: smbExecutableWrite},
 		{ID: 9100005, Signature: "OMNIEL SMB PsExec-style service pipe opened", Category: "Lateral movement", Severity: SeverityHigh, Protocols: []string{"smb2"}, Event: smbRemoteExecPipe},
-		{ID: 9100006, Signature: "OMNIEL Cleartext credentials", Category: "Credential exposure", Severity: SeverityMedium, Protocols: []string{"ftp", "pop3", "imap", "smtp", "http", "http2", "grpc"}, Event: cleartextCredentials},
+		{ID: 9100006, Signature: "OMNIEL Cleartext credentials", Category: "Credential exposure", Severity: SeverityMedium, Protocols: []string{"ftp", "pop3", "imap", "smtp", "http", "http2", "grpc", "doh"}, Event: cleartextCredentials},
 		{ID: 9100007, Signature: "OMNIEL ICS write or control command", Category: "ICS control", Severity: SeverityMedium, Protocols: []string{"modbus", "s7comm", "dnp3"}, Event: icsWrite},
 		{ID: 9100008, Signature: "OMNIEL Large upload to external host", Category: "Possible exfiltration", Severity: SeverityLow, Flow: largeUpload},
 	}
@@ -226,7 +226,19 @@ func smbCreate(e *Event, match func(name string, f map[string]any) (string, bool
 // the mechanism and never the secret.
 func cleartextCredentials(e *Event) (string, bool) {
 	raw := e.Raw
-	switch e.Protocol {
+	protocol := e.Protocol
+	if protocol == "doh" {
+		// Shark relabels HTTP messages of either version that carry DNS.
+		switch {
+		case e.Session["HTTP Version"] == "2":
+			protocol = "http2"
+		case bytes.HasPrefix(raw, []byte("HTTP/")): // response
+			return "", false
+		default:
+			protocol = "http"
+		}
+	}
+	switch protocol {
 	case "http2", "grpc":
 		// Shark decodes the header block into Session. Raw holds HPACK.
 		if e.Direction != e.Session["Client Direction"] {
