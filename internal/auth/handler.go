@@ -148,8 +148,9 @@ var errUnauthenticated = errors.New("authentication required")
 func (s *Service) authenticate(r *http.Request) (principal, error) {
 	now := s.now()
 	if h := r.Header.Get("Authorization"); h != "" {
-		secret, ok := strings.CutPrefix(h, "Bearer ")
-		if !ok || !strings.HasPrefix(secret, tokenPrefix) {
+		scheme, rest, ok := strings.Cut(h, " ")
+		secret := strings.TrimLeft(rest, " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") || !strings.HasPrefix(secret, tokenPrefix) {
 			return principal{}, errors.New("unsupported Authorization header, use Bearer " + tokenPrefix + "...")
 		}
 		u, id, ok := s.users.byToken(secret, now)

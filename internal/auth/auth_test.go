@@ -788,6 +788,52 @@ func TestAPITokens(t *testing.T) {
 	}
 }
 
+func TestBearerHeaderSchemeAndSpaces(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	ana := e.addUser(admin, "ana", RoleAnalyst)
+
+	var tok newToken
+	w := e.do("POST", "/api/v1/auth/tokens", ana, map[string]any{"name": "bearer-case"})
+	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &tok) != nil {
+		t.Fatalf("create token: %d %s", w.Code, w.Body)
+	}
+
+	for _, header := range []string{
+		"Bearer " + tok.Secret,
+		"bearer " + tok.Secret,
+		"BEARER " + tok.Secret,
+		"bEaReR " + tok.Secret,
+		"Bearer  " + tok.Secret,
+		"bearer   " + tok.Secret,
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/auth/me", nil)
+		r.Header.Set("Authorization", header)
+		rw := httptest.NewRecorder()
+		e.h.ServeHTTP(rw, r)
+		if rw.Code != http.StatusOK {
+			t.Errorf("Authorization %q: got %d, want 200 (%s)", header, rw.Code, rw.Body)
+		}
+	}
+
+	for _, header := range []string{
+		"Bearer",
+		"Bearer" + tok.Secret,
+		"Bearer   ",
+		"Bearer\t" + tok.Secret,
+		"Basic " + tok.Secret,
+		"Bearer not-a-token",
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/auth/me", nil)
+		r.Header.Set("Authorization", header)
+		rw := httptest.NewRecorder()
+		e.h.ServeHTTP(rw, r)
+		if rw.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: got %d, want 401", header, rw.Code)
+		}
+	}
+}
+
 func TestAuditEndpoint(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
