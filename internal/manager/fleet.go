@@ -242,7 +242,7 @@ func (f *fleet) locate(ctx context.Context, communityID string, q pcapstore.Quer
 		params["vlan"] = fmt.Sprint(*q.VLAN)
 	}
 	if q.StartNs > 0 {
-		where += " AND ts >= fromUnixTimestamp64Nano({start:Int64}) - INTERVAL 1 HOUR"
+		where += " AND (toUnixTimestamp64Nano(ts) + duration_ns) >= {start:Int64}"
 		params["start"] = fmt.Sprint(q.StartNs)
 	}
 	if q.EndNs > 0 {
