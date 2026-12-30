@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -788,6 +789,52 @@ func TestAPITokens(t *testing.T) {
 	}
 }
 
+func TestBearerHeaderSchemeAndSpaces(t *testing.T) {
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	ana := e.addUser(admin, "ana", RoleAnalyst)
+
+	var tok newToken
+	w := e.do("POST", "/api/v1/auth/tokens", ana, map[string]any{"name": "bearer-case"})
+	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &tok) != nil {
+		t.Fatalf("create token: %d %s", w.Code, w.Body)
+	}
+
+	for _, header := range []string{
+		"Bearer " + tok.Secret,
+		"bearer " + tok.Secret,
+		"BEARER " + tok.Secret,
+		"bEaReR " + tok.Secret,
+		"Bearer  " + tok.Secret,
+		"bearer   " + tok.Secret,
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/auth/me", nil)
+		r.Header.Set("Authorization", header)
+		rw := httptest.NewRecorder()
+		e.h.ServeHTTP(rw, r)
+		if rw.Code != http.StatusOK {
+			t.Errorf("Authorization %q: got %d, want 200 (%s)", header, rw.Code, rw.Body)
+		}
+	}
+
+	for _, header := range []string{
+		"Bearer",
+		"Bearer" + tok.Secret,
+		"Bearer   ",
+		"Bearer\t" + tok.Secret,
+		"Basic " + tok.Secret,
+		"Bearer not-a-token",
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/auth/me", nil)
+		r.Header.Set("Authorization", header)
+		rw := httptest.NewRecorder()
+		e.h.ServeHTTP(rw, r)
+		if rw.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: got %d, want 401", header, rw.Code)
+		}
+	}
+}
+
 func TestAuditEndpoint(t *testing.T) {
 	e := newEnv(t)
 	admin := e.mustLogin("admin", adminPW)
@@ -997,6 +1044,95 @@ func TestSelfSignedKeepsMismatchedPair(t *testing.T) {
 	}
 }
 
+func TestSelfSignedReplacesInvalidValidity(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		createdAt time.Time
+	}{
+		{"expired", now.AddDate(-11, 0, 0)},
+		{"not yet valid", now.Add(24 * time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			oldCert, err := loadSelfSigned(dir, tc.createdAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := loadSelfSigned(dir, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(oldCert.Certificate[0], got.Certificate[0]) {
+				t.Fatal("invalid self-signed certificate was reused")
+			}
+			leaf, err := x509.ParseCertificate(got.Certificate[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+				t.Fatalf("regenerated certificate [%s, %s] not valid at %s", leaf.NotBefore, leaf.NotAfter, now)
+			}
+			again, err := loadSelfSigned(dir, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Certificate[0], again.Certificate[0]) {
+				t.Error("regenerated certificate not reused")
+			}
+		})
+	}
+
+	// A start before the clock is set must not replace a good certificate.
+	unset := t.TempDir()
+	good, err := loadSelfSigned(unset, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, clock := range []time.Time{time.Unix(60, 0), clockFloor.Add(-time.Second), now} {
+		got, err := loadSelfSigned(unset, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(good.Certificate[0], got.Certificate[0]) {
+			t.Fatalf("certificate replaced with the clock at %s", clock)
+		}
+	}
+
+	// Open replaces an expired certificate so strict TLS clients can connect.
+	dir := t.TempDir()
+	if _, err := loadSelfSigned(dir, now.AddDate(-11, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(Config{Dir: dir, TLS: TLSSelfSigned, SessionTTL: time.Hour, InitialAdminPassword: adminPW})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: s.Handler(api.NewServer(api.ServerConfig{}))}
+	go srv.Serve(s.Listener(ln))
+	defer srv.Close()
+
+	certPEM, err := os.ReadFile(filepath.Join(dir, "tls.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("append regenerated cert")
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+	resp, err := client.Get("https://" + ln.Addr().String() + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("https with regenerated certificate: %v", err)
+	}
+	resp.Body.Close()
+}
+
 func TestConfigValidation(t *testing.T) {
 	for _, c := range []Config{
 		{Dir: "", TLS: TLSOff, SessionTTL: time.Hour},
@@ -1024,6 +1160,51 @@ func TestPasswordHash(t *testing.T) {
 	}
 	if randomPassword() == randomPassword() || validPassword(randomPassword()) != nil {
 		t.Fatal("random password")
+	}
+}
+
+func TestPasswordLengthCountsRunes(t *testing.T) {
+	const r3 = "\u4e16" // 3-byte UTF-8 rune
+	for _, tc := range []struct {
+		name string
+		pw   string
+		ok   bool
+	}{
+		{"9 multibyte runes", strings.Repeat(r3, minPasswordLen-1), false},
+		{"10 multibyte runes", strings.Repeat(r3, minPasswordLen), true},
+		{"100 multibyte runes", strings.Repeat(r3, 100), true},
+		{"256 multibyte runes", strings.Repeat(r3, maxPasswordLen), true},
+		{"257 multibyte runes", strings.Repeat(r3, maxPasswordLen+1), false},
+		{"256 ascii chars", strings.Repeat("a", maxPasswordLen), true},
+		{"257 ascii chars", strings.Repeat("a", maxPasswordLen+1), false},
+	} {
+		err := validPassword(tc.pw)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: validPassword err=%v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+
+	pw100 := strings.Repeat(r3, 100)
+	pw257 := strings.Repeat(r3, maxPasswordLen+1)
+	if err := (Config{Dir: "x", TLS: TLSOff, SessionTTL: time.Hour, InitialAdminPassword: pw100}).Validate(); err != nil {
+		t.Errorf("Validate 100-rune password: %v", err)
+	}
+	if err := (Config{Dir: "x", TLS: TLSOff, SessionTTL: time.Hour, InitialAdminPassword: pw257}).Validate(); err == nil {
+		t.Error("Validate accepted 257-rune password")
+	}
+
+	e := newEnv(t)
+	admin := e.mustLogin("admin", adminPW)
+	if w := e.do("POST", "/api/v1/auth/users", admin, map[string]string{
+		"name": "utf8user", "role": "viewer", "password": pw100,
+	}); w.Code != http.StatusCreated {
+		t.Fatalf("create user with 100-rune password: %d %s", w.Code, w.Body)
+	}
+	e.mustLogin("utf8user", pw100)
+	if w := e.do("POST", "/api/v1/auth/users", admin, map[string]string{
+		"name": "toolong", "role": "viewer", "password": pw257,
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("create user with 257-rune password: %d, want 400", w.Code)
 	}
 }
 

@@ -16,31 +16,59 @@ import (
 	"time"
 )
 
-// loadSelfSigned reuses dir/tls.crt and dir/tls.key, creating them on first
-// start, so browsers keep their certificate exception across restarts. A file
-// cut short by an interrupted first start counts as missing.
+// clockFloor predates every release. A clock behind it has not been set yet,
+// as on a device that boots without a battery-backed clock.
+var clockFloor = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// loadSelfSigned reuses dir/tls.crt and dir/tls.key while the certificate is
+// valid at now, creating them on first start or once invalid, so browsers keep
+// their certificate exception across restarts. While the clock is not set, a
+// certificate that looks not yet valid is kept: it becomes valid once the
+// clock is, and one made now would be expired by then. A file cut short by an
+// interrupted first start counts as missing.
 func loadSelfSigned(dir string, now time.Time) (tls.Certificate, error) {
 	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-	if !errors.Is(err, os.ErrNotExist) && !partialPEM(certPath) && !partialPEM(keyPath) {
-		return cert, err
+	if err == nil {
+		if reusableAt(cert, now) {
+			return cert, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) && !partialPEM(certPath) && !partialPEM(keyPath) {
+		return tls.Certificate{}, err
 	}
 	certPEM, keyPEM, err := selfSigned(now)
 	if err != nil {
-		return cert, err
+		return tls.Certificate{}, err
 	}
 	// Without the old certificate, an interruption from here on leaves a
 	// missing or partial file, never a complete pair that does not match.
 	if err := os.Remove(certPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return cert, err
+		return tls.Certificate{}, err
 	}
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
-		return cert, err
+		return tls.Certificate{}, err
 	}
 	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
-		return cert, err
+		return tls.Certificate{}, err
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+func reusableAt(cert tls.Certificate, now time.Time) bool {
+	leaf := cert.Leaf
+	if leaf == nil {
+		if len(cert.Certificate) == 0 {
+			return false
+		}
+		var err error
+		if leaf, err = x509.ParseCertificate(cert.Certificate[0]); err != nil {
+			return false
+		}
+	}
+	if now.Before(leaf.NotBefore) {
+		return now.Before(clockFloor)
+	}
+	return !now.After(leaf.NotAfter)
 }
 
 // partialPEM reports whether the file at path is readable but holds no
