@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -354,14 +355,16 @@ func TestEveReaderResumeFileGoneBeforeLog(t *testing.T) {
 	if err := r.resume(tail); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	h.waitSIDs(1, 2)
 	h.append(eveLine(3))
-	for range 2 {
-		if switched, err := r.follow(context.Background(), tail); err != nil || !switched {
-			t.Fatalf("switched %v, err %v", switched, err)
-		}
-		if err := r.drain(context.Background(), tail); err != nil {
-			t.Fatal(err)
-		}
+	if switched, err := r.follow(context.Background(), tail); err != nil || !switched {
+		t.Fatalf("switched %v, err %v", switched, err)
+	}
+	if err := r.drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
 	}
 	h.waitSIDs(1, 2, 3)
 }
@@ -1147,4 +1150,916 @@ func TestEveReaderCopyTruncatedTwiceWhileWaiting(t *testing.T) {
 	h.read(db)
 	h.read(db)
 	h.waitSIDs(1, 2, 3, 4)
+}
+
+// Many rotated files are read sequentially without holding a descriptor per file.
+func TestEveReaderManyRotationsLowFDLimit(t *testing.T) {
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("/proc/self/fd unavailable:", err)
+	}
+	var orig syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+		t.Skip("getrlimit unavailable:", err)
+	}
+
+	h := newEveHarness(t)
+	base := time.Now().Add(-2 * time.Hour)
+	h.append(eveLine(1))
+	if err := os.Chtimes(h.path, base, base); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	if err := os.Rename(h.path, h.path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	const rotated = 40
+	want := []int{1}
+	for i := 1; i <= rotated; i++ {
+		p := fmt.Sprintf("%s.%03d", h.path, i)
+		h.write(p, os.O_TRUNC, eveLine(i+1))
+		mt := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, i+1)
+	}
+	h.append(eveLine(rotated + 2))
+	mt := base.Add(time.Duration(rotated+1) * time.Second)
+	if err := os.Chtimes(h.path, mt, mt); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, rotated+2)
+
+	low := orig
+	low.Cur = uint64(len(fds) + 15)
+	if low.Cur >= orig.Cur {
+		t.Skip("current RLIMIT_NOFILE is already low")
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig) })
+
+	h.start()
+	defer h.stop()
+	h.waitSIDs(want...)
+}
+
+// A rotated file that temporarily cannot be opened is not skipped past the checkpoint.
+func TestEveReaderUnreadableRotatedFilePreserved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	h.rotate(base)
+	h.append(eveLine(2))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(3))
+
+	unreadable := h.path + ".1"
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	if err := r.Run(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run err = %v, want open error for unreadable rotated file", err)
+	}
+
+	if err := os.Chmod(unreadable, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3)
+}
+
+// When only one descriptor remains, opening eve.json succeeds while reading
+// the directory fails with EMFILE. Both follow and locate must return the
+// error and keep the checkpoint instead of skipping rotated files.
+func TestEveReaderDirectoryReadFDLimitPreservesCheckpoint(t *testing.T) {
+	var orig syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+		t.Skip("getrlimit unavailable:", err)
+	}
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("/proc/self/fd unavailable:", err)
+	}
+	low := orig
+	low.Cur = uint64(len(fds) + 32)
+	if low.Cur >= orig.Cur {
+		t.Skip("current RLIMIT_NOFILE is already low")
+	}
+
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	if err := os.Chtimes(h.path, base, base); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+
+	h.rotate(base)
+	h.append(eveLine(2))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(3))
+	if err := os.Chtimes(h.path, base.Add(2*time.Minute), base.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(h.path, h.path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(4))
+	if err := os.Chtimes(h.path, base.Add(3*time.Minute), base.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig) }()
+
+	// Exhaust descriptors until EMFILE, then free exactly one so os.Open(r.Path)
+	// succeeds while directory enumeration fails.
+	var held []*os.File
+	releaseAll := func() {
+		for _, f := range held {
+			f.Close()
+		}
+		held = nil
+	}
+	defer releaseAll()
+	for {
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			break
+		}
+		held = append(held, f)
+	}
+	if len(held) == 0 {
+		t.Fatal("failed to reserve any descriptors")
+	}
+	held[len(held)-1].Close()
+	held = held[:len(held)-1]
+
+	if _, err := r.follow(context.Background(), tail); err == nil {
+		t.Fatal("follow succeeded despite EMFILE during directory enumeration")
+	}
+
+	// Exhaust the remaining descriptor after closing tail so locate hits EMFILE
+	// when reading the directory, and verify it propagates the error without
+	// advancing the checkpoint.
+	tail.close()
+	for {
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			break
+		}
+		held = append(held, f)
+	}
+	if err := r.locate(tail); err == nil {
+		t.Fatal("locate succeeded despite EMFILE during directory enumeration")
+	}
+
+	releaseAll()
+	_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig)
+
+	h.start()
+	h.waitSIDs(1, 2, 3, 4)
+	h.stop()
+}
+
+// Files read in one pass are told apart by path, even if they start alike.
+func TestEveReaderSharedPrefixIndependentFiles(t *testing.T) {
+	data, err := os.ReadFile("testdata/eve.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, _, ok := bytes.Cut(data, []byte("\n"))
+	if !ok {
+		t.Fatal("missing newline in testdata/eve.json")
+	}
+	longLine := func(sid int) string {
+		s := strings.Replace(string(sample), `"signature_id":2046045`, fmt.Sprintf(`"signature_id":%d`, sid), 1)
+		if !strings.Contains(s, fmt.Sprintf(`"signature_id":%d`, sid)) {
+			t.Fatal("sample did not contain expected signature_id")
+		}
+		return s + "\n"
+	}
+	if longLine(1)[:eveHeadSize] != longLine(3)[:eveHeadSize] {
+		t.Fatal("test lines do not share the first eveHeadSize bytes")
+	}
+
+	t.Run("single catch-up", func(t *testing.T) {
+		h := newEveHarness(t)
+		base := time.Now().Add(-time.Hour)
+		h.append(longLine(1))
+		if err := os.Chtimes(h.path, base, base); err != nil {
+			t.Fatal(err)
+		}
+		h.start()
+		h.waitSIDs(1)
+		h.stop()
+
+		h.rotate(base)
+		h.append(eveLine(2))
+		h.rotate(base.Add(time.Minute))
+		h.append(longLine(3))
+		if err := os.Chtimes(h.path, base.Add(2*time.Minute), base.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(h.path, h.path+".0"); err != nil {
+			t.Fatal(err)
+		}
+		h.append(eveLine(4))
+		if err := os.Chtimes(h.path, base.Add(3*time.Minute), base.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		h.start()
+		h.waitSIDs(1, 2, 3, 4)
+		h.stop()
+	})
+}
+
+// First start without a checkpoint skips pre-existing archives even when they
+// are unreadable, and still reads alerts from the current eve.json.
+func TestEveReaderFirstStartSkipsUnreadableArchive(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	for _, sameTime := range []bool{false, true} {
+		name := "older archive"
+		if sameTime {
+			name = "same mtime archive"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newEveHarness(t)
+			now := time.Now()
+			archive := h.path + ".1.gz"
+			h.write(archive, os.O_TRUNC, "\x1f\x8b\x08\x00unreadable")
+			h.append(eveLine(1))
+			if sameTime {
+				if err := os.Chtimes(archive, now, now); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(h.path, now, now); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				old := now.Add(-time.Hour)
+				if err := os.Chtimes(archive, old, old); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(h.path, now, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(archive, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(archive, 0o644) })
+
+			h.start()
+			h.waitSIDs(1)
+			// Rotate eve.json with the same mtime; follow and restarts must
+			// continue skipping the unreadable pre-existing archive.
+			h.rotate(now)
+			h.append(eveLine(2))
+			if err := os.Chtimes(h.path, now, now); err != nil {
+				t.Fatal(err)
+			}
+			h.waitSIDs(1, 2)
+			h.stop()
+
+			for i := range 2 {
+				h.rotate(now)
+				h.append(eveLine(3 + i))
+				if err := os.Chtimes(h.path, now, now); err != nil {
+					t.Fatal(err)
+				}
+				h.start()
+				want := []int{1, 2, 3}
+				if i == 1 {
+					want = append(want, 4)
+				}
+				h.waitSIDs(want...)
+				h.stop()
+			}
+
+			// A newly rotated log that becomes unreadable after startup must
+			// still fail rather than being treated as a skipped archive.
+			h.rotate(now)
+			h.append(eveLine(5))
+			h.rotate(now.Add(time.Minute))
+			h.append(eveLine(6))
+			if err := os.Chtimes(h.path, now.Add(2*time.Minute), now.Add(2*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			newRotated := h.path + ".1"
+			if err := os.Chmod(newRotated, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(newRotated, 0o644) })
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+			if err := r.Run(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Run err = %v, want permission error for newly rotated unreadable log", err)
+			}
+			if err := os.Chmod(newRotated, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			h.start()
+			h.waitSIDs(1, 2, 3, 4, 5, 6)
+			h.stop()
+		})
+	}
+}
+
+// Failing to open a rotated log must not advance CaughtUp, or reporting windows
+// would move past alerts that have not yet been stored.
+func TestEveReaderUnreadableRotatedDoesNotAdvanceCaughtUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	h := newEveHarness(t)
+	base := time.Now().Add(-2 * time.Hour)
+	h.append(eveLine(1))
+	if err := os.Chtimes(h.path, base, base); err != nil {
+		t.Fatal(err)
+	}
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	h.waitSIDs(1)
+	for r.CaughtUp().IsZero() {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	before := r.CaughtUp()
+
+	h.rotate(base)
+	h.append(eveLine(2))
+	h.rotate(base.Add(time.Hour))
+	h.append(eveLine(3))
+
+	unreadable := h.path + ".1"
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+	// Same reader instance keeps its previous CaughtUp on error.
+	runCtx, runCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer runCancel()
+	if err := r.Run(runCtx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run err = %v, want open error", err)
+	}
+	if got := r.CaughtUp(); !got.Equal(before) {
+		t.Fatalf("CaughtUp advanced on error: got %v, want %v", got, before)
+	}
+
+	// A fresh reader instance stays zero on error.
+	fresh := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	freshCtx, freshCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer freshCancel()
+	if err := fresh.Run(freshCtx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fresh Run err = %v, want open error", err)
+	}
+	if got := fresh.CaughtUp(); !got.IsZero() {
+		t.Fatalf("fresh CaughtUp advanced on error: got %v, want zero", got)
+	}
+
+	// Once readable again, all alerts are delivered and CaughtUp advances.
+	if err := os.Chmod(unreadable, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recCtx, recCancel := context.WithCancel(context.Background())
+	recDone := make(chan error, 1)
+	go func() { recDone <- r.Run(recCtx) }()
+	h.waitSIDs(1, 2, 3)
+	for !r.CaughtUp().After(before) {
+		time.Sleep(time.Millisecond)
+	}
+	recCancel()
+	<-recDone
+}
+
+// While eve.json itself cannot be read, reporting of other alerts goes on.
+func TestEveReaderUnreadableLogCaughtUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%v", resumed), func(t *testing.T) {
+			h := newEveHarness(t)
+			h.append(eveLine(1))
+			if resumed {
+				h.start()
+				h.waitSIDs(1)
+				h.stop()
+			}
+			if err := os.Chmod(h.path, 0); err != nil {
+				t.Fatal(err)
+			}
+			r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if err := r.Run(ctx); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("Run err = %v, want permission error", err)
+			}
+			if r.CaughtUp().IsZero() {
+				t.Fatal("CaughtUp is zero")
+			}
+		})
+	}
+}
+
+// A checkpoint that cannot be read is not replaced.
+func TestEveReaderUnreadableCheckpoint(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	h := newEveHarness(t)
+	base := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.rotate(base)
+	h.append(eveLine(3))
+
+	checkpoint := filepath.Join(h.dir, "eve.pos")
+	if err := os.Chmod(checkpoint, 0); err != nil {
+		t.Fatal(err)
+	}
+	r := &EveReader{Path: h.path, Checkpoint: checkpoint, Sink: h.sink}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := r.Run(ctx); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Run err = %v, want permission error", err)
+	}
+	if err := os.Chmod(checkpoint, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3)
+}
+
+// The log is followed in a directory that cannot be listed.
+func TestEveReaderUnlistableDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	if err := os.Chmod(h.dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(h.dir, 0o700) })
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2)
+}
+
+// setMode changes the mode of path until the test ends.
+func (h *eveHarness) setMode(path string, mode os.FileMode) {
+	h.t.Helper()
+	if os.Geteuid() == 0 {
+		h.t.Skip("root ignores file permissions")
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { os.Chmod(path, fi.Mode()) })
+}
+
+// fails runs a new reader that must stop with a permission error, and reports
+// whether it had caught up.
+func (h *eveHarness) fails() bool {
+	h.t.Helper()
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Poll: 2 * time.Millisecond, Sink: h.sink}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.Run(ctx); !errors.Is(err, os.ErrPermission) {
+		h.t.Fatalf("Run err = %v, want permission error", err)
+	}
+	return !r.CaughtUp().IsZero()
+}
+
+// After rotation, files that cannot be ruled out as unread keep the checkpoint
+// and CaughtUp where they are.
+func TestEveReaderRotatedNotRuledOut(t *testing.T) {
+	for name, block := range map[string]func(h *eveHarness) (path string, mode os.FileMode){
+		"same time":  func(h *eveHarness) (string, os.FileMode) { return h.path + ".1", 0 },
+		"directory":  func(h *eveHarness) (string, os.FileMode) { return h.dir, 0o300 },
+		"checkpoint": func(h *eveHarness) (string, os.FileMode) { return filepath.Join(h.dir, "eve.pos"), 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newEveHarness(t)
+			at := time.Now().Add(-time.Hour)
+			h.append(eveLine(1))
+			if err := os.Chtimes(h.path, at, at); err != nil {
+				t.Fatal(err)
+			}
+			h.start()
+			h.waitSIDs(1)
+			h.stop()
+			h.rotate(at)
+			h.append(eveLine(2))
+			h.rotate(at)
+			h.append(eveLine(3))
+
+			path, mode := block(h)
+			h.setMode(path, mode)
+			for range 2 {
+				if h.fails() {
+					t.Fatal("caught up")
+				}
+			}
+			h.waitSIDs(1)
+			if err := os.Chmod(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h.start()
+			defer h.stop()
+			h.waitSIDs(1, 2, 3)
+		})
+	}
+}
+
+// Files that were unreadable before the first start, and compressed ones, do
+// not hold back eve.json, whatever their time.
+func TestEveReaderUnreadableArchives(t *testing.T) {
+	for _, suffix := range []string{".1.gz", ".old"} {
+		for _, after := range []time.Duration{0, time.Second, time.Hour} {
+			t.Run(fmt.Sprintf("%s/%v", suffix, after), func(t *testing.T) {
+				h := newEveHarness(t)
+				h.write(h.path+suffix, 0, eveLine(100))
+				h.append(eveLine(1))
+				fi, err := os.Stat(h.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				at := fi.ModTime().Add(after)
+				if err := os.Chtimes(h.path+suffix, at, at); err != nil {
+					t.Fatal(err)
+				}
+				h.setMode(h.path+suffix, 0)
+				h.start()
+				h.waitSIDs(1)
+				h.stop()
+				h.append(eveLine(2))
+				h.start()
+				h.waitSIDs(1, 2)
+				h.rotate(time.Now())
+				h.append(eveLine(3))
+				h.waitSIDs(1, 2, 3)
+				h.stop()
+				h.append(eveLine(4))
+				h.start()
+				defer h.stop()
+				h.waitSIDs(1, 2, 3, 4)
+			})
+		}
+	}
+}
+
+// A rotated file that was read before may become unreadable.
+func TestEveReaderReadFileBecomesUnreadable(t *testing.T) {
+	h := newEveHarness(t)
+	at := time.Now().Add(-time.Hour)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.rotate(at)
+	h.write(h.path+".new", 0, eveLine(2))
+	if err := os.Chtimes(h.path+".new", at, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(h.path+".new", h.path); err != nil {
+		t.Fatal(err)
+	}
+	h.waitSIDs(1, 2)
+	h.stop()
+	h.setMode(h.path+".1", 0)
+	h.start()
+	defer h.stop()
+	h.append(eveLine(3))
+	h.waitSIDs(1, 2, 3)
+}
+
+// While eve.json is missing or unreadable after rotation, the rotated files are
+// read, and only then has the reader caught up.
+func TestEveReaderRotatedWithoutLog(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		for _, running := range []bool{true, false} {
+			t.Run(fmt.Sprintf("missing=%v/running=%v", missing, running), func(t *testing.T) {
+				h := newEveHarness(t)
+				base := time.Now().Add(-time.Hour)
+				h.append(eveLine(1))
+				if err := os.Chtimes(h.path, base, base); err != nil {
+					t.Fatal(err)
+				}
+				var r *EveReader
+				r = &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: sinkFunc(func(a *Alert) error {
+					if a.SignatureID > 1 && !r.CaughtUp().IsZero() {
+						t.Errorf("caught up before alert %d", a.SignatureID)
+					}
+					return h.sink.WriteAlert(a)
+				})}
+				tail := &eveTail{}
+				defer tail.close()
+				ctx := context.Background()
+				if err := r.resume(tail); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.drain(ctx, tail); err != nil {
+					t.Fatal(err)
+				}
+				h.rotate(base)
+				h.append(eveLine(2))
+				h.rotate(base.Add(time.Minute))
+				if !missing {
+					h.append(eveLine(3))
+					h.setMode(h.path, 0)
+				}
+				if running {
+					for {
+						switched, err := r.follow(ctx, tail)
+						if !switched {
+							if missing && err != nil || !missing && !errors.Is(err, errLog) {
+								t.Fatalf("follow: %v", err)
+							}
+							break
+						}
+						if err := r.drain(ctx, tail); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else {
+					runCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+					defer cancel()
+					err := r.Run(runCtx)
+					if missing != errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("Run: %v", err)
+					}
+					if r.CaughtUp().IsZero() {
+						t.Fatal("not caught up")
+					}
+				}
+				h.waitSIDs(1, 2)
+				if missing {
+					h.append(eveLine(3))
+				} else if err := os.Chmod(h.path, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				tail.close()
+				h.start()
+				defer h.stop()
+				h.waitSIDs(1, 2, 3)
+			})
+		}
+	}
+}
+
+// A symbolic link whose target cannot be reached does not hold back eve.json,
+// whether it was there before the first start or appeared later.
+func TestEveReaderUnreachableLink(t *testing.T) {
+	for _, target := range []string{"no access", "loop"} {
+		for _, before := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/before=%v", target, before), func(t *testing.T) {
+				h := newEveHarness(t)
+				link := func() {
+					to := h.path + ".old"
+					if target == "no access" {
+						dir := t.TempDir()
+						to = filepath.Join(dir, "eve.json")
+						h.write(to, 0, eveLine(100))
+						h.setMode(dir, 0)
+					}
+					if err := os.Symlink(to, h.path+".old"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if before {
+					link()
+				}
+				h.append(eveLine(1))
+				h.start()
+				h.waitSIDs(1)
+				if !before {
+					link()
+				}
+				h.rotate(time.Now())
+				h.append(eveLine(2))
+				h.waitSIDs(1, 2)
+				h.stop()
+				h.append(eveLine(3))
+				h.start()
+				defer h.stop()
+				h.waitSIDs(1, 2, 3)
+			})
+		}
+	}
+}
+
+// An eve.json that was empty, then copied and truncated, and can no longer be
+// opened does not hide the copy, whether the reader was running or stopped.
+func TestEveReaderCopyTruncateThenUnreadable(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("running=%v", running), func(t *testing.T) {
+			h := newEveHarness(t)
+			h.append(eveLine(1))
+			r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+			tail := &eveTail{}
+			defer func() { tail.close() }()
+			ctx := context.Background()
+			pass := func() error {
+				for {
+					if err := r.drain(ctx, tail); err != nil {
+						return err
+					}
+					if switched, err := r.follow(ctx, tail); !switched {
+						return err
+					}
+				}
+			}
+			if err := r.resume(tail); err != nil {
+				t.Fatal(err)
+			}
+			if err := pass(); err != nil {
+				t.Fatal(err)
+			}
+			h.rotate(time.Now())
+			h.append("")
+			if err := pass(); err != nil {
+				t.Fatal(err)
+			}
+			h.waitSIDs(1)
+
+			h.append(eveLine(2))
+			h.copyTruncate(h.path+".copy", time.Now().Add(time.Second))
+			h.append(eveLine(3))
+			h.setMode(h.path, 0)
+			if running {
+				if err := pass(); !errors.Is(err, errLog) {
+					t.Fatalf("pass: %v, want errLog", err)
+				}
+			} else if !h.fails() {
+				t.Fatal("not caught up after the copy")
+			}
+			h.waitSIDs(1, 2)
+
+			if err := os.Chmod(h.path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			h.append(eveLine(4))
+			tail.close()
+			h.start()
+			defer h.stop()
+			h.waitSIDs(1, 2, 3, 4)
+		})
+	}
+}
+
+// A copy that is not truncated yet is left alone while eve.json cannot be
+// opened again: its lines come from the file that is still open.
+func TestEveReaderCopyInProgressUnreadable(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(1))
+	h.write(h.path+".copy", 0, eveLine(1))
+	h.setMode(h.path, 0)
+	for range 2 {
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1)
+}
+
+// While eve.json cannot be opened, a longer copy of what was read may hold
+// unread lines, so the reader has not caught up.
+func TestEveReaderUnreadableLogWithCopy(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.copyTruncate(h.path+".1", time.Now())
+	h.append(eveLine(3) + eveLine(4))
+	h.setMode(h.path, 0)
+	if h.fails() {
+		t.Fatal("caught up")
+	}
+	if err := os.Chmod(h.path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3, 4)
+}
+
+// A copy made before anything was read is found even if the truncated file was
+// renamed as well before the next pass.
+func TestEveReaderCopyTruncateThenRename(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	h.start()
+	h.waitOffset(0)
+	h.stop()
+	base := time.Now().Add(time.Hour)
+	h.append(eveLine(1))
+	h.copyTruncate(h.path+".copy", base)
+	h.append(eveLine(2))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(3))
+	at := base.Add(2 * time.Minute)
+	if err := os.Chtimes(h.path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3)
+}
+
+// The reader is on an empty eve.json that is rotated twice before follow runs.
+// The file in between is read once.
+func TestEveReaderRotatedTwiceBeforeFollow(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	h.rotate(now.Add(time.Second)) // still empty
+	h.append(eveLine(1))
+	h.rotate(now.Add(2 * time.Second))
+	h.append(eveLine(2))
+	if err := os.Chtimes(h.path, now.Add(3*time.Second), now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for switched := true; switched; {
+		var err error
+		if switched, err = r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2)
 }

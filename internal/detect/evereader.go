@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -54,14 +55,15 @@ const eveHeadSize = 256
 // evePosition is a read position. Head holds the first bytes read from the
 // file, up to eveHeadSize, and tells when the file was rewritten in place.
 // ModTime is when the file was last written, as of the last read; files rotated
-// at that time or later follow it, except those in Done, which were read before.
+// at that time or later follow it, except those in Done, which were read before
+// or were unreadable already when reading first started.
 // End is set while the alerts from Offset to End are being stored under Token.
 type evePosition struct {
 	Inode   uint64    `json:"inode"`
 	Offset  int64     `json:"offset"`
 	Head    []byte    `json:"head,omitempty"`
 	ModTime time.Time `json:"mod_time,omitzero"`
-	Done    []string  `json:"done,omitempty"` // eveID of each file
+	Done    []string  `json:"done,omitempty"` // eveID and fileKey of each file
 	End     int64     `json:"end,omitempty"`
 	Token   string    `json:"token,omitempty"`
 }
@@ -77,7 +79,8 @@ type eveTail struct {
 
 // CaughtUp returns a time before which everything written to the log has been
 // delivered: about now, unless the reader is behind. It is zero until the
-// reader has caught up once. A log that cannot be read does not count.
+// reader has caught up once. An eve.json that cannot be read does not count.
+// Rotated files that were not read, or that cannot be ruled out, do.
 func (r *EveReader) CaughtUp() time.Time {
 	if ns := r.caughtUp.Load(); ns != 0 {
 		return time.Unix(0, ns)
@@ -96,7 +99,7 @@ func (r *EveReader) poll() time.Duration {
 // A BatchSink that fails is retried instead.
 func (r *EveReader) Run(ctx context.Context) error {
 	err := r.run(ctx)
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && errors.Is(err, errLog) {
 		r.caughtUp.Store(time.Now().UnixNano())
 	}
 	return err
@@ -134,9 +137,15 @@ func (r *EveReader) run(ctx context.Context) error {
 // resume continues from the checkpoint. If eve.json was rotated while we
 // were stopped, follow moves on from the old file.
 func (r *EveReader) resume(t *eveTail) error {
-	if b, err := os.ReadFile(r.Checkpoint); err == nil {
-		_ = json.Unmarshal(b, &t.pos)
-		t.saved = b
+	if r.Checkpoint != "" {
+		b, err := os.ReadFile(r.Checkpoint)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err // starting over would skip the rotated files
+		}
+		if err == nil {
+			_ = json.Unmarshal(b, &t.pos)
+			t.saved = b
+		}
 	}
 	if t.pos.Inode == 0 {
 		return r.reopen(t)
@@ -154,17 +163,35 @@ func (r *EveReader) resume(t *eveTail) error {
 func (r *EveReader) locate(t *eveTail) error {
 	t.close()
 	var found *os.File
+	var unreadable error // eve.json seems to be the file but cannot be opened
 	pos, size := t.pos, int64(-1)
-	paths, _ := filepath.Glob(r.Path + "*")
+	paths, failed := r.paths()
 	for _, p := range paths {
-		if fi, err := os.Stat(p); err != nil || !fi.Mode().IsRegular() {
+		fi, err := r.stat(p)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && !fi.Mode().IsRegular() {
+			continue
+		}
+		if err != nil {
+			failed = rotatedError(err)
 			continue
 		}
 		f, err := os.Open(p)
 		if err != nil {
+			own := inode(fi) == t.pos.Inode && fi.Size() >= t.pos.Offset
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+			case !errors.Is(err, fs.ErrPermission):
+				failed = rotatedError(err)
+			case p == filepath.Clean(r.Path):
+				if own {
+					unreadable = err
+				}
+			case own || !compressed(p) && !t.pos.passed(fi):
+				failed = rotatedError(err) // it may be the file
+			}
 			continue
 		}
-		fi, err := f.Stat()
+		fi, err = f.Stat()
 		switch {
 		case err != nil || !t.pos.startsIn(f):
 		case inode(fi) == t.pos.Inode && fi.Size() >= t.pos.Offset:
@@ -179,6 +206,17 @@ func (r *EveReader) locate(t *eveTail) error {
 		}
 		f.Close()
 	}
+	if failed != nil {
+		found.Close()
+		return failed
+	}
+	if unreadable != nil && found != nil {
+		found.Close()
+		return rotatedError(unreadable) // the copy may hold unread lines
+	}
+	if unreadable != nil && (t.pos.Offset > 0 || len(t.pos.Head) > 0) {
+		return logError(unreadable)
+	}
 	if found == nil {
 		return r.reopen(t)
 	}
@@ -187,46 +225,60 @@ func (r *EveReader) locate(t *eveTail) error {
 }
 
 // reopen starts the file after a position whose own file is gone: the oldest
-// one rotated since, or eve.json. Without a position it starts eve.json. A
-// missing eve.json is not an error.
+// one rotated since, or eve.json. Without a position it starts eve.json. No
+// file is open afterwards if there is none.
 func (r *EveReader) reopen(t *eveTail) error {
 	t.close()
 	pos := t.pos
 	// A copy that locate did not take has nothing left to read.
 	pos.Done = append(slices.Clone(pos.Done), eveID(bytes.NewReader(pos.Head)))
 	files, done, err := r.newer(nil, pos)
-	if err != nil || len(files) == 0 {
+	if err != nil {
 		return err
 	}
-	if t.pos.ModTime.IsZero() {
-		last := len(files) - 1
-		for _, f := range files[:last] {
-			done = append(done, eveID(f.File))
-			f.Close()
-		}
-		files = files[last:]
+	f, err := files.oldest()
+	if err == errMoved {
+		return r.reopen(t)
 	}
-	closeFiles(files[1:])
-	t.start(files[0], done)
+	if err != nil || f.File == nil {
+		return err
+	}
+	t.start(f, done)
 	return r.save(t)
 }
 
-// unread moves from an eve.json of which nothing was read to the oldest file
-// rotated since it was opened, if any. Copy-truncate rotation leaves no other
-// trace in that case.
+// unread moves from a file of which nothing was read to the oldest one rotated
+// before it since it was opened, if any. Copy-truncate rotation leaves no other
+// trace in that case. eve.json need not be readable again for that.
 func (r *EveReader) unread(t *eveTail) (bool, error) {
 	files, _, err := r.newer(nil, t.pos)
+	if errors.Is(err, errUnlisted) {
+		return false, nil // eve.json was not renamed, so go on with it
+	}
 	if err != nil {
 		return false, err
 	}
-	if len(files) < 2 || inode(files[len(files)-1].info) != t.pos.Inode {
-		closeFiles(files)
-		return false, nil
+	files.current.Close()
+	id := eveID(t.f)
+	for _, f := range files.rotated {
+		if inode(f.info) == t.pos.Inode {
+			break // the file itself, so the others follow it
+		}
+		if f.id == id {
+			continue // a copy of it that is not truncated yet
+		}
+		next, err := f.open()
+		if err == errMoved {
+			return r.unread(t)
+		}
+		if err != nil {
+			return false, err
+		}
+		t.close()
+		t.start(next, t.pos.Done)
+		return true, nil
 	}
-	closeFiles(files[1:])
-	t.close()
-	t.start(files[0], t.pos.Done)
-	return true, nil
+	return false, nil
 }
 
 // drain delivers every complete line and checkpoints the new position. If the
@@ -357,19 +409,14 @@ func (r *EveReader) store(ctx context.Context, t *eveTail, sink BatchSink, batch
 }
 
 // follow is called at end of file. After rotation it finishes the old file
-// and every file rotated since, then switches to the new eve.json.
+// and every file rotated since, then switches to the new eve.json. While that
+// is missing or cannot be read, it stays on the last rotated file.
 func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
-	fi, err := os.Stat(r.Path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
 	if t.f == nil {
-		return true, r.reopen(t)
+		err := r.reopen(t)
+		return t.f != nil, err
 	}
-	if inode(fi) == t.pos.Inode {
+	if fi, err := os.Stat(r.Path); err == nil && inode(fi) == t.pos.Inode {
 		return false, nil
 	}
 	cur, err := t.f.Stat()
@@ -382,26 +429,54 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for i, f := range files {
+	defer func() {
+		if t.f != files.current.File {
+			files.current.Close()
+		}
+	}()
+	next := len(files.rotated)
+	if files.current.File != nil {
+		if os.SameFile(files.current.info, cur) {
+			return false, nil // renamed back
+		}
+		next++
+	}
+	if next == 0 {
+		return false, files.err
+	}
+	for i := range next {
 		// Pick up lines written to the old file just before the rename, or
 		// after it while waiting for the sink.
 		var err error
-		for at := int64(-1); err == nil && t.f != nil && t.pos.Offset != at; {
+		f := t.f
+		for at := int64(-1); err == nil && t.f == f && t.pos.Offset != at; {
 			at = t.pos.Offset
 			err = r.drain(ctx, t)
+		}
+		if err == nil && t.f != f {
+			return true, r.save(t) // drain moved on, maybe to one of files
 		}
 		if err == nil {
 			err = ctx.Err() // the checkpoint stays on an unfinished file
 		}
+		to := files.current
+		if err == nil && i < len(files.rotated) {
+			to, err = files.rotated[i].open()
+		}
+		if err == errMoved {
+			return true, r.save(t)
+		}
 		if err != nil {
-			closeFiles(files[i:])
 			return false, err
 		}
 		done = append(done, eveID(t.f))
+		if fi, err := t.f.Stat(); err == nil {
+			done = append(done, fileKey(fi))
+		}
 		t.close()
-		t.start(f, done)
+		t.start(to, done)
 	}
-	return len(files) > 0, r.save(t)
+	return true, r.save(t)
 }
 
 type eveFile struct {
@@ -409,75 +484,206 @@ type eveFile struct {
 	info fs.FileInfo
 }
 
-func closeFiles(files []eveFile) {
-	for _, f := range files {
-		f.Close()
-	}
+// eveFiles are the files that follow a position. Only current, which is
+// eve.json, is open, so that any number of rotated files can wait. It has no
+// File while eve.json is missing or, with err set, cannot be read.
+type eveFiles struct {
+	rotated []rotatedFile // oldest first
+	current eveFile
+	err     error
 }
 
-// newer opens the files that follow pos, except cur, which may be nil: the
-// rotated ones, oldest first, then eve.json. It returns none while eve.json is
-// missing. done has the files read before that a position at the start of
-// eve.json would otherwise take for newer ones.
-func (r *EveReader) newer(cur fs.FileInfo, pos evePosition) (files []eveFile, done []string, err error) {
+type rotatedFile struct {
+	path string
+	info fs.FileInfo
+	id   string // eveID
+}
+
+// errLog marks an eve.json that cannot be read while no rotated file is known
+// to wait.
+var errLog = errors.New("eve log not read")
+
+func logError(err error) error { return fmt.Errorf("%w: %w", errLog, err) }
+
+// errUnlisted tells that rotated files cannot be looked for.
+var errUnlisted = errors.New("eve log directory not listed")
+
+func rotatedError(err error) error { return fmt.Errorf("rotated eve log not read: %w", err) }
+
+// errMoved tells that a file is no longer where newer found it. Calling newer
+// again finds its new name.
+var errMoved = errors.New("rotated eve log moved")
+
+func (r rotatedFile) open() (eveFile, error) {
+	f, err := os.Open(r.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return eveFile{}, errMoved
+	}
+	if err != nil {
+		return eveFile{}, rotatedError(err)
+	}
+	fi, err := f.Stat()
+	if err == nil && !os.SameFile(fi, r.info) {
+		f.Close()
+		return eveFile{}, errMoved
+	}
+	if err != nil {
+		f.Close()
+		return eveFile{}, rotatedError(err)
+	}
+	return eveFile{f, fi}, nil
+}
+
+// oldest opens the first file to read and closes the others.
+func (e *eveFiles) oldest() (eveFile, error) {
+	if len(e.rotated) == 0 {
+		return e.current, e.err
+	}
+	e.current.Close()
+	return e.rotated[0].open()
+}
+
+// paths lists eve.json and the files named after it. If the directory cannot be
+// listed, it returns eve.json along with the error.
+func (r *EveReader) paths() ([]string, error) {
+	path := filepath.Clean(r.Path)
+	dir, base := filepath.Split(path)
+	entries, err := os.ReadDir(filepath.Clean(dir))
+	if errors.Is(err, fs.ErrPermission) {
+		return []string{path}, fmt.Errorf("%w: %w", errUnlisted, err)
+	}
+	if err != nil {
+		return []string{path}, rotatedError(err)
+	}
+	var paths []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), base) {
+			paths = append(paths, filepath.Join(dir, e.Name()))
+		}
+	}
+	return paths, nil
+}
+
+// stat describes a file from paths. A symbolic link whose target cannot be
+// reached does not exist for the reader, unless it is eve.json itself: nothing
+// tells whether the target is a log, and it may never become accessible.
+func (r *EveReader) stat(path string) (fs.FileInfo, error) {
+	fi, err := os.Stat(path)
+	if err != nil && path != filepath.Clean(r.Path) {
+		if link, lerr := os.Lstat(path); lerr == nil && link.Mode()&fs.ModeSymlink != 0 {
+			return nil, fs.ErrNotExist
+		}
+	}
+	return fi, err
+}
+
+// compressed reports whether a rotated file is compressed, going by its name.
+// Such files are never read.
+func compressed(path string) bool {
+	switch filepath.Ext(path) {
+	case ".gz", ".bz2", ".xz", ".zst", ".lz4", ".lzma", ".Z", ".zip":
+		return true
+	}
+	return false
+}
+
+// passed reports whether fi is known to come before the position without a look
+// at its content.
+func (p evePosition) passed(fi fs.FileInfo) bool {
+	return fi.ModTime().Before(p.ModTime) || slices.Contains(p.Done, fileKey(fi))
+}
+
+// newer finds the files that follow pos, except cur, which may be nil. Without
+// a position only eve.json follows. done has the files read before that a
+// position at the start of eve.json would otherwise take for newer ones.
+func (r *EveReader) newer(cur fs.FileInfo, pos evePosition) (files *eveFiles, done []string, err error) {
+	files = &eveFiles{}
+	defer func() {
+		if err != nil {
+			files.current.Close()
+		}
+	}()
+	first := pos.ModTime.IsZero()
+	since := pos.ModTime
 	// Open eve.json before looking for rotated files, so that one rotated
 	// in between is not missed.
 	f, err := os.Open(r.Path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, nil
+	switch {
+	case err == nil:
+		files.current.File = f
+		last, err := f.Stat()
+		if err != nil {
+			return files, nil, err
+		}
+		files.current.info = last
+		// A late line can make cur newer than eve.json.
+		if first || last.ModTime().Before(since) {
+			since = last.ModTime()
+		}
+	case errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE):
+		return files, nil, err
+	case !errors.Is(err, fs.ErrNotExist):
+		files.err = logError(err)
 	}
-	if err != nil {
-		return nil, nil, err
+	if first && f == nil {
+		return files, nil, nil
 	}
-	last, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, nil, err
-	}
-	// A late line can make cur newer than eve.json.
-	since := pos.ModTime
-	if last.ModTime().Before(since) {
-		since = last.ModTime()
-	}
-	skip := []fs.FileInfo{cur, last}
+	skip := []fs.FileInfo{cur, files.current.info}
 	// The checkpoint is JSON too and may be named like a rotated file.
 	for _, p := range []string{r.Checkpoint, r.Checkpoint + ".tmp"} {
 		if fi, err := os.Stat(p); err == nil {
 			skip = append(skip, fi)
 		}
 	}
-	paths, _ := filepath.Glob(r.Path + "*")
+	skipped := func(fi fs.FileInfo) bool {
+		return slices.ContainsFunc(skip, func(s fs.FileInfo) bool { return os.SameFile(fi, s) })
+	}
+	paths, err := r.paths()
+	if err != nil && !(first && errors.Is(err, errUnlisted)) {
+		return files, nil, err
+	}
 	for _, p := range paths {
-		if p == filepath.Clean(r.Path) {
-			continue // if it is newer than last, the next call finds it
+		if p == filepath.Clean(r.Path) || compressed(p) {
+			continue // if eve.json is newer than current, the next call finds it
 		}
-		fi, err := os.Stat(p)
-		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(since) {
+		fi, err := r.stat(p)
+		if errors.Is(err, fs.ErrNotExist) || err != nil && first {
+			continue
+		}
+		if err != nil {
+			return files, nil, rotatedError(err)
+		}
+		if !fi.Mode().IsRegular() || fi.ModTime().Before(since) || skipped(fi) {
 			continue
 		}
 		old, err := os.Open(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if errors.Is(err, fs.ErrPermission) && (first || pos.passed(fi)) {
+			done = append(done, fileKey(fi))
+			continue
+		}
 		if err != nil {
-			continue
+			return files, nil, rotatedError(err)
 		}
-		fi, err = old.Stat()
-		if err != nil || slices.ContainsFunc(skip, func(s fs.FileInfo) bool { return os.SameFile(fi, s) }) || !isEve(old) {
+		if fi, err = old.Stat(); err != nil {
 			old.Close()
-			continue
+			return files, nil, rotatedError(err)
 		}
-		id := eveID(old)
-		if slices.Contains(pos.Done, id) || fi.ModTime().Before(pos.ModTime) {
-			done = append(done, id)
-			old.Close()
-			continue
+		id, eve := eveID(old), isEve(old) && !skipped(fi)
+		old.Close()
+		switch {
+		case !eve:
+		case first || pos.passed(fi) || slices.Contains(pos.Done, id):
+			done = append(done, id, fileKey(fi))
+		case f != nil && id == eveID(f): // a copy of eve.json, which is not truncated yet
+		default:
+			files.rotated = append(files.rotated, rotatedFile{p, fi, id})
 		}
-		if id == eveID(f) {
-			old.Close() // a copy of eve.json, which is not truncated yet
-			continue
-		}
-		files = append(files, eveFile{old, fi})
 	}
-	slices.SortStableFunc(files, func(a, b eveFile) int { return a.info.ModTime().Compare(b.info.ModTime()) })
-	return append(files, eveFile{f, last}), done, nil
+	slices.SortStableFunc(files.rotated, func(a, b rotatedFile) int { return a.info.ModTime().Compare(b.info.ModTime()) })
+	return files, done, nil
 }
 
 // isEve reports whether f starts with a JSON record, unlike a compressed file.
@@ -496,6 +702,12 @@ func eveID(f io.ReaderAt) string {
 	h := fnv.New64a()
 	h.Write(line)
 	return fmt.Sprintf("%016x", h.Sum64())
+}
+
+// fileKey identifies a file that cannot be read, as long as nothing is written
+// to it.
+func fileKey(fi fs.FileInfo) string {
+	return fmt.Sprintf("%d-%d-%d", inode(fi), fi.ModTime().UnixNano(), fi.Size())
 }
 
 func (r *EveReader) save(t *eveTail) error {

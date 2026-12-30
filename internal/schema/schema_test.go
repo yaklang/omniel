@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,107 @@ func TestOpenRowsExpireAndOverflow(t *testing.T) {
 		if r.(*DNS).Answered {
 			t.Fatal("unanswered query marked answered")
 		}
+	}
+}
+
+func TestOpenRowsByteBudget(t *testing.T) {
+	m, rows := collect()
+	ua := "User-Agent: " + strings.Repeat("a", 24<<10)
+	httpReq := func(txID uint64, at time.Duration) *shark.Event {
+		e := event("http", "10.0.0.1:40000", "10.0.0.2:80", at, map[string]any{"Message": map[string]any{"HTTP Request": map[string]any{
+			"FirstLine": map[string]any{"Method": "GET", "Path": "/", "Version": "HTTP/1.1"},
+			"Headers":   []any{"Host: example.test", ua},
+		}}})
+		e.TransactionID = txID
+		return e
+	}
+	const total = 2000 // ~48 MiB of headers, well below MaxOpen (65536)
+	for i := range total {
+		m.Event(httpReq(uint64(i+1), 0))
+	}
+	if m.Overflow == 0 || len(*rows) == 0 {
+		t.Fatalf("expected byte budget overflow before MaxOpen: open=%d emitted=%d overflow=%d", len(m.open), len(*rows), m.Overflow)
+	}
+	if len(m.open) >= total {
+		t.Fatalf("all %d large requests stayed open", len(m.open))
+	}
+	if m.openBytes > m.maxOpenBytes {
+		t.Fatalf("openBytes=%d exceeded budget=%d", m.openBytes, m.maxOpenBytes)
+	}
+
+	// Expiring frees the budget so subsequent requests pair normally again.
+	m.Expire(t0.Add(m.Timeout + time.Second))
+	if len(m.open) != 0 || m.openBytes != 0 || len(*rows) != total {
+		t.Fatalf("after expire: open=%d openBytes=%d emitted=%d want %d", len(m.open), m.openBytes, len(*rows), total)
+	}
+	req := httpReq(99999, m.Timeout+2*time.Second)
+	resp := event("http", "10.0.0.2:80", "10.0.0.1:40000", m.Timeout+2*time.Second+10*time.Millisecond, map[string]any{"Message": map[string]any{"HTTP Response": map[string]any{
+		"FirstLine": map[string]any{"Status": "200", "Message": "OK", "Version": "HTTP/1.1"},
+	}}})
+	resp.TransactionID, resp.ResponseTo, resp.Direction = 99999, 99999, 1
+	m.Event(req)
+	if len(m.open) != 1 || m.openBytes == 0 {
+		t.Fatalf("request after expire did not stay open: open=%d openBytes=%d", len(m.open), m.openBytes)
+	}
+	// Replacing an existing open key keeps openBytes accurate.
+	m.Event(req)
+	m.Event(resp)
+	if len(m.open) != 0 || m.openBytes != 0 || len(*rows) != total+1 {
+		t.Fatalf("paired request: open=%d openBytes=%d emitted=%d", len(m.open), m.openBytes, len(*rows))
+	}
+	if got := (*rows)[len(*rows)-1].(*HTTP); got.StatusCode != 200 || got.Method != "GET" {
+		t.Fatalf("paired row = %+v", got)
+	}
+}
+
+// When the open set is at MaxOpen, a new request reusing an open transaction ID
+// must overflow and emit immediately instead of overwriting the existing row.
+func TestOpenRowsFullEmitsSameKeyRequest(t *testing.T) {
+	m, rows := collect()
+	modbusReq := func(port, txID, addr int) *shark.Event {
+		e := event("modbus", "10.0.0.1:"+strconv.Itoa(port), "10.0.0.2:502", 0, nil)
+		e.Session = map[string]any{
+			"Role":           "request",
+			"Transaction ID": txID,
+			"Unit ID":        1,
+			"Function Code":  3,
+			"Address":        addr,
+			"Quantity":       1,
+		}
+		return e
+	}
+	// Fill the default 65,536 open rows across 1,024 connections x 64 tx IDs.
+	for conn := range 1024 {
+		for tx := range 64 {
+			m.Event(modbusReq(10000+conn, tx, 100))
+		}
+	}
+	if len(m.open) != m.MaxOpen || m.Overflow != 0 {
+		t.Fatalf("filled open=%d max=%d overflow=%d", len(m.open), m.MaxOpen, m.Overflow)
+	}
+	// Reusing an open key with a different address must not overwrite the first row.
+	m.Event(modbusReq(10000, 0, 200))
+	if m.Overflow != 1 || len(*rows) != 1 {
+		t.Fatalf("after duplicate-key at MaxOpen: overflow=%d emitted=%d, want 1 and 1", m.Overflow, len(*rows))
+	}
+	m.Close()
+	if len(*rows) != m.MaxOpen+1 {
+		t.Fatalf("total rows = %d, want %d", len(*rows), m.MaxOpen+1)
+	}
+	var sawOld, sawNew bool
+	for _, r := range *rows {
+		mb := r.(*Modbus)
+		if mb.SrcPort == 10000 && mb.TransID == 0 {
+			switch mb.Address {
+			case 100:
+				sawOld = true
+			case 200:
+				sawNew = true
+			}
+		}
+	}
+	if !sawOld || !sawNew {
+		t.Fatalf("missing request after close: sawOld=%v sawNew=%v", sawOld, sawNew)
 	}
 }
 

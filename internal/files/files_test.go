@@ -5,7 +5,9 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -656,6 +659,309 @@ func TestVaultUndeletableTemporaryFile(t *testing.T) {
 	if n, used := v.Usage(); n != 1 || used != 10 || !v.Has(sha) {
 		t.Fatalf("reopened: %d files, %d bytes", n, used)
 	}
+}
+
+// A failed rename does not evict existing files or leave temporary files behind.
+func TestVaultPutRenameFailurePreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	v, err := OpenVault(dir, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := bytes.Repeat([]byte("a"), 10), bytes.Repeat([]byte("b"), 10), bytes.Repeat([]byte("c"), 10)
+	_, shaA := hashes(a)
+	_, shaB := hashes(b)
+	_, shaC := hashes(c)
+	if _, err := v.Put(shaA, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Put(shaB, b); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory at the target path makes Rename fail for any user.
+	if err := os.MkdirAll(filepath.Join(v.path(shaC), "block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := v.Put(shaC, c); err == nil || ok {
+		t.Fatalf("Put succeeded despite blocked target: ok=%v err=%v", ok, err)
+	}
+	if n, used := v.Usage(); n != 2 || used != 20 || !v.Has(shaA) || !v.Has(shaB) || v.Has(shaC) {
+		t.Fatalf("after failed rename: %d files, %d bytes, hasA=%v hasB=%v hasC=%v", n, used, v.Has(shaA), v.Has(shaB), v.Has(shaC))
+	}
+	f, err := v.Open(shaA)
+	if err != nil {
+		t.Fatalf("existing oldest file missing after failed rename: %v", err)
+	}
+	f.Close()
+	entries, err := os.ReadDir(v.subdir(shaC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("leftover temporary file %s", e.Name())
+		}
+	}
+}
+
+// diskVault is a vault holding files of the given sizes, oldest first, on a
+// disk with room for capacity bytes of vault files.
+func diskVault(t *testing.T, maxBytes, capacity int64, sizes ...int) (*Vault, []string) {
+	t.Helper()
+	v, err := OpenVault(t.TempDir(), maxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held []string
+	for i, n := range sizes {
+		content := bytes.Repeat([]byte{byte('a' + i)}, n)
+		_, sha := hashes(content)
+		if _, err := v.Put(sha, content); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Unix(int64(1000+i), 0)
+		if err := os.Chtimes(v.path(sha), at, at); err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, sha)
+	}
+	v.write = func(hash string, content []byte) (string, int64, error) {
+		_, used := v.Usage()
+		if free := capacity - used; free < int64(len(content)) {
+			return "", max(free, 0), &os.PathError{Op: "write", Path: hash, Err: syscall.ENOSPC}
+		}
+		return v.writeTemp(hash, content)
+	}
+	return v, held
+}
+
+// checkVault verifies that exactly want is stored, in this order, both now and
+// after a restart, and that no temporary files are left.
+func checkVault(t *testing.T, v *Vault, want ...string) {
+	t.Helper()
+	filepath.WalkDir(v.dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && strings.HasPrefix(d.Name(), ".tmp-") {
+			t.Errorf("left on disk: %s", path)
+		}
+		return nil
+	})
+	reopened, err := OpenVault(v.dir, v.maxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []*Vault{v, reopened} {
+		if got := v.Hashes(); !slices.Equal(got, want) {
+			t.Fatalf("stored %v, want %v", got, want)
+		}
+		var sum int64
+		for _, sha := range want {
+			b, err := os.ReadFile(v.path(sha))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, got := hashes(b); got != sha {
+				t.Fatalf("%s has other content", sha)
+			}
+			sum += int64(len(b))
+		}
+		if _, used := v.Usage(); used != sum {
+			t.Fatalf("%d bytes counted, want %d", used, sum)
+		}
+	}
+}
+
+func TestVaultPutFullDisk(t *testing.T) {
+	put := func(v *Vault, size int) (string, error) {
+		content := bytes.Repeat([]byte("z"), size)
+		_, sha := hashes(content)
+		_, err := v.Put(sha, content)
+		return sha, err
+	}
+
+	t.Run("deletes only what is needed", func(t *testing.T) {
+		v, held := diskVault(t, 100, 30, 10, 10)
+		sha, err := put(v, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkVault(t, v, held[1], sha)
+	})
+
+	t.Run("quota", func(t *testing.T) {
+		v, held := diskVault(t, 100, 0, 10, 10)
+		v.write = func(hash string, content []byte) (string, int64, error) {
+			if v.Has(held[0]) {
+				return "", 0, &os.PathError{Op: "write", Path: hash, Err: syscall.EDQUOT}
+			}
+			return v.writeTemp(hash, content)
+		}
+		sha, err := put(v, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkVault(t, v, held[1], sha)
+	})
+
+	t.Run("still too small", func(t *testing.T) {
+		v, held := diskVault(t, 100, 30, 10, 10)
+		if _, err := put(v, 40); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("target appears while writing", func(t *testing.T) {
+		v, held := diskVault(t, 100, 20, 10, 10)
+		write := v.write
+		v.write = func(hash string, content []byte) (string, int64, error) {
+			tmp, n, err := write(hash, content)
+			if err == nil {
+				if err := os.MkdirAll(filepath.Join(v.path(hash), "x"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return tmp, n, err
+		}
+		if _, err := put(v, 10); err == nil {
+			t.Fatal("stored over a directory")
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("size limit cannot be kept", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		// One file is deleted for the disk. Of the two that must go for the
+		// size limit, the last cannot be deleted.
+		v, held := diskVault(t, 32, 48, 8, 8, 16)
+		sub := v.subdir(held[2])
+		if err := os.Chmod(sub, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(sub, 0o700) })
+		if _, err := put(v, 24); err == nil {
+			t.Fatal("stored beyond the size limit")
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("open file keeps its space", func(t *testing.T) {
+		v, held := diskVault(t, 100, 20, 10, 10)
+		f, err := v.Open(held[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sha, err := put(v, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkVault(t, v, held[0], sha)
+		f.Close()
+		v.write = func(hash string, content []byte) (string, int64, error) {
+			if v.Has(held[0]) {
+				return "", 0, syscall.ENOSPC
+			}
+			return v.writeTemp(hash, content)
+		}
+		next, err := put(v, 9)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkVault(t, v, sha, next)
+	})
+
+	t.Run("linked file keeps its space", func(t *testing.T) {
+		v, held := diskVault(t, 100, 10, 10)
+		if err := os.Link(v.path(held[0]), filepath.Join(t.TempDir(), "link")); err != nil {
+			t.Skip("no hard links:", err)
+		}
+		if _, err := put(v, 10); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("new directory is removed", func(t *testing.T) {
+		v, held := diskVault(t, 100, 10, 10)
+		var sub string
+		v.write = func(hash string, content []byte) (string, int64, error) {
+			sub = v.subdir(hash)
+			if err := os.MkdirAll(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return "", 0, syscall.ENOSPC
+		}
+		if _, err := put(v, 10); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		if _, err := os.Stat(sub); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("directory of the new file: %v", err)
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("unreadable file", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file permissions")
+		}
+		v, held := diskVault(t, 100, 10, 10)
+		if err := os.Chmod(v.path(held[0]), 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := put(v, 10); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		if err := os.Chmod(v.path(held[0]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("more than fits in memory", func(t *testing.T) {
+		const size = 13 << 20
+		v, held := diskVault(t, 100<<20, 5*size, size, size, size, size, size)
+		if _, err := put(v, 5*size); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("restore fails", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		v, held := diskVault(t, 100, 20, 10, 10)
+		sub := v.subdir(held[0])
+		t.Cleanup(func() { os.Chmod(sub, 0o700) })
+		write := v.write
+		v.write = func(hash string, content []byte) (string, int64, error) {
+			if !v.Has(held[0]) {
+				if err := os.Chmod(sub, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				return "", 0, errors.New("disk failed")
+			}
+			return write(hash, content)
+		}
+		if _, err := put(v, 10); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("err = %v, want the restore error", err)
+		}
+		checkVault(t, v, held[1])
+	})
+}
+
+// A file whose eviction was interrupted is stored again after a restart.
+func TestVaultInterruptedEviction(t *testing.T) {
+	v, held := diskVault(t, 100, 100, 10, 10)
+	if _, err := v.stage(10); err != nil {
+		t.Fatal(err)
+	}
+	v, err := OpenVault(v.dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVault(t, v, held...)
 }
 
 func TestDownload(t *testing.T) {
