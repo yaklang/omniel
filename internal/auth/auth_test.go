@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1041,6 +1042,79 @@ func TestSelfSignedKeepsMismatchedPair(t *testing.T) {
 	if !bytes.Equal(key, keyAfter) || !bytes.Equal(cert, certAfter) {
 		t.Error("complete files were replaced")
 	}
+}
+
+func TestSelfSignedReplacesInvalidValidity(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		createdAt time.Time
+	}{
+		{"expired", now.AddDate(-11, 0, 0)},
+		{"not yet valid", now.Add(24 * time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			oldCert, err := loadSelfSigned(dir, tc.createdAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := loadSelfSigned(dir, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(oldCert.Certificate[0], got.Certificate[0]) {
+				t.Fatal("invalid self-signed certificate was reused")
+			}
+			leaf, err := x509.ParseCertificate(got.Certificate[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+				t.Fatalf("regenerated certificate [%s, %s] not valid at %s", leaf.NotBefore, leaf.NotAfter, now)
+			}
+			again, err := loadSelfSigned(dir, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Certificate[0], again.Certificate[0]) {
+				t.Error("regenerated certificate not reused")
+			}
+		})
+	}
+
+	// Open replaces an expired certificate so strict TLS clients can connect.
+	dir := t.TempDir()
+	if _, err := loadSelfSigned(dir, now.AddDate(-11, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(Config{Dir: dir, TLS: TLSSelfSigned, SessionTTL: time.Hour, InitialAdminPassword: adminPW})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: s.Handler(api.NewServer(api.ServerConfig{}))}
+	go srv.Serve(s.Listener(ln))
+	defer srv.Close()
+
+	certPEM, err := os.ReadFile(filepath.Join(dir, "tls.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("append regenerated cert")
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+	resp, err := client.Get("https://" + ln.Addr().String() + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("https with regenerated certificate: %v", err)
+	}
+	resp.Body.Close()
 }
 
 func TestConfigValidation(t *testing.T) {
