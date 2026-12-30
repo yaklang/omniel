@@ -16,15 +16,21 @@ import (
 	"time"
 )
 
+// clockFloor predates every release. A clock behind it has not been set yet,
+// as on a device that boots without a battery-backed clock.
+var clockFloor = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
 // loadSelfSigned reuses dir/tls.crt and dir/tls.key while the certificate is
 // valid at now, creating them on first start or once invalid, so browsers keep
-// their certificate exception across restarts. A file cut short by an
+// their certificate exception across restarts. While the clock is not set, a
+// certificate that looks not yet valid is kept: it becomes valid once the
+// clock is, and one made now would be expired by then. A file cut short by an
 // interrupted first start counts as missing.
 func loadSelfSigned(dir string, now time.Time) (tls.Certificate, error) {
 	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err == nil {
-		if certValidAt(cert, now) {
+		if reusableAt(cert, now) {
 			return cert, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) && !partialPEM(certPath) && !partialPEM(keyPath) {
@@ -48,7 +54,7 @@ func loadSelfSigned(dir string, now time.Time) (tls.Certificate, error) {
 	return tls.X509KeyPair(certPEM, keyPEM)
 }
 
-func certValidAt(cert tls.Certificate, now time.Time) bool {
+func reusableAt(cert tls.Certificate, now time.Time) bool {
 	leaf := cert.Leaf
 	if leaf == nil {
 		if len(cert.Certificate) == 0 {
@@ -59,7 +65,10 @@ func certValidAt(cert tls.Certificate, now time.Time) bool {
 			return false
 		}
 	}
-	return !now.Before(leaf.NotBefore) && !now.After(leaf.NotAfter)
+	if now.Before(leaf.NotBefore) {
+		return now.Before(clockFloor)
+	}
+	return !now.After(leaf.NotAfter)
 }
 
 // partialPEM reports whether the file at path is readable but holds no

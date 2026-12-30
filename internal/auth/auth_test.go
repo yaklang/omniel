@@ -1083,6 +1083,22 @@ func TestSelfSignedReplacesInvalidValidity(t *testing.T) {
 		})
 	}
 
+	// A start before the clock is set must not replace a good certificate.
+	unset := t.TempDir()
+	good, err := loadSelfSigned(unset, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, clock := range []time.Time{time.Unix(60, 0), clockFloor.Add(-time.Second), now} {
+		got, err := loadSelfSigned(unset, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(good.Certificate[0], got.Certificate[0]) {
+			t.Fatalf("certificate replaced with the clock at %s", clock)
+		}
+	}
+
 	// Open replaces an expired certificate so strict TLS clients can connect.
 	dir := t.TempDir()
 	if _, err := loadSelfSigned(dir, now.AddDate(-11, 0, 0)); err != nil {
