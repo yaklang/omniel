@@ -356,6 +356,16 @@ func TestSMBLateral(t *testing.T) {
 	expect(t, "stdin pipe", run(smb2Create(false, "PSEXESVC-HOST-1-stdin", "write-data")), 0, "")
 }
 
+func TestSMBExecutableStreams(t *testing.T) {
+	for _, name := range []string{"tool.exe::$DATA", "tool.EXE::$data", "tool.exe:metadata", "notes.txt:tool.exe", "notes.txt:tool.exe:$DATA"} {
+		expect(t, name, run(smb2Create(false, `dir\`+name, "write-data")), 9100004, "file="+name)
+	}
+	for _, name := range []string{"notes.txt::$DATA", "notes.txt:metadata:$DATA", "tool.exe.txt::$DATA"} {
+		expect(t, name, run(smb2Create(false, name, "write-data")), 0, "")
+	}
+	expect(t, "stream read", run(smb2Create(false, "tool.exe::$DATA", "read-data")), 0, "")
+}
+
 func TestEngineAlertFields(t *testing.T) {
 	e := smb2Create(false, "PSEXESVC")
 	e.Timestamp = time.Unix(1700000000, 123)

@@ -12,8 +12,13 @@ with capture and have no matches until the first successful download. The
 HTTP client sends If-None-Match and If-Modified-Since when available, with a
 one-minute timeout and a 256 MiB response limit. It follows redirects within
 the configured host and to public addresses on other hosts, never from HTTPS
-to HTTP; configure the final URL of a feed that moved elsewhere. The index
-of one remote feed may take an estimated 1 GiB, counting 256 bytes per
+to HTTP. For redirects to another host through an HTTP or HTTPS proxy, the
+sensor must be able to resolve the destination locally and every address
+must be public. The proxy may resolve the name differently, so configure it
+to enforce the same restriction when connecting. If only the proxy can
+resolve the destination, configure the feed with its final URL.
+
+The index of one remote feed may take an estimated 1 GiB, counting 256 bytes per
 indicator and 16 per tag: about four million indicators. One row of a remote
 CSV feed may have about a million commas, including those in comments before
 it. A feed above either limit is a failed refresh. Local files have no such

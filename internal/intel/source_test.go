@@ -166,6 +166,42 @@ func TestRedirectPolicy(t *testing.T) {
 	}
 }
 
+func TestProxyRedirectLookup(t *testing.T) {
+	req, err := http.NewRequest("GET", "https://cdn.example/list", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr("203.0.113.7")
+	for _, tc := range []struct {
+		name      string
+		addrs     []netip.Addr
+		err, want error
+	}{
+		{"public", []netip.Addr{ip}, nil, nil},
+		{"loopback", []netip.Addr{netip.IPv6Loopback()}, nil, errInternalRedirect},
+		{"mixed", []netip.Addr{ip, netip.IPv6Loopback()}, nil, errInternalRedirect},
+		{"empty", nil, nil, errInternalRedirect},
+		{"lookup error", nil, context.Canceled, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				if ctx != req.Context() || network != "ip" || host != "cdn.example" {
+					t.Fatalf("unexpected lookup for %s on %s", host, network)
+				}
+				return tc.addrs, tc.err
+			}
+			sent := false
+			_, err := proxyRedirect(req, lookup, transport(func(r *http.Request) (*http.Response, error) {
+				sent = true
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}))
+			if !errors.Is(err, tc.want) || sent != (tc.want == nil) {
+				t.Fatalf("sent %v, err %v, want %v", sent, err, tc.want)
+			}
+		})
+	}
+}
+
 // A name is only known to be internal once it is resolved.
 func TestRedirectResolvesInternal(t *testing.T) {
 	served := 0

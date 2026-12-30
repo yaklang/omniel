@@ -246,10 +246,33 @@ func (t feedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if strings.EqualFold(req.URL.Hostname(), t.host) {
 		return t.direct.RoundTrip(req)
 	}
-	if proxy, _ := http.ProxyFromEnvironment(req); proxy != nil {
-		return http.DefaultTransport.RoundTrip(req)
+	proxy, err := http.ProxyFromEnvironment(req)
+	if err != nil {
+		return nil, err
+	}
+	if proxy != nil {
+		return proxyRedirect(req, net.DefaultResolver.LookupNetIP, http.DefaultTransport)
 	}
 	return publicTransport.RoundTrip(req)
+}
+
+type lookupIPFunc func(context.Context, string, string) ([]netip.Addr, error)
+
+// The proxy dials the destination, so check every local answer before forwarding.
+func proxyRedirect(req *http.Request, lookup lookupIPFunc, next http.RoundTripper) (*http.Response, error) {
+	addrs, err := lookup(req.Context(), "ip", req.URL.Hostname())
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, errInternalRedirect
+	}
+	for _, ip := range addrs {
+		if !public(ip) {
+			return nil, errInternalRedirect
+		}
+	}
+	return next.RoundTrip(req)
 }
 
 // publicTransport checks addresses after name resolution.
