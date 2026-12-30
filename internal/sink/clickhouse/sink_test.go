@@ -341,7 +341,7 @@ func TestRuntimeReconnectNotBoundedByStartTimeout(t *testing.T) {
 	})
 	must(t, err)
 
-	// Warm the runtime pool, then drop its idle connection and delay the
+	// Confirm the pool is ready, then drop its idle connection and delay the
 	// reconnect handshake past StartTimeout.
 	must(t, s.WriteAlerts(ctx, "warm", []*detect.Alert{{
 		TsNs:   time.Now().UTC().UnixNano(),
@@ -365,5 +365,53 @@ func TestRuntimeReconnectNotBoundedByStartTimeout(t *testing.T) {
 	must(t, admin.QueryRow(ctx, "SELECT count() FROM "+db+".alerts").Scan(&rows))
 	if rows != 2 {
 		t.Fatalf("alerts rows = %d, want 2", rows)
+	}
+}
+
+// New leaves the connection pool ready for immediate writes; an initial burst
+// does not stall waiting for a fresh handshake and drop queued batches.
+func TestStartupConnectionReusedForFirstFlush(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	db := fmt.Sprintf("omniel_test_first_flush_%d", time.Now().UnixNano())
+	admin, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer admin.Close()
+	t.Cleanup(func() { admin.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+
+	proxy := startDelayedProxy(t, addr)
+	proxy.delay.Store(int64(900 * time.Millisecond))
+	s, err := New(ctx, Config{
+		Addr:         []string{proxy.addr},
+		Database:     db,
+		StartTimeout: 15 * time.Second,
+		BatchRows:    100,
+	})
+	must(t, err)
+
+	const batches = 32
+	const batchRows = 100
+	const wantRows = batches * batchRows
+	t0 := time.Now()
+	for b := range batches {
+		time.Sleep(time.Until(t0.Add(time.Duration(b) * 15 * time.Millisecond)))
+		for i := range batchRows {
+			f := &pipeline.FlowRecord{
+				Transport: "tcp", SrcIP: "192.0.2.1", DstIP: "192.0.2.2",
+				SrcPort: uint16(b*batchRows + i + 1), DstPort: 443,
+				FirstSeenNs: t0.UnixNano(), LastSeenNs: t0.UnixNano(),
+			}
+			must(t, s.WriteFlow(0, f))
+		}
+	}
+	must(t, s.Close())
+
+	if st := s.Stats(); st.Rows != wantRows || st.DroppedRows != 0 || st.FailedRows != 0 {
+		t.Fatalf("stats %+v, want Rows=%d DroppedRows=0 FailedRows=0", st, wantRows)
+	}
+	var count uint64
+	must(t, admin.QueryRow(ctx, "SELECT count() FROM "+db+".conn").Scan(&count))
+	if count != wantRows {
+		t.Fatalf("conn rows = %d, want %d", count, wantRows)
 	}
 }

@@ -108,35 +108,32 @@ func New(ctx context.Context, cfg Config) (*Sink, error) {
 		return nil, fmt.Errorf("clickhouse: TTLDays %d above %d, use 0 to keep data forever", cfg.TTLDays, MaxTTLDays)
 	}
 	cfg = withDefaults(cfg)
-	migrateOpts := chOptions(cfg)
-	migrateOpts.DialStrategy = ctxBoundDialStrategy
-	migrateConn, err := ch.Open(migrateOpts)
-	if err != nil {
-		return nil, err
-	}
-	m := &migrator{ctx: ctx, conn: migrateConn, db: cfg.Database}
-	if cfg.StartTimeout > 0 {
-		defer m.setTimeout(cfg.StartTimeout)()
-	}
-	err = m.migrate(cfg.TTLDays, cfg.KeepTTL)
-	_ = migrateConn.Close()
-	if err != nil {
-		return nil, err
-	}
-	conn, err := ch.Open(chOptions(cfg))
-	if err != nil {
-		return nil, err
-	}
-	return start(cfg, conn), nil
-}
-
-func chOptions(cfg Config) *ch.Options {
-	return &ch.Options{
+	var startupDone atomic.Bool
+	conn, err := ch.Open(&ch.Options{
 		Addr:         cfg.Addr,
 		Auth:         ch.Auth{Database: "default", Username: cfg.Username, Password: cfg.Password},
 		Compression:  &ch.Compression{Method: ch.CompressionLZ4},
 		MaxOpenConns: cfg.Writers + 1,
+		DialStrategy: func(ctx context.Context, connID int, opt *ch.Options, dial ch.Dial) (ch.DialResult, error) {
+			if startupDone.Load() {
+				return ch.DefaultDialStrategy(ctx, connID, opt, dial)
+			}
+			return ctxBoundDialStrategy(ctx, connID, opt, dial)
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
+	m := &migrator{ctx: ctx, conn: conn, db: cfg.Database}
+	if cfg.StartTimeout > 0 {
+		defer m.setTimeout(cfg.StartTimeout)()
+	}
+	if err := m.migrate(cfg.TTLDays, cfg.KeepTTL); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	startupDone.Store(true)
+	return start(cfg, conn), nil
 }
 
 // ctxBoundDialStrategy bounds each dial and native handshake to the active
