@@ -349,3 +349,27 @@ func TestOverviewCoversFlowsStartedInWindow(t *testing.T) {
 	})
 	t.Run("clickhouse", func(t *testing.T) { check(t, overviewStore(t, "omniel_test_api_window", flows)) })
 }
+
+func TestFlowTransportFilterClickHouse(t *testing.T) {
+	flows := []*pipeline.FlowRecord{
+		testFlow("icmp6", ""),
+		testFlow("rsvp", "rsvp"),
+	}
+	store := overviewStore(t, "omniel_test_api_transport", flows)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		transport string
+		want      int
+	}{
+		{"icmpv6", 1},
+		{"icmp6", 1},
+		{"rsvp", 1},
+		{"46", 1},
+	} {
+		got, err := store.QueryFlows(ctx, FlowFilter{Transport: tc.transport, Page: 1, PageSize: 10})
+		must(t, err)
+		if got.Total != tc.want {
+			t.Errorf("QueryFlows(transport=%q) total = %d, want %d", tc.transport, got.Total, tc.want)
+		}
+	}
+}

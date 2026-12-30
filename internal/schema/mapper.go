@@ -139,7 +139,7 @@ func (m *Mapper) Flow(f *pipeline.FlowRecord) {
 	m.emit(&Conn{
 		Meta: Meta{
 			TS: time.Unix(0, f.FirstSeenNs).UTC(), CommunityID: f.CommunityID,
-			SrcIP: src, SrcPort: f.SrcPort, DstIP: dst, DstPort: f.DstPort, Transport: f.Transport,
+			SrcIP: src, SrcPort: f.SrcPort, DstIP: dst, DstPort: f.DstPort, Transport: pipeline.CanonicalTransport(f.Transport),
 		},
 		DurationNs: f.LastSeenNs - f.FirstSeenNs, VLAN: f.VLAN,
 		OrigPkts: f.Packets[0], RespPkts: f.Packets[1], OrigBytes: f.Bytes[0], RespBytes: f.Bytes[1],

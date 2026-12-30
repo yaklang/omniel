@@ -359,6 +359,7 @@ var ErrFilter = errors.New("invalid filter")
 // Filter selects file rows. Zero values match everything.
 type Filter struct {
 	Query       string // substring of the file name, URI or host; or an exact hash
+	SHA256      string // exact SHA-256 hash
 	Protocol    string
 	MIME        string
 	IP          string // either endpoint
@@ -376,11 +377,15 @@ func (f Filter) where() (string, []any, error) {
 		conds = append(conds, cond)
 		args = append(args, a...)
 	}
+	if f.SHA256 != "" {
+		add("sha256 = ?", strings.ToLower(f.SHA256))
+	}
 	if q := f.Query; q != "" {
-		if h := strings.ToLower(q); isHex(h) && (len(h) == 32 || len(h) == 40 || len(h) == 64) {
-			add("(md5 = ? OR sha1 = ? OR sha256 = ?)", h, h, h)
+		const text = "positionCaseInsensitive(filename, ?) > 0 OR positionCaseInsensitive(uri, ?) > 0 OR positionCaseInsensitive(host, ?) > 0"
+		if col := hashColumn(q); col != "" {
+			add("("+col+" = ? OR "+text+")", strings.ToLower(q), q, q, q)
 		} else {
-			add("(positionCaseInsensitive(filename, ?) > 0 OR positionCaseInsensitive(uri, ?) > 0 OR positionCaseInsensitive(host, ?) > 0)", q, q, q)
+			add("("+text+")", q, q, q)
 		}
 	}
 	if f.Protocol != "" {
@@ -407,6 +412,22 @@ func (f Filter) where() (string, []any, error) {
 		return "", nil, nil
 	}
 	return " WHERE " + strings.Join(conds, " AND "), args, nil
+}
+
+func hashColumn(s string) string {
+	h := strings.ToLower(s)
+	if !isHex(h) {
+		return ""
+	}
+	switch len(h) {
+	case 32:
+		return "md5"
+	case 40:
+		return "sha1"
+	case 64:
+		return "sha256"
+	}
+	return ""
 }
 
 func isHex(s string) bool {

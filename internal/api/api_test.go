@@ -1093,3 +1093,110 @@ func isPathOpen(target string) bool {
 	}
 	return false
 }
+
+func TestParseIPProtoNetworkProtocols(t *testing.T) {
+	for name, want := range map[string]uint8{
+		"igmp":   2,
+		"rsvp":   46,
+		"ospf":   89,
+		"pim":    103,
+		"vrrp":   112,
+		"l2tp":   115,
+		"icmp6":  58,
+		"icmpv6": 58,
+	} {
+		got, err := parseIPProto(name)
+		if err != nil || got != want {
+			t.Errorf("parseIPProto(%q) = %d, %v; want %d", name, got, err, want)
+		}
+	}
+
+	ps, err := pcapstore.Open(pcapstore.Config{
+		Dir:           t.TempDir(),
+		Cores:         1,
+		BlockDuration: time.Minute,
+		BlockBytes:    1 << 20,
+		MaxBytes:      4 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+
+	buf := gopacket.NewSerializeBuffer()
+	err = gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true},
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 1},
+			DstMAC:       net.HardwareAddr{0x01, 0x00, 0x5e, 0, 0, 251},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		&layers.IPv4{
+			Version:  4,
+			TTL:      1,
+			Protocol: layers.IPProtocolIGMP,
+			SrcIP:    net.IP{10, 0, 0, 1},
+			DstIP:    net.IP{224, 0, 0, 251},
+		},
+		gopacket.Payload([]byte{0x16, 0x00, 0x09, 0xfb, 224, 0, 0, 251}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt := buf.Bytes()
+	if err := ps.WritePacket(0, gopacket.CaptureInfo{
+		Timestamp:     time.Now().UTC(),
+		CaptureLength: len(pkt),
+		Length:        len(pkt),
+	}, layers.LinkTypeEthernet, pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(ServerConfig{PCAP: ps})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/flows/pcap?src_ip=10.0.0.1&dst_ip=224.0.0.251&transport=igmp", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows/pcap?transport=igmp status = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFlowTransportFilterNormalization(t *testing.T) {
+	where, params, err := buildFlowWhere(FlowFilter{Transport: "icmpv6"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(where, "transport") || params["transport"] != "icmp6" {
+		t.Errorf("buildFlowWhere(icmpv6) = %q %v, want transport=icmp6", where, params)
+	}
+
+	where, params, err = buildFlowWhere(FlowFilter{Transport: "rsvp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params["transport"] != "rsvp" || params["transport_alt"] != "46" {
+		t.Errorf("buildFlowWhere(rsvp) = %q %v, want rsvp and 46", where, params)
+	}
+
+	store := NewMockStore(time.Now())
+	store.flows = []Flow{
+		{CommunityID: "1:icmp6", Transport: "icmp6", SrcIP: "2001:db8::1", DstIP: "2001:db8::2"},
+		{CommunityID: "1:rsvp-named", Transport: "rsvp", SrcIP: "10.0.0.1", DstIP: "10.0.0.2"},
+		{CommunityID: "1:rsvp-num", Transport: "46", SrcIP: "10.0.0.3", DstIP: "10.0.0.4"},
+	}
+	for _, tc := range []struct {
+		filter string
+		want   int
+	}{
+		{"icmpv6", 1},
+		{"icmp6", 1},
+		{"rsvp", 2},
+		{"46", 2},
+	} {
+		page, err := store.QueryFlows(context.Background(), FlowFilter{Transport: tc.filter, Page: 1, PageSize: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != tc.want {
+			t.Errorf("QueryFlows(transport=%q) total = %d, want %d", tc.filter, page.Total, tc.want)
+		}
+	}
+}
