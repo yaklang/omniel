@@ -448,16 +448,20 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 		// Pick up lines written to the old file just before the rename, or
 		// after it while waiting for the sink.
 		var err error
-		for at := int64(-1); err == nil && t.f != nil && t.pos.Offset != at; {
+		f := t.f
+		for at := int64(-1); err == nil && t.f == f && t.pos.Offset != at; {
 			at = t.pos.Offset
 			err = r.drain(ctx, t)
+		}
+		if err == nil && t.f != f {
+			return true, r.save(t) // drain moved on, maybe to one of files
 		}
 		if err == nil {
 			err = ctx.Err() // the checkpoint stays on an unfinished file
 		}
-		f := files.current
+		to := files.current
 		if err == nil && i < len(files.rotated) {
-			f, err = files.rotated[i].open()
+			to, err = files.rotated[i].open()
 		}
 		if err == errMoved {
 			return true, r.save(t)
@@ -470,7 +474,7 @@ func (r *EveReader) follow(ctx context.Context, t *eveTail) (bool, error) {
 			done = append(done, fileKey(fi))
 		}
 		t.close()
-		t.start(f, done)
+		t.start(to, done)
 	}
 	return true, r.save(t)
 }

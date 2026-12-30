@@ -2029,3 +2029,37 @@ func TestEveReaderCopyTruncateThenRename(t *testing.T) {
 	defer h.stop()
 	h.waitSIDs(1, 2, 3)
 }
+
+// The reader is on an empty eve.json that is rotated twice before follow runs.
+// The file in between is read once.
+func TestEveReaderRotatedTwiceBeforeFollow(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.drain(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	h.rotate(now.Add(time.Second)) // still empty
+	h.append(eveLine(1))
+	h.rotate(now.Add(2 * time.Second))
+	h.append(eveLine(2))
+	if err := os.Chtimes(h.path, now.Add(3*time.Second), now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for switched := true; switched; {
+		var err error
+		if switched, err = r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1, 2)
+}
