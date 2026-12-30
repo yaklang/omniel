@@ -240,7 +240,16 @@ func cleartextCredentials(e *Event) (string, bool) {
 		}
 		return "", false
 	}
-	// IMAP literals can be large, so only the first line is split, in place.
+	// Inspect command session events only; skip message data events.
+	if s := e.Session; len(s) > 0 {
+		if role, ok := s["Role"].(string); ok && role != "command" {
+			return "", false
+		}
+		if name, _ := s["Packet Name"].(string); name == "DATA Body" || name == "DATA" {
+			return "", false
+		}
+	}
+	// Only the first line is split, in place, to avoid copying large payloads.
 	line, _, _ := bytes.Cut(raw, []byte("\n"))
 	line = bytes.TrimSuffix(line, []byte("\r"))
 	first, line := cutWord(line)
@@ -251,9 +260,9 @@ func cleartextCredentials(e *Event) (string, bool) {
 		return e.Protocol + " PASS", true
 	case len(third) > 0 && bytes.EqualFold(second, []byte("LOGIN")) && e.Protocol == "imap":
 		return "imap LOGIN", true
-	case bytes.EqualFold(first, []byte("AUTH")) && cleartextMechanism(second) != "":
+	case bytes.EqualFold(first, []byte("AUTH")) && e.Protocol != "imap" && cleartextMechanism(second) != "":
 		return e.Protocol + " AUTH " + cleartextMechanism(second), true
-	case bytes.EqualFold(second, []byte("AUTHENTICATE")) && cleartextMechanism(third) != "":
+	case bytes.EqualFold(second, []byte("AUTHENTICATE")) && e.Protocol == "imap" && cleartextMechanism(third) != "":
 		return "imap AUTHENTICATE " + cleartextMechanism(third), true
 	}
 	return "", false

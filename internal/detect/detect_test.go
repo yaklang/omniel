@@ -119,6 +119,12 @@ func TestCleartextCredentials(t *testing.T) {
 		{"imap long tag authenticate", 143, []msg{{1, "* OK hi\r\n"}, {0, longTag + " AUTHENTICATE PLAIN\r\n"}, {1, "+ \r\n"}}, "imap AUTHENTICATE PLAIN"},
 		{"imap tabs", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1\tlogin\tbob secret\r\n"}, {1, "a1 OK done\r\n"}}, "imap LOGIN"},
 		{"imap literal lines", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 FETCH 1 BODY[]\r\n"}, {1, imapLiteral(body)}, {1, "a1 OK done\r\n"}}, ""},
+		{"imap fetch literal auth line", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 FETCH 1 BODY[]\r\n"}, {1, imapLiteral("AUTH PLAIN AGJvYgBzZWNyZXQ=\r\n")}, {1, "a1 OK done\r\n"}}, ""},
+		{"imap fetch literal login line", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 FETCH 1 BODY[]\r\n"}, {1, imapLiteral("a1 LOGIN bob secret\r\n")}, {1, "a1 OK done\r\n"}}, ""},
+		{"imap append literal login line", 143, []msg{{1, "* OK hi\r\n"}, {0, "a1 APPEND INBOX {21}\r\n"}, {1, "+ ready\r\n"}, {0, "a1 LOGIN bob secret\r\n"}, {0, "\r\n"}, {1, "a1 OK done\r\n"}}, ""},
+		{"smtp data body auth plain", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250 ok\r\n"}, {0, "MAIL FROM:<a@b>\r\n"}, {1, "250 ok\r\n"}, {0, "RCPT TO:<c@d>\r\n"}, {1, "250 ok\r\n"}, {0, "DATA\r\n"}, {1, "354 go\r\n"}, {0, "AUTH PLAIN AGJvYgBzZWNyZXQ=\r\n.\r\n"}, {1, "250 ok\r\n"}}, ""},
+		{"smtp data body auth login", 25, []msg{{1, "220 hi\r\n"}, {0, "EHLO x\r\n"}, {1, "250 ok\r\n"}, {0, "MAIL FROM:<a@b>\r\n"}, {1, "250 ok\r\n"}, {0, "RCPT TO:<c@d>\r\n"}, {1, "250 ok\r\n"}, {0, "DATA\r\n"}, {1, "354 go\r\n"}, {0, "AUTH LOGIN\r\n.\r\n"}, {1, "250 ok\r\n"}}, ""},
+		{"pop3 retr body pass line", 110, []msg{{1, "+OK hi\r\n"}, {0, "RETR 1\r\n"}, {1, "+OK\r\n"}, {1, "PASS secret\r\n.\r\n"}}, ""},
 		{"http bearer", 80, []msg{{0, "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer x\r\n\r\n"}, {1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}}, ""},
 	} {
 		got := run(sessionEvents(t, c.port, c.msgs...)...)
