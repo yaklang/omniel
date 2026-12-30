@@ -121,11 +121,12 @@ func smbExecutableWrite(e *Event) (string, bool) {
 		if !slices.ContainsFunc(strs(f["Access Intent"]), func(a string) bool { return slices.Contains(smbWriteAccess, a) }) {
 			return "", false
 		}
-		base, _, _ := strings.Cut(name, ":") // Ignore the NTFS stream for extension matching.
-		lower := strings.ToLower(base)
-		for _, ext := range executableExts {
-			if strings.HasSuffix(lower, ext) {
-				return "file=" + name, true
+		// Either the file or its NTFS stream may carry the extension.
+		for _, part := range strings.Split(strings.ToLower(name), ":") {
+			for _, ext := range executableExts {
+				if strings.HasSuffix(part, ext) {
+					return "file=" + name, true
+				}
 			}
 		}
 		return "", false
