@@ -333,9 +333,10 @@ FORMAT JSONEachRow`, params, &raw)
 // while that is unknown.
 const protocolExpr = "if(app_proto = '', transport, app_proto)"
 
-// QueryOverview aggregates closed flows and alerts of the window. Live
-// rates (bps, pps, drops, active flows) come from the StatsProvider; the
-// timeline spreads each flow's bytes over its first-seen bucket.
+// QueryOverview aggregates the closed flows that started in the window and
+// its alerts. Live rates (bps, pps, drops, active flows) come from the
+// StatsProvider; the timeline spreads each flow's bytes over its first-seen
+// bucket.
 func (s *ClickHouseStore) QueryOverview(ctx context.Context, window time.Duration) (Overview, error) {
 	if window <= 0 {
 		window = time.Hour
@@ -395,7 +396,7 @@ GROUP BY protocol ORDER BY bytes DESC LIMIT 12 FORMAT JSONEachRow`, params, &pro
 	metrics.AlertsTotal = alerts.Total
 	metrics.AlertsBySeverity = alerts.SeverityCounts
 
-	top, err := s.QueryFlows(ctx, FlowFilter{StartNs: startNs, SortBy: "bytes", SortOrder: "desc", Page: 1, PageSize: 6})
+	top, err := s.QueryFlows(ctx, FlowFilter{startedNs: startNs, SortBy: "bytes", SortOrder: "desc", Page: 1, PageSize: 6})
 	if err != nil {
 		return Overview{}, err
 	}
@@ -523,6 +524,9 @@ func (w *where) build() (string, map[string]string, error) {
 
 func buildFlowWhere(f FlowFilter) (string, map[string]string, error) {
 	var w where
+	if f.startedNs > 0 {
+		w.add("ts >= fromUnixTimestamp64Nano({started_ns:Int64})", "started_ns", strconv.FormatInt(f.startedNs, 10))
+	}
 	if f.StartNs > 0 {
 		w.add(lastSeenExpr+" >= {start_ns:Int64}", "start_ns", strconv.FormatInt(f.StartNs, 10))
 	}
