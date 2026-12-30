@@ -66,6 +66,14 @@ func run(ctx context.Context, cfg Config) error {
 	if err := n.open(ctx); err != nil {
 		return errors.Join(err, n.close())
 	}
+	if mgr != nil {
+		cfg.PCAP.MaxSize = ByteSize(n.pcaps.MaxBytes())
+		if n.files != nil && n.files.vault != nil {
+			cfg.Files.MaxSize = ByteSize(n.files.vault.MaxBytes())
+		}
+		n.cfg, mgr.run = cfg, cfg
+		mgr.agent.SaveRetention(retention(cfg))
+	}
 	slog.Info("omniel started", "interface", cfg.Capture.Interface, "cores", cfg.Capture.Cores,
 		"fanout_id", cfg.Capture.FanoutID, "pcap_dir", cfg.PCAP.Dir, "pcap_max", cfg.PCAP.MaxSize,
 		"clickhouse", cfg.ClickHouse.Addr, "listen", n.ln.Addr().String(), "eve", cfg.Detect.Eve)
@@ -93,13 +101,13 @@ func (n *node) open(ctx context.Context) error {
 	}
 
 	var err error
-	n.pcaps, err = pcapstore.Open(pcapstore.Config{
+	n.pcaps, err = pcapstore.OpenWithRetention(pcapstore.Config{
 		Dir:           cfg.PCAP.Dir,
 		Cores:         cfg.Capture.Cores,
 		BlockDuration: cfg.PCAP.BlockDuration,
 		BlockBytes:    int64(cfg.PCAP.BlockSize),
 		MaxBytes:      int64(cfg.PCAP.MaxSize),
-	})
+	}, n.mgr != nil && n.mgr.localFallback)
 	if err != nil {
 		return fmt.Errorf("pcap store %s: %w", cfg.PCAP.Dir, err)
 	}

@@ -90,6 +90,15 @@ type writer struct {
 // removes PCAPs whose file header is incomplete and the oldest blocks beyond
 // the capacity. A full disk evicts the oldest blocks as in WritePacket.
 func Open(cfg Config) (*Store, error) {
+	return OpenWithRetention(cfg, false)
+}
+
+// MaxBytes returns the effective capacity, including any retained blocks.
+func (s *Store) MaxBytes() int64 { return s.cfg.MaxBytes }
+
+// OpenWithRetention raises the capacity to fit existing blocks when the
+// previous limit is unknown and keepExisting is set.
+func OpenWithRetention(cfg Config, keepExisting bool) (*Store, error) {
 	if cfg.Dir == "" || cfg.Cores <= 0 || cfg.BlockDuration <= 0 ||
 		cfg.BlockBytes < fileHeader+indexHeader+recordHeader+entrySize ||
 		cfg.BlockBytes > math.MaxUint32 || cfg.MaxBytes/cfg.BlockBytes < int64(cfg.Cores) {
@@ -122,8 +131,10 @@ func Open(cfg Config) (*Store, error) {
 		s.seq = seq
 		s.blocks = append(s.blocks, &block{path: path})
 	}
-	if err := s.trim(0); err != nil {
-		return nil, err
+	if !keepExisting {
+		if err := s.trim(0); err != nil {
+			return nil, err
+		}
 	}
 	for i := 0; i < len(s.blocks); {
 		path := s.blocks[i].path
@@ -138,7 +149,14 @@ func Open(cfg Config) (*Store, error) {
 		}
 		i = max(i-1, 0) // the oldest block, possibly this one, is gone
 	}
-	if err := s.trim(0); err != nil { // restored blocks may exceed BlockBytes
+	if keepExisting {
+		// Round up because trim rounds capacity down to whole blocks.
+		var used int64
+		for _, b := range s.blocks {
+			used += cfg.BlockBytes + b.excess
+		}
+		s.cfg.MaxBytes = max(cfg.MaxBytes, (used+cfg.BlockBytes-1)/cfg.BlockBytes*cfg.BlockBytes)
+	} else if err := s.trim(0); err != nil { // restored blocks may exceed BlockBytes
 		return nil, err
 	}
 	return s, nil

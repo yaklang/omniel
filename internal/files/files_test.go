@@ -413,6 +413,15 @@ func TestVaultEvictsOldest(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(dir, keys[1][:2], ".tmp-x"), nil, 0o600)
 
+	// A fallback start keeps both files even if the local limit is lower.
+	v, err = OpenVaultWithRetention(dir, 15, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, used := v.Usage(); n != 2 || used != 20 || v.MaxBytes() != 20 {
+		t.Fatalf("fallback: %d files, %d bytes", n, used)
+	}
+
 	// Reopening with less room keeps the newest file only.
 	v, err = OpenVault(dir, 15)
 	if err != nil {

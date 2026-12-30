@@ -35,6 +35,15 @@ type Vault struct {
 // OpenVault indexes the files already in dir, puts back files whose eviction
 // was interrupted and removes leftovers of interrupted writes.
 func OpenVault(dir string, maxBytes int64) (*Vault, error) {
+	return OpenVaultWithRetention(dir, maxBytes, false)
+}
+
+// MaxBytes returns the effective capacity of the vault.
+func (v *Vault) MaxBytes() int64 { return v.maxBytes }
+
+// OpenVaultWithRetention raises the capacity to fit existing files when
+// keepExisting is set.
+func OpenVaultWithRetention(dir string, maxBytes int64, keepExisting bool) (*Vault, error) {
 	if maxBytes <= 0 {
 		return nil, errors.New("files: vault size must be positive")
 	}
@@ -89,7 +98,9 @@ func OpenVault(dir string, maxBytes int64) (*Vault, error) {
 	for _, f := range all {
 		v.add(f.hash, f.size)
 	}
-	if err := v.evict(0); err != nil {
+	if keepExisting {
+		v.maxBytes = max(v.maxBytes, v.used)
+	} else if err := v.evict(0); err != nil {
 		slog.Warn("file vault over its size limit", "dir", dir, "err", err)
 	}
 	return v, nil

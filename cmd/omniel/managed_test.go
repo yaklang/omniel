@@ -184,9 +184,7 @@ func (idleNode) Status(context.Context) agent.Heartbeat                       { 
 func (idleNode) Apply(agent.ManagedConfig) ([]string, error)                  { return nil, nil }
 func (idleNode) ExportPCAP(context.Context, io.Writer, pcapstore.Query) error { return nil }
 
-// A probe that restarts while its managed config is rejected starts with
-// the last one it accepted, or at least with its assigned database.
-func TestRestartWithRejectedManagedConfig(t *testing.T) {
+func managedRestart(t *testing.T) (*Config, func(string), func(string, int, bool) *managed, *http.ServeMux, *httptest.Server) {
 	const token = "0123456789abcdef-token"
 	m, err := manager.New(manager.Config{StateDir: t.TempDir(), EnrollToken: token, TLSNames: []string{"127.0.0.1"}})
 	if err != nil {
@@ -199,7 +197,7 @@ func TestRestartWithRejectedManagedConfig(t *testing.T) {
 	srv := httptest.NewUnstartedServer(m.AgentHandler())
 	srv.TLS = tc
 	srv.StartTLS()
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	admin := http.NewServeMux()
 	m.RegisterAdmin(admin)
 	save := func(doc string) {
@@ -232,6 +230,45 @@ func TestRestartWithRejectedManagedConfig(t *testing.T) {
 		return mgr
 	}
 
+	return &base, save, start, admin, srv
+}
+
+func TestLegacyRetention(t *testing.T) {
+	base, save, start, _, _ := managedRestart(t)
+	base.Capture.Cores = 2
+	base.PCAP.Dir, base.PCAP.BlockSize, base.PCAP.MaxSize = t.TempDir(), 1<<20, 2<<20
+	base.Files.Dir, base.Files.Store, base.Files.MaxSize = t.TempDir(), true, 16<<20
+	save("pcap: {block_size: 2MiB, max_size: 12MiB}\nfiles: {max_size: 64MiB}")
+	start("", 30, false)
+	// Older probes have only the fetched config, which bootstrap replaces.
+	if err := os.Remove(filepath.Join(base.Manager.StateDir, "applied.json")); err != nil {
+		t.Fatal(err)
+	}
+	save("capture: {cores: 0}")
+	mgr := start("", 30, true)
+	if c := mgr.run; !mgr.localFallback || c.PCAP.BlockSize != 2<<20 || c.PCAP.MaxSize != 12<<20 || c.Files.MaxSize != 64<<20 {
+		t.Fatalf("fallback limits: %+v, %s", c.PCAP, c.Files.MaxSize)
+	}
+
+	// The download is now the rejected revision. Keep the running limits,
+	// allowing for more cores and a larger local file budget.
+	mgr.agent.SaveRetention(retention(mgr.run))
+	base.Capture.Cores, base.PCAP.MaxSize, base.Files.MaxSize = 8, 8<<20, 80<<20
+	c := start("", 30, true).run
+	if c.PCAP.BlockSize != 2<<20 || c.PCAP.MaxSize != 16<<20 || c.Files.MaxSize != 80<<20 {
+		t.Fatalf("saved limits: %+v, %s", c.PCAP, c.Files.MaxSize)
+	}
+	base.PCAP.Dir, base.Files.Dir, base.Files.MaxSize = t.TempDir(), t.TempDir(), 16<<20
+	c = start("", 30, true).run
+	if c.PCAP != base.PCAP || c.Files.MaxSize != base.Files.MaxSize {
+		t.Fatalf("new directories: %+v, %s", c.PCAP, c.Files.MaxSize)
+	}
+}
+
+// A probe that restarts while its managed config is rejected starts with
+// the last one it accepted, or at least with its assigned database.
+func TestRestartWithRejectedManagedConfig(t *testing.T) {
+	_, save, start, admin, srv := managedRestart(t)
 	// Nothing accepted before: the retention of existing tables is kept,
 	// whether or not the rejected config has a usable one.
 	for _, doc := range []string{

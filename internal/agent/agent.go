@@ -121,7 +121,37 @@ func (a *Agent) Bootstrap(ctx context.Context) (ManagedConfig, error) {
 			return mc, nil
 		}
 	}
-	return a.readConfig("config.json"), err
+	return a.CachedConfig(), err
+}
+
+// CachedConfig returns the last fetched configuration, accepted or not.
+func (a *Agent) CachedConfig() ManagedConfig { return a.readConfig("config.json") }
+
+// Retention records only the storage settings in use at startup.
+type Retention struct {
+	PCAPDir    string `json:"pcap_dir"`
+	PCAPBytes  int64  `json:"pcap_bytes"`
+	BlockBytes int64  `json:"block_bytes"`
+	FilesDir   string `json:"files_dir"`
+	FilesBytes int64  `json:"files_bytes"`
+}
+
+// LastRetention returns the limits from the last successful start.
+func (a *Agent) LastRetention() Retention {
+	var r Retention
+	b, err := os.ReadFile(a.id.path("retention.json"))
+	if err != nil || json.Unmarshal(b, &r) != nil {
+		return Retention{}
+	}
+	return r
+}
+
+// SaveRetention persists the running limits independently of pending changes.
+func (a *Agent) SaveRetention(r Retention) {
+	b, _ := json.Marshal(r)
+	if err := writeFile(a.id.path("retention.json"), b); err != nil {
+		slog.Warn("saving retention limits", "err", err)
+	}
 }
 
 // LastApplied returns the last managed configuration that applied without
