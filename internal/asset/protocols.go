@@ -36,6 +36,7 @@ func (m *msg) fields(fn func(f map[string]any)) {
 // software records a server banner on the sender's port, and its OS
 // family as a hint when the banner names one.
 func (m *msg) software(banner string) {
+	banner = strings.TrimSpace(truncateUTF8(strings.TrimSpace(banner), maxValueBytes))
 	h := m.host(m.src)
 	if h == nil || banner == "" {
 		return
@@ -109,8 +110,8 @@ func dhcp(m *msg) {
 			if m.dport != 67 {
 				return
 			}
-			client = dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
-				fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
+			client = dhcpClient{name: printable(str(f["Hostname"])), vendor: strings.TrimSpace(printable(str(f["Vendor Class"]))),
+				fqdn: printable(str(f["Client FQDN"])), prl: printable(str(f["Parameter Request List String"]))}
 			if m.sport == 68 && ip.IsValid() && ip == m.src {
 				break
 			}
@@ -275,8 +276,10 @@ func multicastDNS(m *msg) {
 			case typ == 16 && strings.Contains(name, "._device-info._tcp."):
 				for _, t := range list(get(rr, "Text")) {
 					if model, ok := strings.CutPrefix(str(t), "model="); ok {
-						if h := m.host(m.src); h != nil {
-							h.OSHints = add(h.OSHints, "mdns model: "+model)
+						if model = strings.TrimSpace(printable(model)); model != "" {
+							if h := m.host(m.src); h != nil {
+								h.OSHints = add(h.OSHints, "mdns model: "+model)
+							}
 						}
 					}
 				}
@@ -350,8 +353,10 @@ func httpMessage(m *msg) {
 			ua := header(req["Headers"], "User-Agent")
 			if _, rest, ok := strings.Cut(ua, "("); ok {
 				platform, _, _ := strings.Cut(rest, ")")
-				if h := m.host(m.src); h != nil {
-					h.OSHints = add(h.OSHints, "ua: "+platform)
+				if platform = strings.TrimSpace(printable(platform)); platform != "" {
+					if h := m.host(m.src); h != nil {
+						h.OSHints = add(h.OSHints, "ua: "+platform)
+					}
 				}
 			}
 			return nil

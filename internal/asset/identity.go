@@ -20,7 +20,7 @@ func (h *Host) fact(proto, field, value string) {
 }
 
 func addFact(set []string, proto, field, value string) []string {
-	if value = printable(value); value != "" {
+	if value = strings.TrimSpace(printable(value)); value != "" {
 		set = add(set, proto+" "+field+": "+value)
 	}
 	return set

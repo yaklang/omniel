@@ -13,10 +13,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
-// maxValues caps every set column, in memory and in ClickHouse.
-const maxValues = 16
+// maxValues, maxValueBytes and maxSetBytes cap every set column in memory
+// (maxValues also caps ClickHouse arrays).
+const (
+	maxValues     = 16
+	maxValueBytes = 256
+	maxSetBytes   = 1024
+)
 
 // Host is one asset, keyed by IP address. VLANs are an attribute: shark
 // events carry none and TCP flow records report 0, so keying by VLAN would
@@ -99,7 +105,7 @@ type dhcpClient struct {
 }
 
 func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
-	v.name, v.vendor, v.fqdn, v.prl = strings.Clone(v.name), strings.Clone(v.vendor), strings.Clone(v.fqdn), strings.Clone(v.prl)
+	v.name, v.vendor, v.fqdn, v.prl = clip(v.name), clip(v.vendor), clip(v.fqdn), clip(v.prl)
 	v.seen = time.Now()
 	c.dhcpMu.Lock()
 	if _, ok := c.dhcp[k]; ok || len(c.dhcp) < c.cfg.MaxHosts {
@@ -226,17 +232,52 @@ func span(first, last time.Time, from, to int64) (time.Time, time.Time) {
 	return first, last
 }
 
+func clip(s string) string {
+	return strings.Clone(strings.TrimSpace(truncateUTF8(strings.TrimSpace(s), maxValueBytes)))
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && maxBytes-n < utf8.UTFMax && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	if n > 0 && utf8.ValidString(s[:n]) {
+		return s[:n]
+	}
+	out := 0
+	for i, r := range s {
+		if r == utf8.RuneError && !utf8.ValidString(s[i:min(i+utf8.UTFMax, len(s))]) {
+			break
+		}
+		size := utf8.RuneLen(r)
+		if i+size > maxBytes {
+			break
+		}
+		out = i + size
+	}
+	return s[:out]
+}
+
 // add appends v to a capped set unless an equal value (case-insensitive) is
-// present. v may be borrowed; the set keeps a copy.
+// present. Long values are truncated on a UTF-8 boundary and the set stays
+// within maxSetBytes. v may be borrowed; the set keeps a copy.
 func add(set []string, v string) []string {
-	v = strings.TrimSpace(v)
+	v = strings.TrimSpace(truncateUTF8(strings.TrimSpace(v), maxValueBytes))
 	if v == "" || len(set) >= maxValues {
 		return set
 	}
+	used := 0
 	for _, s := range set {
 		if strings.EqualFold(s, v) {
 			return set
 		}
+		used += len(s)
+	}
+	if used+len(v) > maxSetBytes {
+		return set
 	}
 	return append(set, strings.Clone(v))
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
@@ -493,5 +494,71 @@ func TestKerberosMachineNameFromRequestOnly(t *testing.T) {
 	hosts, _ := drain(t, c)
 	if h := hosts["192.0.2.2"]; h == nil || !slices.Equal(h.Hostnames, []string{"workstation"}) {
 		t.Fatalf("request sender: %+v", h)
+	}
+}
+
+func TestAssetValueLengthAndSetByteBudget(t *testing.T) {
+	c := NewCollector(Config{Cores: 2})
+	// Empty and control-byte User-Agent platforms are ignored.
+	for _, ua := range []string{"Agent ()", "Agent (   )", "Agent (Linux\x00bad)", "Agent (Linux\x07bell)"} {
+		c.WriteEvent(0, event("http", "tcp", "10.0.0.10:40000", "10.0.0.20:80",
+			map[string]any{"Message": map[string]any{"HTTP Request": map[string]any{
+				"Headers": []string{"User-Agent: " + ua},
+			}}}, nil, nil))
+	}
+	// Non-printable mDNS model is ignored.
+	c.WriteEvent(0, event("mdns", "udp", "10.0.0.10:5353", "224.0.0.251:5353",
+		map[string]any{"Response": true, "Answers": []any{
+			map[string]any{"Type": uint16(16), "Name": "dev._device-info._tcp.local", "Text": []string{"model=bad\x01model"}},
+		}}, nil, nil))
+	if hosts, _ := drain(t, c); hosts["10.0.0.10"] != nil && len(hosts["10.0.0.10"].OSHints) != 0 {
+		t.Fatalf("expected no hints for empty/non-printable values, got %q", hosts["10.0.0.10"].OSHints)
+	}
+
+	// Distinct long User-Agent platforms across both cores stay bounded per value and per set.
+	for i := range 16 {
+		platform := "Linux; id=" + strconv.Itoa(i) + "; " + strings.Repeat("中", 200)
+		c.WriteEvent(i%2, event("http", "tcp", "10.0.0.1:40000", "10.0.0.2:80",
+			map[string]any{"Message": map[string]any{"HTTP Request": map[string]any{
+				"Headers": []string{"User-Agent: Mozilla/5.0 (" + platform + ")"},
+			}}}, nil, nil))
+	}
+	// Long HTTP Server banner stays bounded in both service software and OS hints.
+	for i := range 16 {
+		banner := "Apache/2.4 (Ubuntu) id=" + strconv.Itoa(i) + " " + strings.Repeat("b", 1024)
+		c.WriteEvent(i%2, event("http", "tcp", "10.0.0.2:80", "10.0.0.1:40000",
+			map[string]any{"Message": map[string]any{"HTTP Response": map[string]any{
+				"Headers": []string{"Server: " + banner},
+			}}}, nil, nil))
+	}
+
+	hosts, svcs := drain(t, c)
+	checkSet := func(name string, vals []string) {
+		t.Helper()
+		if len(vals) == 0 {
+			t.Fatalf("%s: expected non-empty set", name)
+		}
+		total := 0
+		for _, v := range vals {
+			if len(v) > 256 {
+				t.Errorf("%s: value length %d exceeds 256", name, len(v))
+			}
+			if !utf8.ValidString(v) {
+				t.Errorf("%s: truncated value is not valid UTF-8: %q", name, v)
+			}
+			total += len(v)
+		}
+		if total > 1024 {
+			t.Errorf("%s: total bytes %d exceeds 1024", name, total)
+		}
+	}
+	checkSet("client OSHints", hosts["10.0.0.1"].OSHints)
+	checkSet("server OSHints", hosts["10.0.0.2"].OSHints)
+	checkSet("server Software", svcs["10.0.0.2 tcp/80"].Software)
+
+	// Truncation at a malformed UTF-8 boundary keeps a valid prefix.
+	bad := add(nil, strings.Repeat("a", maxValueBytes-1)+"\xe4b")
+	if len(bad) != 1 || len(bad[0]) != maxValueBytes-1 || !utf8.ValidString(bad[0]) {
+		t.Fatalf("unexpected truncated value: %q", bad)
 	}
 }
