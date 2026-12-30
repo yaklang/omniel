@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -847,4 +850,246 @@ func TestFlowDetailByPathKeepsSlashes(t *testing.T) {
 	if loc := rec.Header().Get("Location"); loc != "/api/v1/flows/detail" {
 		t.Errorf("GET /api/v1/flows//detail: status %d, location %q", rec.Code, loc)
 	}
+}
+
+func TestAPIPCAPDownloadWriteTimeoutReleasesBlockFD(t *testing.T) {
+	orig := pcapWriteTimeout
+	pcapWriteTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { pcapWriteTimeout = orig })
+
+	dir := t.TempDir()
+	ps, err := pcapstore.Open(pcapstore.Config{
+		Dir:           dir,
+		Cores:         1,
+		BlockDuration: time.Hour,
+		BlockBytes:    2 << 20,
+		MaxBytes:      16 << 20,
+	})
+	if err != nil {
+		t.Fatalf("pcapstore.Open: %v", err)
+	}
+	defer ps.Close()
+
+	srcMAC := net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
+	dstMAC := net.HardwareAddr{0x02, 0, 0, 0, 0, 2}
+	srcIP := net.IPv4(10, 1, 12, 44).To4()
+	dstIP := net.IPv4(10, 1, 12, 45).To4()
+	cid := pipeline.CommunityID("tcp", netip.MustParseAddr("10.1.12.44"), netip.MustParseAddr("10.1.12.45"), 54812, 443)
+	payload := bytes.Repeat([]byte("A"), 1400)
+	raw, err := serializeTCPFrame(srcMAC, dstMAC, srcIP, dstIP, true, 54812, 443, 1000, 2000, false, true, true, false, payload)
+	if err != nil {
+		t.Fatalf("serializeTCPFrame: %v", err)
+	}
+
+	// Populate multiple rotated blocks so the export streams from a sealed block.
+	baseTs := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	for i := range 3600 {
+		ci := gopacket.CaptureInfo{
+			Timestamp:     baseTs.Add(time.Duration(i) * time.Microsecond),
+			CaptureLength: len(raw),
+			Length:        len(raw),
+		}
+		if err := ps.WritePacket(0, ci, layers.LinkTypeEthernet, raw); err != nil {
+			t.Fatalf("WritePacket %d: %v", i, err)
+		}
+	}
+
+	matches, err := filepath.Glob(filepath.Join(dir, "*.pcap"))
+	if err != nil || len(matches) < 2 {
+		t.Fatalf("expected rotated pcap blocks, got %v (err=%v)", matches, err)
+	}
+	slices.Sort(matches)
+	sealedBlock := matches[0]
+
+	apiSrv := NewServer(ServerConfig{PCAP: ps})
+	handlerDone := make(chan struct{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			apiSrv.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go httpSrv.Serve(ln)
+	defer httpSrv.Close()
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
+	req := fmt.Sprintf("GET /api/v1/flows/pcap?community_id=%s HTTP/1.1\r\nHost: localhost\r\n\r\n", url.QueryEscape(cid))
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("PCAP handler remained blocked for slow reader; sealed block open=%v", isPathOpen(sealedBlock))
+	}
+
+	if isPathOpen(sealedBlock) {
+		t.Fatalf("sealed block %s remained open after handler returned", sealedBlock)
+	}
+}
+
+func TestAPIPCAPDownloadRefreshesWriteDeadline(t *testing.T) {
+	orig := pcapWriteTimeout
+	pcapWriteTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { pcapWriteTimeout = orig })
+
+	// Stream chunks spanning longer than both pcapWriteTimeout and Server.WriteTimeout.
+	const chunks = 4
+	const chunkSize = 8 << 10
+	exporter := pcapErrExporterFunc(func(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+		if _, err := dst.Write(make([]byte, pcapGlobalHeaderLen)); err != nil {
+			return err
+		}
+		buf := bytes.Repeat([]byte("P"), chunkSize)
+		for range chunks {
+			if _, err := dst.Write(buf); err != nil {
+				return err
+			}
+			time.Sleep(70 * time.Millisecond)
+		}
+		return nil
+	})
+
+	// 1. Server with WriteTimeout: active PCAP stream extends past WriteTimeout.
+	srv := httptest.NewUnstartedServer(NewServer(ServerConfig{PCAP: exporter}))
+	srv.Config.WriteTimeout = 150 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/flows/pcap?community_id=1:abc")
+	if err != nil {
+		t.Fatalf("streaming GET: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("reading streaming PCAP: %v", err)
+	}
+	if want := pcapGlobalHeaderLen + chunks*chunkSize; len(body) != want {
+		t.Fatalf("body len = %d, want %d", len(body), want)
+	}
+
+	// 2. Server with WriteTimeout == 0: keep-alive connection remains usable after pcapWriteTimeout elapses.
+	srvNoTO := httptest.NewServer(NewServer(ServerConfig{PCAP: exporter}))
+	defer srvNoTO.Close()
+	client := srvNoTO.Client()
+
+	resp, err = client.Get(srvNoTO.URL + "/api/v1/flows/pcap?community_id=1:abc")
+	if err != nil {
+		t.Fatalf("keep-alive PCAP GET: %v", err)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("keep-alive PCAP read: %v", err)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	resp, err = client.Get(srvNoTO.URL + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("follow-up keep-alive GET: %v", err)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up status=%d err=%v", resp.StatusCode, err)
+	}
+}
+
+func TestAPIPCAPDownloadRefreshesWriteDeadlineBeforeErrorOrEmpty(t *testing.T) {
+	orig := pcapWriteTimeout
+	pcapWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { pcapWriteTimeout = orig })
+
+	slowEmpty := pcapErrExporterFunc(func(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+		time.Sleep(90 * time.Millisecond)
+		_, err := dst.Write(make([]byte, pcapGlobalHeaderLen))
+		return err
+	})
+	slowErr := pcapErrExporterFunc(func(_ context.Context, _ io.Writer, _ pcapstore.Query) error {
+		time.Sleep(90 * time.Millisecond)
+		return pcapstore.ErrEvicted
+	})
+
+	for _, tc := range []struct {
+		name     string
+		exporter pcapErrExporterFunc
+		wantCode int
+	}{
+		{"empty_result", slowEmpty, http.StatusNotFound},
+		{"error_before_packets", slowErr, http.StatusGone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(NewServer(ServerConfig{PCAP: tc.exporter}))
+			srv.Config.WriteTimeout = 60 * time.Millisecond
+			srv.Start()
+			defer srv.Close()
+
+			resp, err := srv.Client().Get(srv.URL + "/api/v1/flows/pcap?community_id=1:abc")
+			if err != nil {
+				t.Fatalf("GET after WriteTimeout elapsed: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if resp.StatusCode != tc.wantCode {
+				t.Fatalf("status = %d body=%s, want %d", resp.StatusCode, body, tc.wantCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("Content-Type = %q, want JSON", ct)
+			}
+		})
+	}
+
+	// Keep-alive remains usable after an empty 404 when Server.WriteTimeout == 0.
+	srvNoTO := httptest.NewServer(NewServer(ServerConfig{PCAP: slowEmpty}))
+	defer srvNoTO.Close()
+	client := srvNoTO.Client()
+	resp, err := client.Get(srvNoTO.URL + "/api/v1/flows/pcap?community_id=1:abc")
+	if err != nil {
+		t.Fatalf("keep-alive 404 GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	time.Sleep(250 * time.Millisecond)
+	resp, err = client.Get(srvNoTO.URL + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("follow-up keep-alive GET after 404: %v", err)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up status=%d err=%v", resp.StatusCode, err)
+	}
+}
+
+func isPathOpen(target string) bool {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if link, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name())); err == nil && link == target {
+			return true
+		}
+	}
+	return false
 }

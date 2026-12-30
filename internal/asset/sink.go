@@ -48,8 +48,9 @@ type Sink struct {
 }
 
 var (
-	_ pipeline.EventSink  = (*Sink)(nil)
-	_ pipeline.PacketSink = (*Sink)(nil)
+	_ pipeline.EventSink        = (*Sink)(nil)
+	_ pipeline.TCPFlowCloseSink = (*Sink)(nil)
+	_ pipeline.PacketSink       = (*Sink)(nil)
 )
 
 // New connects, creates missing tables, sets their TTL and starts flushing.

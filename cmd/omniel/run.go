@@ -257,20 +257,13 @@ func (n *node) serve(ctx context.Context) error {
 	} else {
 		handler = n.auth.Handler(app)
 	}
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newAPIServer(handler)
 	if n.cfg.API.DebugListen != "" {
-		dbg := &http.Server{
-			Addr: n.cfg.API.DebugListen,
-			Handler: debugvars.Handler(http.NotFoundHandler(), map[string]func() any{
-				"capture":    func() any { return n.engine.Stats() },
-				"clickhouse": func() any { return n.ch.Stats() },
-				"files":      func() any { return n.files.stats() },
-			}),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
+		dbg := newDebugServer(n.cfg.API.DebugListen, debugvars.Handler(http.NotFoundHandler(), map[string]func() any{
+			"capture":    func() any { return n.engine.Stats() },
+			"clickhouse": func() any { return n.ch.Stats() },
+			"files":      func() any { return n.files.stats() },
+		}))
 		go func() {
 			if err := dbg.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 				slog.Warn("debug listener", "err", err)
@@ -426,6 +419,24 @@ func checkWritable(dir string) error {
 	}
 	f.Close()
 	return os.Remove(f.Name())
+}
+
+func newAPIServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+}
+
+func newDebugServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 }
 
 func perCore(total, cores int) int { return (total + cores - 1) / cores }

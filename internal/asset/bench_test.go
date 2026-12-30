@@ -132,6 +132,16 @@ func (t *timed) WriteFlow(core int, f *pipeline.FlowRecord) error {
 	return err
 }
 
+func (t *timed) CloseTCPFlow(core int, f pipeline.TCPFlowClose) {
+	cs, ok := t.s.(pipeline.TCPFlowCloseSink)
+	if !ok {
+		return
+	}
+	start := time.Now()
+	cs.CloseTCPFlow(core, f)
+	*t.spent += time.Since(start)
+}
+
 // WritePacket first copies the frame untimed, as the PCAP store does
 // before the inventory sees it in production.
 func (t *timed) WritePacket(core int, ci gopacket.CaptureInfo, link layers.LinkType, data []byte) error {

@@ -376,8 +376,10 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pw := &pcapResponseWriter{
-		w:        w,
-		filename: safePCAPFilename(pq),
+		w:           w,
+		rc:          http.NewResponseController(w),
+		filename:    safePCAPFilename(pq),
+		writeBudget: pcapWriteTimeout,
 	}
 	if err := export(r.Context(), pw, pq); err != nil {
 		if pw.started {
@@ -385,13 +387,21 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 			// cannot take the truncated capture for a complete one.
 			panic(http.ErrAbortHandler)
 		}
+		pw.setDeadline()
 		writeStoreError(w, err)
+		_ = pw.finish(r)
 		return
 	}
 	// pcapstore.Export emits a 24-byte header-only PCAP when no packets match;
 	// turn empty matches into a clean 404 JSON response.
 	if !pw.started {
+		pw.setDeadline()
 		writeError(w, http.StatusNotFound, "no packets matched query")
+		_ = pw.finish(r)
+		return
+	}
+	if err := pw.finish(r); err != nil {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -631,20 +641,72 @@ func safePCAPFilename(q pcapstore.Query) string {
 
 const pcapGlobalHeaderLen = 24
 
+// pcapWriteTimeout bounds how long a PCAP stream write may block waiting on a
+// client before the export is aborted and its block file descriptors released.
+var pcapWriteTimeout = 30 * time.Second
+
 // pcapResponseWriter buffers the 24-byte libpcap global header until at least
 // one packet byte arrives. This lets empty header-only exports from pcapstore
 // cleanly return HTTP 404 JSON, and ErrEvicted/ErrInvalidQuery return 410/400
 // JSON, while streaming all matching packets without buffering the payload.
 type pcapResponseWriter struct {
-	w        http.ResponseWriter
-	filename string
-	hdr      [pcapGlobalHeaderLen]byte
-	hdrLen   int
-	started  bool
+	w           http.ResponseWriter
+	rc          *http.ResponseController
+	filename    string
+	writeBudget time.Duration
+	nextRefresh time.Time
+	hdr         [pcapGlobalHeaderLen]byte
+	hdrLen      int
+	started     bool
+}
+
+func (p *pcapResponseWriter) setDeadline() {
+	if p.writeBudget <= 0 || p.rc == nil {
+		return
+	}
+	now := time.Now()
+	_ = p.rc.SetWriteDeadline(now.Add(p.writeBudget))
+	p.nextRefresh = now.Add(p.writeBudget / 4)
+}
+
+func (p *pcapResponseWriter) refreshDeadline() {
+	if p.writeBudget <= 0 || p.rc == nil {
+		return
+	}
+	now := time.Now()
+	if !p.nextRefresh.IsZero() && now.Before(p.nextRefresh) {
+		return
+	}
+	_ = p.rc.SetWriteDeadline(now.Add(p.writeBudget))
+	p.nextRefresh = now.Add(p.writeBudget / 4)
+}
+
+func (p *pcapResponseWriter) flush() error {
+	if p.rc == nil {
+		return nil
+	}
+	if p.writeBudget > 0 {
+		_ = p.rc.SetWriteDeadline(time.Now().Add(p.writeBudget))
+	}
+	if err := p.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+func (p *pcapResponseWriter) finish(r *http.Request) error {
+	if err := p.flush(); err != nil {
+		return err
+	}
+	if srv, ok := r.Context().Value(http.ServerContextKey).(*http.Server); !ok || srv.WriteTimeout == 0 {
+		_ = p.rc.SetWriteDeadline(time.Time{})
+	}
+	return nil
 }
 
 func (p *pcapResponseWriter) Write(b []byte) (int, error) {
 	if p.started {
+		p.refreshDeadline()
 		return p.w.Write(b)
 	}
 	total := len(b)
@@ -658,6 +720,7 @@ func (p *pcapResponseWriter) Write(b []byte) (int, error) {
 	}
 	// First packet byte arrived: commit HTTP PCAP headers, flush header + payload.
 	p.started = true
+	p.refreshDeadline()
 	p.w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	p.w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, p.filename))
 	p.w.Header().Set("X-Content-Type-Options", "nosniff")

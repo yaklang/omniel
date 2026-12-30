@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/yaklang/shark"
+	"github.com/yaklang/shark/pcaputil"
 )
 
 // msg is one event being read, with its shard locked.
@@ -36,6 +37,7 @@ func (m *msg) fields(fn func(f map[string]any)) {
 // software records a server banner on the sender's port, and its OS
 // family as a hint when the banner names one.
 func (m *msg) software(banner string) {
+	banner = strings.TrimSpace(truncateUTF8(strings.TrimSpace(banner), maxValueBytes))
 	h := m.host(m.src)
 	if h == nil || banner == "" {
 		return
@@ -109,8 +111,8 @@ func dhcp(m *msg) {
 			if m.dport != 67 {
 				return
 			}
-			client = dhcpClient{name: printable(str(f["Hostname"])), vendor: printable(str(f["Vendor Class"])),
-				fqdn: printable(str(f["Client FQDN"])), prl: str(f["Parameter Request List String"])}
+			client = dhcpClient{name: printable(str(f["Hostname"])), vendor: strings.TrimSpace(printable(str(f["Vendor Class"]))),
+				fqdn: printable(str(f["Client FQDN"])), prl: printable(str(f["Parameter Request List String"]))}
 			if m.sport == 68 && ip.IsValid() && ip == m.src {
 				break
 			}
@@ -148,7 +150,9 @@ func dhcp(m *msg) {
 		}
 		h.MACs = add(h.MACs, net.HardwareAddr(chaddr).String())
 		h.Hostnames = add(h.Hostnames, client.name)
-		h.Hostnames = add(h.Hostnames, client.fqdn)
+		if len(strings.TrimSpace(client.fqdn)) <= maxValueBytes {
+			h.Hostnames = add(h.Hostnames, client.fqdn)
+		}
 		h.fact("dhcp", "Client FQDN", client.fqdn)
 		h.fact("dhcp", "Parameter Request List", client.prl)
 		if client.vendor != "" {
@@ -275,8 +279,10 @@ func multicastDNS(m *msg) {
 			case typ == 16 && strings.Contains(name, "._device-info._tcp."):
 				for _, t := range list(get(rr, "Text")) {
 					if model, ok := strings.CutPrefix(str(t), "model="); ok {
-						if h := m.host(m.src); h != nil {
-							h.OSHints = add(h.OSHints, "mdns model: "+model)
+						if model = strings.TrimSpace(printable(model)); model != "" {
+							if h := m.host(m.src); h != nil {
+								h.OSHints = add(h.OSHints, "mdns model: "+model)
+							}
 						}
 					}
 				}
@@ -350,8 +356,10 @@ func httpMessage(m *msg) {
 			ua := header(req["Headers"], "User-Agent")
 			if _, rest, ok := strings.Cut(ua, "("); ok {
 				platform, _, _ := strings.Cut(rest, ")")
-				if h := m.host(m.src); h != nil {
-					h.OSHints = add(h.OSHints, "ua: "+platform)
+				if platform = strings.TrimSpace(printable(platform)); platform != "" {
+					if h := m.host(m.src); h != nil {
+						h.OSHints = add(h.OSHints, "ua: "+platform)
+					}
 				}
 			}
 			return nil
@@ -413,36 +421,76 @@ func dnp3(m *msg) {
 	}
 }
 
-// IEC 104 common address of the controlled station.
+// IEC 104 common address of the controlled station, from its own positive
+// responses and indications.
 func iec104(m *msg) {
 	s := m.e.Session
-	ca, ok := num(get(s, "ASDU", "Common Address"))
-	if !ok || str(s["Format"]) != "I" {
+	if str(s["Format"]) != "I" {
 		return
 	}
-	station := m.src
-	if str(s["Role"]) == "request" {
-		station = m.dst
+	role := str(s["Role"])
+	if role != "response" && role != "indication" {
+		return
 	}
-	m.ics(station, "iec104 common address "+strconv.FormatUint(ca, 10))
+	asdu := get(s, "ASDU")
+	if neg, _ := get(asdu, "Negative").(bool); neg {
+		return
+	}
+	if cot, ok := num(get(asdu, "Cause")); ok && cot >= 44 && cot <= 47 {
+		return
+	}
+	if ca, ok := num(get(asdu, "Common Address")); ok {
+		m.ics(m.src, "iec104 common address "+strconv.FormatUint(ca, 10))
+	}
+}
+
+func s7Domain(e *shark.Event) pcaputil.CaptureDomain {
+	return normalizeDomain(e.Domain)
 }
 
 // S7 connection requests address the PLC by rack and slot in the called
-// TSAP (COTP parameter 0xc2); Read SZL responses identify the PLC.
+// TSAP (COTP parameter 0xc2). The role waits until the PLC answers on the
+// same connection; Read SZL responses identify the PLC directly.
 func s7comm(m *msg) {
-	if str(m.e.Session["Userdata Type"]) == "response" && str(m.e.Session["Userdata Service"]) == "Read SZL" {
+	s := m.e.Session
+	if str(s["Userdata Type"]) == "response" && str(s["Userdata Service"]) == "Read SZL" {
 		device(m)
 	}
-	if str(m.e.Session["Packet Name"]) != "Connection Request" {
+	dom := s7Domain(m.e)
+	switch str(s["Packet Name"]) {
+	case "Connection Request":
+		if role := s7TSAPRole(s["Parameters"]); role != "" && m.src.IsValid() && m.dst.IsValid() {
+			m.c.s7Pend(s7Key{domain: dom, cli: m.src, srv: m.dst, cport: m.sport, sport: m.dport}, role, m.e.TCPFlowID)
+		}
+		return
+	case "Connection Confirm":
+		pending := m.c.s7Take(s7Key{domain: dom, cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport}, m.e.TCPFlowID)
+		if role := s7TSAPRole(s["Parameters"]); role != "" {
+			m.ics(m.src, role)
+			return
+		}
+		if pending != "" {
+			m.ics(m.src, pending)
+		}
 		return
 	}
-	for _, p := range list(m.e.Session["Parameters"]) {
+	rosctr, _ := num(s["ROSCTR"])
+	if rosctr == 2 || rosctr == 3 || str(s["Userdata Type"]) == "response" {
+		if pending := m.c.s7Take(s7Key{domain: dom, cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport}, m.e.TCPFlowID); pending != "" {
+			m.ics(m.src, pending)
+		}
+	}
+}
+
+func s7TSAPRole(params any) string {
+	for _, p := range list(params) {
 		code, _ := num(get(p, "Code"))
 		tsap, _ := get(p, "Value").([]byte)
 		if code == 0xc2 && len(tsap) == 2 {
-			m.ics(m.dst, fmt.Sprintf("s7 rack %d slot %d", tsap[1]>>5, tsap[1]&0x1f))
+			return fmt.Sprintf("s7 rack %d slot %d", tsap[1]>>5, tsap[1]&0x1f)
 		}
 	}
+	return ""
 }
 
 // BACnet devices announce themselves with I-Am and answer ReadProperty
