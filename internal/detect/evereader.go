@@ -163,10 +163,11 @@ func (r *EveReader) resume(t *eveTail) error {
 func (r *EveReader) locate(t *eveTail) error {
 	t.close()
 	var found *os.File
+	var unreadable error // eve.json seems to be the file but cannot be opened
 	pos, size := t.pos, int64(-1)
 	paths, failed := r.paths()
 	for _, p := range paths {
-		fi, err := os.Stat(p)
+		fi, err := r.stat(p)
 		if errors.Is(err, fs.ErrNotExist) || err == nil && !fi.Mode().IsRegular() {
 			continue
 		}
@@ -183,8 +184,7 @@ func (r *EveReader) locate(t *eveTail) error {
 				failed = rotatedError(err)
 			case p == filepath.Clean(r.Path):
 				if own {
-					found.Close()
-					return logError(err)
+					unreadable = err
 				}
 			case own || !compressed(p) && !t.pos.passed(fi):
 				failed = rotatedError(err) // it may be the file
@@ -209,6 +209,13 @@ func (r *EveReader) locate(t *eveTail) error {
 	if failed != nil {
 		found.Close()
 		return failed
+	}
+	if unreadable != nil && found != nil {
+		found.Close()
+		return rotatedError(unreadable) // the copy may hold unread lines
+	}
+	if unreadable != nil && (t.pos.Offset > 0 || len(t.pos.Head) > 0) {
+		return logError(unreadable)
 	}
 	if found == nil {
 		return r.reopen(t)
@@ -240,9 +247,9 @@ func (r *EveReader) reopen(t *eveTail) error {
 	return r.save(t)
 }
 
-// unread moves from an eve.json of which nothing was read to the oldest file
-// rotated since it was opened, if any. Copy-truncate rotation leaves no other
-// trace in that case.
+// unread moves from a file of which nothing was read to the oldest one rotated
+// before it since it was opened, if any. Copy-truncate rotation leaves no other
+// trace in that case. eve.json need not be readable again for that.
 func (r *EveReader) unread(t *eveTail) (bool, error) {
 	files, _, err := r.newer(nil, t.pos)
 	if errors.Is(err, errUnlisted) {
@@ -251,20 +258,27 @@ func (r *EveReader) unread(t *eveTail) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if len(files.rotated) == 0 || files.current.File == nil || inode(files.current.info) != t.pos.Inode {
-		files.current.Close()
-		return false, nil
+	files.current.Close()
+	id := eveID(t.f)
+	for _, f := range files.rotated {
+		if inode(f.info) == t.pos.Inode {
+			break // the file itself, so the others follow it
+		}
+		if f.id == id {
+			continue // a copy of it that is not truncated yet
+		}
+		next, err := f.open()
+		if err == errMoved {
+			return r.unread(t)
+		}
+		if err != nil {
+			return false, err
+		}
+		t.close()
+		t.start(next, t.pos.Done)
+		return true, nil
 	}
-	f, err := files.oldest()
-	if err == errMoved {
-		return r.unread(t)
-	}
-	if err != nil {
-		return false, err
-	}
-	t.close()
-	t.start(f, t.pos.Done)
-	return true, nil
+	return false, nil
 }
 
 // drain delivers every complete line and checkpoints the new position. If the
@@ -478,6 +492,7 @@ type eveFiles struct {
 type rotatedFile struct {
 	path string
 	info fs.FileInfo
+	id   string // eveID
 }
 
 // errLog marks an eve.json that cannot be read while no rotated file is known
@@ -543,6 +558,19 @@ func (r *EveReader) paths() ([]string, error) {
 		}
 	}
 	return paths, nil
+}
+
+// stat describes a file from paths. A symbolic link whose target cannot be
+// reached does not exist for the reader, unless it is eve.json itself: nothing
+// tells whether the target is a log, and it may never become accessible.
+func (r *EveReader) stat(path string) (fs.FileInfo, error) {
+	fi, err := os.Stat(path)
+	if err != nil && path != filepath.Clean(r.Path) {
+		if link, lerr := os.Lstat(path); lerr == nil && link.Mode()&fs.ModeSymlink != 0 {
+			return nil, fs.ErrNotExist
+		}
+	}
+	return fi, err
 }
 
 // compressed reports whether a rotated file is compressed, going by its name.
@@ -614,7 +642,7 @@ func (r *EveReader) newer(cur fs.FileInfo, pos evePosition) (files *eveFiles, do
 		if p == filepath.Clean(r.Path) || compressed(p) {
 			continue // if eve.json is newer than current, the next call finds it
 		}
-		fi, err := os.Stat(p)
+		fi, err := r.stat(p)
 		if errors.Is(err, fs.ErrNotExist) || err != nil && first {
 			continue
 		}
@@ -647,7 +675,7 @@ func (r *EveReader) newer(cur fs.FileInfo, pos evePosition) (files *eveFiles, do
 			done = append(done, id, fileKey(fi))
 		case f != nil && id == eveID(f): // a copy of eve.json, which is not truncated yet
 		default:
-			files.rotated = append(files.rotated, rotatedFile{p, fi})
+			files.rotated = append(files.rotated, rotatedFile{p, fi, id})
 		}
 	}
 	slices.SortStableFunc(files.rotated, func(a, b rotatedFile) int { return a.info.ModTime().Compare(b.info.ModTime()) })

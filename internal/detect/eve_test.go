@@ -1858,3 +1858,174 @@ func TestEveReaderRotatedWithoutLog(t *testing.T) {
 		}
 	}
 }
+
+// A symbolic link whose target cannot be reached does not hold back eve.json,
+// whether it was there before the first start or appeared later.
+func TestEveReaderUnreachableLink(t *testing.T) {
+	for _, target := range []string{"no access", "loop"} {
+		for _, before := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/before=%v", target, before), func(t *testing.T) {
+				h := newEveHarness(t)
+				link := func() {
+					to := h.path + ".old"
+					if target == "no access" {
+						dir := t.TempDir()
+						to = filepath.Join(dir, "eve.json")
+						h.write(to, 0, eveLine(100))
+						h.setMode(dir, 0)
+					}
+					if err := os.Symlink(to, h.path+".old"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if before {
+					link()
+				}
+				h.append(eveLine(1))
+				h.start()
+				h.waitSIDs(1)
+				if !before {
+					link()
+				}
+				h.rotate(time.Now())
+				h.append(eveLine(2))
+				h.waitSIDs(1, 2)
+				h.stop()
+				h.append(eveLine(3))
+				h.start()
+				defer h.stop()
+				h.waitSIDs(1, 2, 3)
+			})
+		}
+	}
+}
+
+// An eve.json that was empty, then copied and truncated, and can no longer be
+// opened does not hide the copy, whether the reader was running or stopped.
+func TestEveReaderCopyTruncateThenUnreadable(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("running=%v", running), func(t *testing.T) {
+			h := newEveHarness(t)
+			h.append(eveLine(1))
+			r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+			tail := &eveTail{}
+			defer func() { tail.close() }()
+			ctx := context.Background()
+			pass := func() error {
+				for {
+					if err := r.drain(ctx, tail); err != nil {
+						return err
+					}
+					if switched, err := r.follow(ctx, tail); !switched {
+						return err
+					}
+				}
+			}
+			if err := r.resume(tail); err != nil {
+				t.Fatal(err)
+			}
+			if err := pass(); err != nil {
+				t.Fatal(err)
+			}
+			h.rotate(time.Now())
+			h.append("")
+			if err := pass(); err != nil {
+				t.Fatal(err)
+			}
+			h.waitSIDs(1)
+
+			h.append(eveLine(2))
+			h.copyTruncate(h.path+".copy", time.Now().Add(time.Second))
+			h.append(eveLine(3))
+			h.setMode(h.path, 0)
+			if running {
+				if err := pass(); !errors.Is(err, errLog) {
+					t.Fatalf("pass: %v, want errLog", err)
+				}
+			} else if !h.fails() {
+				t.Fatal("not caught up after the copy")
+			}
+			h.waitSIDs(1, 2)
+
+			if err := os.Chmod(h.path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			h.append(eveLine(4))
+			tail.close()
+			h.start()
+			defer h.stop()
+			h.waitSIDs(1, 2, 3, 4)
+		})
+	}
+}
+
+// A copy that is not truncated yet is left alone while eve.json cannot be
+// opened again: its lines come from the file that is still open.
+func TestEveReaderCopyInProgressUnreadable(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	r := &EveReader{Path: h.path, Checkpoint: filepath.Join(h.dir, "eve.pos"), Sink: h.sink}
+	tail := &eveTail{}
+	defer tail.close()
+	if err := r.resume(tail); err != nil {
+		t.Fatal(err)
+	}
+	h.append(eveLine(1))
+	h.write(h.path+".copy", 0, eveLine(1))
+	h.setMode(h.path, 0)
+	for range 2 {
+		if err := r.drain(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.follow(context.Background(), tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.waitSIDs(1)
+}
+
+// While eve.json cannot be opened, a longer copy of what was read may hold
+// unread lines, so the reader has not caught up.
+func TestEveReaderUnreadableLogWithCopy(t *testing.T) {
+	h := newEveHarness(t)
+	h.append(eveLine(1))
+	h.start()
+	h.waitSIDs(1)
+	h.stop()
+	h.append(eveLine(2))
+	h.copyTruncate(h.path+".1", time.Now())
+	h.append(eveLine(3) + eveLine(4))
+	h.setMode(h.path, 0)
+	if h.fails() {
+		t.Fatal("caught up")
+	}
+	if err := os.Chmod(h.path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3, 4)
+}
+
+// A copy made before anything was read is found even if the truncated file was
+// renamed as well before the next pass.
+func TestEveReaderCopyTruncateThenRename(t *testing.T) {
+	h := newEveHarness(t)
+	h.append("")
+	h.start()
+	h.waitOffset(0)
+	h.stop()
+	base := time.Now().Add(time.Hour)
+	h.append(eveLine(1))
+	h.copyTruncate(h.path+".copy", base)
+	h.append(eveLine(2))
+	h.rotate(base.Add(time.Minute))
+	h.append(eveLine(3))
+	at := base.Add(2 * time.Minute)
+	if err := os.Chtimes(h.path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+	h.waitSIDs(1, 2, 3)
+}
