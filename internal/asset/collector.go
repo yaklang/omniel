@@ -14,6 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/yaklang/shark/pcaputil"
+
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // maxValues, maxValueBytes and maxSetBytes cap every set column in memory
@@ -85,8 +89,9 @@ type Collector struct {
 	dhcpMu sync.Mutex
 	dhcp   map[dhcpKey]dhcpClient // Drain drops those older than dhcpTTL
 
-	s7Mu sync.Mutex
-	s7   map[s7Key]s7Pending // Drain drops those older than s7TTL
+	s7Mu    sync.Mutex
+	s7      map[s7Key]s7Pending // Drain drops those older than s7TTL
+	s7Count atomic.Uint64
 }
 
 type dhcpKey struct {
@@ -108,7 +113,8 @@ type dhcpClient struct {
 }
 
 func (c *Collector) dhcpPending(k dhcpKey, v dhcpClient) {
-	v.name, v.vendor, v.fqdn, v.prl = clip(v.name), clip(v.vendor), clip(v.fqdn), clip(v.prl)
+	v.name, v.vendor = clip(v.name), clip(v.vendor)
+	v.fqdn, v.prl = exactWithin(v.fqdn, maxValueBytes), exactWithin(v.prl, maxValueBytes)
 	v.seen = time.Now()
 	c.dhcpMu.Lock()
 	if _, ok := c.dhcp[k]; ok || len(c.dhcp) < c.cfg.MaxHosts {
@@ -131,6 +137,7 @@ func (c *Collector) dhcpTake(k dhcpKey, lease dhcpLease) (dhcpClient, bool) {
 }
 
 type s7Key struct {
+	domain       pcaputil.CaptureDomain
 	cli, srv     netip.Addr
 	cport, sport uint16
 }
@@ -139,33 +146,63 @@ type s7Key struct {
 const s7TTL = 30 * time.Second
 
 type s7Pending struct {
-	role string
-	seen time.Time
+	role      string
+	tcpFlowID uint64
+	eventTs   int64
+	seen      time.Time
 }
 
-func (c *Collector) s7Pend(k s7Key, role string) {
+func (c *Collector) s7Pend(k s7Key, role string, tcpFlowID uint64, eventTs int64) {
 	if !c.tracked(k.srv) || role == "" {
 		return
 	}
 	c.s7Mu.Lock()
 	if _, ok := c.s7[k]; ok || len(c.s7) < c.cfg.MaxHosts {
-		c.s7[k] = s7Pending{role: role, seen: time.Now()}
+		c.s7[k] = s7Pending{role: role, tcpFlowID: tcpFlowID, eventTs: eventTs, seen: time.Now()}
+		c.s7Count.Store(uint64(len(c.s7)))
 	}
 	c.s7Mu.Unlock()
 }
 
-func (c *Collector) s7Take(k s7Key) string {
+func (c *Collector) s7Take(k s7Key, tcpFlowID uint64) string {
 	c.s7Mu.Lock()
 	defer c.s7Mu.Unlock()
 	v, ok := c.s7[k]
 	if !ok {
 		return ""
 	}
+	if tcpFlowID != 0 && v.tcpFlowID != 0 && v.tcpFlowID != tcpFlowID {
+		if tcpFlowID > v.tcpFlowID {
+			delete(c.s7, k)
+			c.s7Count.Store(uint64(len(c.s7)))
+		}
+		return ""
+	}
 	delete(c.s7, k)
+	c.s7Count.Store(uint64(len(c.s7)))
 	if time.Since(v.seen) > s7TTL {
 		return ""
 	}
 	return v.role
+}
+
+func (c *Collector) s7DropFlow(f *pipeline.FlowRecord, a, b netip.Addr) {
+	if f.Transport != "tcp" || c.s7Count.Load() == 0 {
+		return
+	}
+	a, b = a.Unmap(), b.Unmap()
+	d := pcaputil.CaptureDomain{Encapsulation: f.Encapsulation()}
+	c.s7Mu.Lock()
+	for _, k := range [2]s7Key{
+		{domain: d, cli: a, srv: b, cport: f.SrcPort, sport: f.DstPort},
+		{domain: d, cli: b, srv: a, cport: f.DstPort, sport: f.SrcPort},
+	} {
+		if v, ok := c.s7[k]; ok && (f.LastSeenNs == 0 || v.eventTs == 0 || v.eventTs <= f.LastSeenNs) {
+			delete(c.s7, k)
+		}
+	}
+	c.s7Count.Store(uint64(len(c.s7)))
+	c.s7Mu.Unlock()
 }
 
 type shard struct {
@@ -277,6 +314,14 @@ func clip(s string) string {
 	return strings.Clone(strings.TrimSpace(truncateUTF8(strings.TrimSpace(s), maxValueBytes)))
 }
 
+func exactWithin(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > maxBytes {
+		return ""
+	}
+	return strings.Clone(s)
+}
+
 func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
@@ -302,11 +347,18 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:out]
 }
 
-// add appends v to a capped set unless an equal value (case-insensitive) is
-// present. Long values are truncated on a UTF-8 boundary and the set stays
-// within maxSetBytes. v may be borrowed; the set keeps a copy.
-func add(set []string, v string) []string {
-	v = strings.TrimSpace(truncateUTF8(strings.TrimSpace(v), maxValueBytes))
+// addBounded appends v to a capped set unless an equal value (case-insensitive)
+// is present. Values longer than maxBytes are truncated on a UTF-8 boundary
+// when truncate is true, or skipped when false. The set stays within
+// maxSetBytes. v may be borrowed; the set keeps a copy.
+func addBounded(set []string, v string, maxBytes int, truncate bool) []string {
+	v = strings.TrimSpace(v)
+	if len(v) > maxBytes {
+		if !truncate {
+			return set
+		}
+		v = strings.TrimSpace(truncateUTF8(v, maxBytes))
+	}
 	if v == "" || len(set) >= maxValues {
 		return set
 	}
@@ -321,6 +373,28 @@ func add(set []string, v string) []string {
 		return set
 	}
 	return append(set, strings.Clone(v))
+}
+
+// add appends v to a capped set unless an equal value (case-insensitive) is
+// present. Long values are truncated on a UTF-8 boundary and the set stays
+// within maxSetBytes. v may be borrowed; the set keeps a copy.
+func add(set []string, v string) []string {
+	return addBounded(set, v, maxValueBytes, true)
+}
+
+func addFactEntry(set []string, entry string) []string {
+	prefix, value, ok := strings.Cut(entry, ": ")
+	if !ok || strings.TrimSpace(value) == "" || len(value) > maxValueBytes {
+		return set
+	}
+	return addBounded(set, entry, len(prefix)+2+maxValueBytes, false)
+}
+
+func addAllFacts(set, vs []string) []string {
+	for _, v := range vs {
+		set = addFactEntry(set, v)
+	}
+	return set
 }
 
 func addVLAN(set []uint16, v uint16) []uint16 {
@@ -373,6 +447,7 @@ func (c *Collector) Drain() ([]*Host, []*Service) {
 			delete(c.s7, k)
 		}
 	}
+	c.s7Count.Store(uint64(len(c.s7)))
 	c.s7Mu.Unlock()
 	outH := make([]*Host, 0, len(hosts))
 	for _, h := range hosts {
@@ -391,7 +466,7 @@ func (h *Host) merge(o *Host) {
 	h.Hostnames = addAll(h.Hostnames, o.Hostnames)
 	h.OSHints = addAll(h.OSHints, o.OSHints)
 	h.ICS = addAll(h.ICS, o.ICS)
-	h.Identity = addAll(h.Identity, o.Identity)
+	h.Identity = addAllFacts(h.Identity, o.Identity)
 	for _, v := range o.VLANs {
 		h.VLANs = addVLAN(h.VLANs, v)
 	}

@@ -72,7 +72,7 @@ func (c *Collector) DrainSubDevices() []*SubDevice {
 				continue
 			}
 			m.FirstSeen, m.LastSeen = span(m.FirstSeen, m.LastSeen, d.FirstSeen.UnixNano(), d.LastSeen.UnixNano())
-			m.Identity = addAll(m.Identity, d.Identity)
+			m.Identity = addAllFacts(m.Identity, d.Identity)
 		}
 	}
 	list := make([]*SubDevice, 0, len(out))

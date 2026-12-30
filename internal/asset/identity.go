@@ -20,10 +20,12 @@ func (h *Host) fact(proto, field, value string) {
 }
 
 func addFact(set []string, proto, field, value string) []string {
-	if value = strings.TrimSpace(printable(value)); value != "" {
-		set = add(set, proto+" "+field+": "+value)
+	value = strings.TrimSpace(printable(value))
+	if value == "" || len(value) > maxValueBytes {
+		return set
 	}
-	return set
+	prefix := proto + " " + field + ": "
+	return addBounded(set, prefix+value, len(prefix)+maxValueBytes, false)
 }
 
 // text reads a shark field value as text, numbers in decimal.

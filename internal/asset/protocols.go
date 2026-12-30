@@ -9,6 +9,9 @@ import (
 	"strings"
 
 	"github.com/yaklang/shark"
+	"github.com/yaklang/shark/pcaputil"
+
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // msg is one event being read, with its shard locked.
@@ -149,7 +152,9 @@ func dhcp(m *msg) {
 		}
 		h.MACs = add(h.MACs, net.HardwareAddr(chaddr).String())
 		h.Hostnames = add(h.Hostnames, client.name)
-		h.Hostnames = add(h.Hostnames, client.fqdn)
+		if len(strings.TrimSpace(client.fqdn)) <= maxValueBytes {
+			h.Hostnames = add(h.Hostnames, client.fqdn)
+		}
 		h.fact("dhcp", "Client FQDN", client.fqdn)
 		h.fact("dhcp", "Parameter Request List", client.prl)
 		if client.vendor != "" {
@@ -441,6 +446,12 @@ func iec104(m *msg) {
 	}
 }
 
+func s7Domain(e *shark.Event) pcaputil.CaptureDomain {
+	d := e.Domain
+	d.Encapsulation = pipeline.Encapsulation(e)
+	return d
+}
+
 // S7 connection requests address the PLC by rack and slot in the called
 // TSAP (COTP parameter 0xc2). The role waits until the PLC answers on the
 // same connection; Read SZL responses identify the PLC directly.
@@ -449,14 +460,15 @@ func s7comm(m *msg) {
 	if str(s["Userdata Type"]) == "response" && str(s["Userdata Service"]) == "Read SZL" {
 		device(m)
 	}
+	dom := s7Domain(m.e)
 	switch str(s["Packet Name"]) {
 	case "Connection Request":
 		if role := s7TSAPRole(s["Parameters"]); role != "" && m.src.IsValid() && m.dst.IsValid() {
-			m.c.s7Pend(s7Key{cli: m.src, srv: m.dst, cport: m.sport, sport: m.dport}, role)
+			m.c.s7Pend(s7Key{domain: dom, cli: m.src, srv: m.dst, cport: m.sport, sport: m.dport}, role, m.e.TCPFlowID, m.ts)
 		}
 		return
 	case "Connection Confirm":
-		pending := m.c.s7Take(s7Key{cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport})
+		pending := m.c.s7Take(s7Key{domain: dom, cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport}, m.e.TCPFlowID)
 		if role := s7TSAPRole(s["Parameters"]); role != "" {
 			m.ics(m.src, role)
 			return
@@ -468,7 +480,7 @@ func s7comm(m *msg) {
 	}
 	rosctr, _ := num(s["ROSCTR"])
 	if rosctr == 2 || rosctr == 3 || str(s["Userdata Type"]) == "response" {
-		if pending := m.c.s7Take(s7Key{cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport}); pending != "" {
+		if pending := m.c.s7Take(s7Key{domain: dom, cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport}, m.e.TCPFlowID); pending != "" {
 			m.ics(m.src, pending)
 		}
 	}

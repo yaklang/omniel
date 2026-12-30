@@ -387,20 +387,21 @@ func (s *Server) handleFlowPCAP(w http.ResponseWriter, r *http.Request) {
 			// cannot take the truncated capture for a complete one.
 			panic(http.ErrAbortHandler)
 		}
+		pw.setDeadline()
 		writeStoreError(w, err)
+		_ = pw.finish(r)
 		return
 	}
 	// pcapstore.Export emits a 24-byte header-only PCAP when no packets match;
 	// turn empty matches into a clean 404 JSON response.
 	if !pw.started {
+		pw.setDeadline()
 		writeError(w, http.StatusNotFound, "no packets matched query")
+		_ = pw.finish(r)
 		return
 	}
-	if err := pw.flush(); err != nil {
+	if err := pw.finish(r); err != nil {
 		panic(http.ErrAbortHandler)
-	}
-	if srv, ok := r.Context().Value(http.ServerContextKey).(*http.Server); !ok || srv.WriteTimeout == 0 {
-		_ = pw.rc.SetWriteDeadline(time.Time{})
 	}
 }
 
@@ -659,6 +660,15 @@ type pcapResponseWriter struct {
 	started     bool
 }
 
+func (p *pcapResponseWriter) setDeadline() {
+	if p.writeBudget <= 0 || p.rc == nil {
+		return
+	}
+	now := time.Now()
+	_ = p.rc.SetWriteDeadline(now.Add(p.writeBudget))
+	p.nextRefresh = now.Add(p.writeBudget / 4)
+}
+
 func (p *pcapResponseWriter) refreshDeadline() {
 	if p.writeBudget <= 0 || p.rc == nil {
 		return
@@ -680,6 +690,16 @@ func (p *pcapResponseWriter) flush() error {
 	}
 	if err := p.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
+	}
+	return nil
+}
+
+func (p *pcapResponseWriter) finish(r *http.Request) error {
+	if err := p.flush(); err != nil {
+		return err
+	}
+	if srv, ok := r.Context().Value(http.ServerContextKey).(*http.Server); !ok || srv.WriteTimeout == 0 {
+		_ = p.rc.SetWriteDeadline(time.Time{})
 	}
 	return nil
 }

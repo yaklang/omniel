@@ -881,7 +881,7 @@ func TestAPIPCAPDownloadWriteTimeoutReleasesBlockFD(t *testing.T) {
 		t.Fatalf("serializeTCPFrame: %v", err)
 	}
 
-	// Write enough frames (~5 MiB) to seal block 1 and exceed loopback socket buffers.
+	// Populate multiple rotated blocks so the export streams from a sealed block.
 	baseTs := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	for i := range 3600 {
 		ci := gopacket.CaptureInfo{
@@ -1001,6 +1001,78 @@ func TestAPIPCAPDownloadRefreshesWriteDeadline(t *testing.T) {
 	resp, err = client.Get(srvNoTO.URL + "/api/v1/health")
 	if err != nil {
 		t.Fatalf("follow-up keep-alive GET: %v", err)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up status=%d err=%v", resp.StatusCode, err)
+	}
+}
+
+func TestAPIPCAPDownloadRefreshesWriteDeadlineBeforeErrorOrEmpty(t *testing.T) {
+	orig := pcapWriteTimeout
+	pcapWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { pcapWriteTimeout = orig })
+
+	slowEmpty := pcapErrExporterFunc(func(_ context.Context, dst io.Writer, _ pcapstore.Query) error {
+		time.Sleep(90 * time.Millisecond)
+		_, err := dst.Write(make([]byte, pcapGlobalHeaderLen))
+		return err
+	})
+	slowErr := pcapErrExporterFunc(func(_ context.Context, _ io.Writer, _ pcapstore.Query) error {
+		time.Sleep(90 * time.Millisecond)
+		return pcapstore.ErrEvicted
+	})
+
+	for _, tc := range []struct {
+		name     string
+		exporter pcapErrExporterFunc
+		wantCode int
+	}{
+		{"empty_result", slowEmpty, http.StatusNotFound},
+		{"error_before_packets", slowErr, http.StatusGone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(NewServer(ServerConfig{PCAP: tc.exporter}))
+			srv.Config.WriteTimeout = 60 * time.Millisecond
+			srv.Start()
+			defer srv.Close()
+
+			resp, err := srv.Client().Get(srv.URL + "/api/v1/flows/pcap?community_id=1:abc")
+			if err != nil {
+				t.Fatalf("GET after WriteTimeout elapsed: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if resp.StatusCode != tc.wantCode {
+				t.Fatalf("status = %d body=%s, want %d", resp.StatusCode, body, tc.wantCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("Content-Type = %q, want JSON", ct)
+			}
+		})
+	}
+
+	// Keep-alive remains usable after an empty 404 when Server.WriteTimeout == 0.
+	srvNoTO := httptest.NewServer(NewServer(ServerConfig{PCAP: slowEmpty}))
+	defer srvNoTO.Close()
+	client := srvNoTO.Client()
+	resp, err := client.Get(srvNoTO.URL + "/api/v1/flows/pcap?community_id=1:abc")
+	if err != nil {
+		t.Fatalf("keep-alive 404 GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	time.Sleep(250 * time.Millisecond)
+	resp, err = client.Get(srvNoTO.URL + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("follow-up keep-alive GET after 404: %v", err)
 	}
 	_, err = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()

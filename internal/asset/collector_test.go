@@ -12,6 +12,7 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/yaklang/shark"
+	"github.com/yaklang/shark/pcaputil"
 
 	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/pipeline"
@@ -700,11 +701,11 @@ func TestOneWayIEC104AndS7PacketsDoNotAttributeDestination(t *testing.T) {
 		w.Feed(raw, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(raw), Length: len(raw)}, layers.LinkTypeEthernet)
 	}
 
-	// Minimal one-way IEC 104 I-format interrogation request (COT=6, CA=5161).
+	// An unanswered IEC 104 interrogation request must not attribute a common address to the destination.
 	iecReq := []byte{0x68, 0x0e, 0x00, 0x00, 0x00, 0x00, 100, 1, 6, 0, 0x29, 0x14, 0, 0, 0, 20}
 	feedTCP([]byte{10, 0, 0, 9}, []byte{10, 0, 0, 5}, 50000, 2404, 1, iecReq, t0)
 
-	// Minimal one-way S7 COTP Connection Request (rack 0, slot 2) + Setup Communication request.
+	// Unanswered S7 connection and setup requests must not attribute a rack/slot role to the destination.
 	cotpCR := []byte{3, 0, 0, 22, 17, 0xe0, 0, 0, 0, 1, 0, 0xc0, 1, 10, 0xc1, 2, 1, 0, 0xc2, 2, 1, 2}
 	s7Setup := []byte{3, 0, 0, 25, 2, 0xf0, 0x80, 0x32, 1, 0, 0, 0, 1, 0, 8, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1, 0xe0}
 	feedTCP([]byte{10, 0, 0, 9}, []byte{10, 0, 0, 6}, 50001, 102, 1, cotpCR, t0.Add(time.Millisecond))
@@ -719,5 +720,220 @@ func TestOneWayIEC104AndS7PacketsDoNotAttributeDestination(t *testing.T) {
 	}
 	if hosts["10.0.0.6"] != nil {
 		t.Errorf("one-way S7 packet attributed destination: %+v", hosts["10.0.0.6"])
+	}
+}
+
+func TestDHCPFQDNAndOversizedStructuredFacts(t *testing.T) {
+	// 244-byte valid FQDN: host + 4 labels + example.org.
+	wantDomain := strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + "." + strings.Repeat("c", 60) + "." + strings.Repeat("d", 44) + ".example.org"
+	fqdn := "host." + wantDomain
+	if len(fqdn) != 244 {
+		t.Fatalf("fqdn len = %d, want 244", len(fqdn))
+	}
+
+	// Real capture chain: DHCP INFORM carrying Option 81 (Client FQDN) of 244 bytes.
+	c := NewCollector(Config{Cores: 2})
+	w, err := capture.NewWorker(0, capture.Options{Packets: c, Events: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dhcpPayload := make([]byte, 240)
+	dhcpPayload[0] = 1 // BOOTREQUEST
+	dhcpPayload[1] = 1 // Ethernet
+	dhcpPayload[2] = 6 // HLEN
+	copy(dhcpPayload[4:8], []byte{0x11, 0x22, 0x33, 0x44})
+	copy(dhcpPayload[12:16], []byte{10, 0, 0, 25})                  // ciaddr
+	copy(dhcpPayload[28:34], []byte{0x02, 0x00, 0x00, 0x00, 0, 25}) // chaddr
+	copy(dhcpPayload[236:240], []byte{99, 130, 83, 99})             // DHCP magic cookie
+	dhcpPayload = append(dhcpPayload, 53, 1, 8)                     // DHCP INFORM
+	dhcpPayload = append(dhcpPayload, 81, byte(3+len(fqdn)), 0, 0, 0)
+	dhcpPayload = append(dhcpPayload, []byte(fqdn)...)
+	dhcpPayload = append(dhcpPayload, 255)
+
+	eth := &layers.Ethernet{SrcMAC: []byte{0x02, 0, 0, 0, 0, 25}, DstMAC: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, EthernetType: layers.EthernetTypeIPv4}
+	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: []byte{10, 0, 0, 25}, DstIP: []byte{255, 255, 255, 255}}
+	udp := &layers.UDP{SrcPort: 68, DstPort: 67}
+	udp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, eth, ip, udp, gopacket.Payload(dhcpPayload)); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	w.Feed(raw, gopacket.CaptureInfo{Timestamp: t0, CaptureLength: len(raw), Length: len(raw)}, layers.LinkTypeEthernet)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Also record a second event on core 1 to exercise cross-core merge on Drain.
+	c.WriteEvent(1, event("arp", "network", "10.0.0.25", "10.0.0.1", map[string]any{"Sender IP": "10.0.0.25", "Sender MAC": "02:00:00:00:00:19"}, nil, nil))
+
+	hosts, _ := drain(t, c)
+	h := hosts["10.0.0.25"]
+	if h == nil {
+		t.Fatal("missing host 10.0.0.25")
+	}
+	if !slices.Equal(h.Hostnames, []string{fqdn}) {
+		t.Fatalf("hostnames = %q, want [%q]", h.Hostnames, fqdn)
+	}
+	if !slices.Equal(h.Identity, []string{"dhcp Client FQDN: " + fqdn}) {
+		t.Fatalf("identity = %q, want full 244-byte FQDN", h.Identity)
+	}
+	claims := Claims(h.Identity)
+	var gotHost, gotDomain string
+	for _, cl := range claims {
+		switch cl.Attribute {
+		case "hostname":
+			gotHost = cl.Value
+		case "domain":
+			gotDomain = cl.Value
+		}
+	}
+	if gotHost != fqdn || gotDomain != wantDomain {
+		t.Fatalf("claims hostname=%q (len %d) domain=%q, want len %d and %q", gotHost, len(gotHost), gotDomain, len(fqdn), wantDomain)
+	}
+
+	// Oversized structured identity fields (> maxValueBytes) must not produce truncated claims,
+	// both on direct DHCP messages and through pending REQUEST -> ACK correlation.
+	oversizedFQDN := "host." + strings.Repeat("x", 260) + ".example.org"
+	oversizedPRL := "1,3,6,15," + strings.Repeat("1,", 150) + "252"
+	c2 := NewCollector(Config{Cores: 2, TrustedDHCPServers: []netip.Addr{netip.MustParseAddr("192.0.2.9")}})
+	mac := []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x30}
+	c2.WriteEvent(0, event("dhcp", "udp", "192.0.2.30:68", "192.0.2.9:67", map[string]any{
+		"Message Type": uint8(8), "Xid": uint32(1), "CHADDR": mac, "Client IP": "192.0.2.30",
+		"Client FQDN": oversizedFQDN, "Parameter Request List String": oversizedPRL,
+	}, nil, nil))
+	c2.WriteEvent(0, event("dhcp", "udp", "0.0.0.0:68", "255.255.255.255:67", map[string]any{
+		"Message Type": uint8(3), "Xid": uint32(2), "CHADDR": mac, "Client IP": "0.0.0.0",
+		"Requested IP": "192.0.2.31", "Server Identifier": "192.0.2.9",
+		"Client FQDN": oversizedFQDN, "Parameter Request List String": oversizedPRL,
+	}, nil, nil))
+	c2.WriteEvent(1, event("dhcp", "udp", "192.0.2.9:67", "255.255.255.255:68", map[string]any{
+		"Message Type": uint8(5), "Xid": uint32(2), "CHADDR": mac, "Client IP": "0.0.0.0",
+		"Offered IP": "192.0.2.31",
+	}, nil, nil))
+	hosts, _ = drain(t, c2)
+	for _, ipStr := range []string{"192.0.2.30", "192.0.2.31"} {
+		h := hosts[ipStr]
+		if h == nil {
+			t.Fatalf("missing host %s", ipStr)
+		}
+		if len(h.Identity) != 0 || len(Claims(h.Identity)) != 0 {
+			t.Errorf("%s: oversized fields produced identity=%q claims=%+v", ipStr, h.Identity, Claims(h.Identity))
+		}
+	}
+}
+
+func TestS7PendingIsolationByDomainAndLifecycle(t *testing.T) {
+	// 1. Two VLANs reusing the same 4-tuple concurrently must keep separate pending rack/slot roles.
+	c := NewCollector(Config{Cores: 1})
+	w, err := capture.NewWorker(0, capture.Options{Packets: c, Events: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedVLAN := func(vid uint16, srcIP, dstIP []byte, sport, dport uint16, seq, ack uint32, syn, ackFlag bool, payload []byte, ts time.Time) {
+		eth := &layers.Ethernet{SrcMAC: make([]byte, 6), DstMAC: make([]byte, 6), EthernetType: layers.EthernetTypeDot1Q}
+		dot1q := &layers.Dot1Q{VLANIdentifier: vid, Type: layers.EthernetTypeIPv4}
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+		tcp := &layers.TCP{SrcPort: layers.TCPPort(sport), DstPort: layers.TCPPort(dport), Seq: seq, Ack: ack, SYN: syn, ACK: ackFlag, PSH: len(payload) > 0, Window: 4096}
+		tcp.SetNetworkLayerForChecksum(ip)
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, eth, dot1q, ip, tcp, gopacket.Payload(payload)); err != nil {
+			t.Fatal(err)
+		}
+		raw := buf.Bytes()
+		w.Feed(raw, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(raw), Length: len(raw)}, layers.LinkTypeEthernet)
+	}
+	cli, srv := []byte{10, 0, 0, 9}, []byte{10, 0, 0, 6}
+	cotpCR := func(slot byte) []byte {
+		return []byte{3, 0, 0, 22, 17, 0xe0, 0, 0, 0, 1, 0, 0xc0, 1, 10, 0xc1, 2, 1, 0, 0xc2, 2, 1, slot}
+	}
+	// COTP Connection Confirm without a called TSAP (0xc2), plus S7 Setup Communication request/ack.
+	cotpCC := []byte{3, 0, 0, 11, 6, 0xd0, 0, 1, 0, 2, 0}
+	s7SetupReq := []byte{3, 0, 0, 25, 2, 0xf0, 0x80, 0x32, 1, 0, 0, 0, 1, 0, 8, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1, 0xe0}
+	s7SetupAck := []byte{3, 0, 0, 27, 2, 0xf0, 0x80, 0x32, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1, 0xe0}
+
+	ts := t0
+	// Handshake + CR on VLAN 10 (slot 2), then handshake + CR on VLAN 20 (slot 3) before either replies.
+	for _, tc := range []struct {
+		vid  uint16
+		slot byte
+	}{{10, 2}, {20, 3}} {
+		feedVLAN(tc.vid, cli, srv, 50000, 102, 100, 0, true, false, nil, ts)
+		ts = ts.Add(time.Millisecond)
+		feedVLAN(tc.vid, srv, cli, 102, 50000, 200, 101, true, true, nil, ts)
+		ts = ts.Add(time.Millisecond)
+		cr := cotpCR(tc.slot)
+		feedVLAN(tc.vid, cli, srv, 50000, 102, 101, 201, false, true, cr, ts)
+		ts = ts.Add(time.Millisecond)
+		feedVLAN(tc.vid, cli, srv, 50000, 102, 101+uint32(len(cr)), 201, false, true, s7SetupReq, ts)
+		ts = ts.Add(time.Millisecond)
+	}
+	// Replies arrive on both VLANs.
+	for _, vid := range []uint16{10, 20} {
+		cliNext := uint32(101 + 22 + len(s7SetupReq))
+		feedVLAN(vid, srv, cli, 102, 50000, 201, cliNext, false, true, cotpCC, ts)
+		ts = ts.Add(time.Millisecond)
+		feedVLAN(vid, srv, cli, 102, 50000, 201+uint32(len(cotpCC)), cliNext, false, true, s7SetupAck, ts)
+		ts = ts.Add(time.Millisecond)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	hosts, _ := drain(t, c)
+	h := hosts["10.0.0.6"]
+	if h == nil {
+		t.Fatal("missing responder 10.0.0.6")
+	}
+	slices.Sort(h.ICS)
+	if want := []string{"s7 rack 0 slot 2", "s7 rack 0 slot 3", "s7comm server"}; !slices.Equal(h.ICS, want) {
+		t.Fatalf("VLAN S7 ICS = %q, want %q", h.ICS, want)
+	}
+
+	// 2. Closing a flow clears its pending S7 record so a later connection reusing the 4-tuple
+	// cannot inherit it, while leaving another VLAN's pending record intact.
+	c2 := NewCollector(Config{Cores: 2})
+	cr10 := event("s7comm", "tcp", "10.0.0.9:50010", "10.0.0.7:102", nil, map[string]any{
+		"Packet Name": "Connection Request",
+		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x02}}},
+	}, nil)
+	cr10.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}
+	cr20 := event("s7comm", "tcp", "10.0.0.9:50010", "10.0.0.7:102", nil, map[string]any{
+		"Packet Name": "Connection Request",
+		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x03}}},
+	}, nil)
+	cr20.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:20"}
+
+	c2.WriteEvent(0, cr10)
+	c2.WriteEvent(0, cr20)
+	// Flow on VLAN 10 closes without answer.
+	c2.WriteFlow(0, &pipeline.FlowRecord{
+		Transport: "tcp", SrcIP: "10.0.0.9", DstIP: "10.0.0.7", SrcPort: 50010, DstPort: 102,
+		VLAN: 10, Packets: [2]uint64{1, 0}, FirstSeenNs: t0.UnixNano(), LastSeenNs: t0.UnixNano(),
+	})
+	// Reused 4-tuple on VLAN 10 sends Connection Confirm without 0xc2: must not inherit slot 2.
+	cc10 := event("s7comm", "tcp", "10.0.0.7:102", "10.0.0.9:50010", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil)
+	cc10.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}
+	c2.WriteEvent(1, cc10)
+	// VLAN 20's open connection confirms and keeps slot 3.
+	cc20 := event("s7comm", "tcp", "10.0.0.7:102", "10.0.0.9:50010", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil)
+	cc20.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:20"}
+	c2.WriteEvent(1, cc20)
+
+	hosts, _ = drain(t, c2)
+	if h := hosts["10.0.0.7"]; h == nil || !slices.Equal(h.ICS, []string{"s7 rack 0 slot 3"}) {
+		t.Fatalf("after flow close: %+v, want only slot 3", h)
+	}
+
+	// 3. Different TCPFlowID generation on the same 4-tuple must not consume an earlier generation's CR.
+	crGen1 := event("s7comm", "tcp", "10.0.0.9:50011", "10.0.0.8:102", nil, map[string]any{
+		"Packet Name": "Connection Request",
+		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x05}}},
+	}, nil)
+	crGen1.TCPFlowID = 10
+	ccGen2 := event("s7comm", "tcp", "10.0.0.8:102", "10.0.0.9:50011", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil)
+	ccGen2.TCPFlowID = 11
+	c2.WriteEvent(0, crGen1)
+	c2.WriteEvent(0, ccGen2)
+	if hosts, _ := drain(t, c2); hosts["10.0.0.8"] != nil {
+		t.Fatalf("new TCP generation inherited prior slot: %+v", hosts["10.0.0.8"])
 	}
 }

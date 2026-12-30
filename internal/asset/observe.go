@@ -54,6 +54,7 @@ func (c *Collector) WriteFlow(core int, f *pipeline.FlowRecord) error {
 	if err1 != nil || err2 != nil {
 		return nil
 	}
+	c.s7DropFlow(f, cli, srv)
 	lower, both := f.SrcPort < f.DstPort, f.Packets[0] > 0 && f.Packets[1] > 0
 	midstream, swap := false, false
 	switch f.Transport {
