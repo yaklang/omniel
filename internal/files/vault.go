@@ -206,8 +206,8 @@ type backup struct {
 
 // freeDisk deletes the oldest files until need bytes of disk space are free or
 // their contents exceed budget. It skips files that cannot be read back or
-// deleted, and those being downloaded, which would keep their space. It runs
-// under mu.
+// deleted, and those being downloaded or linked elsewhere, which would keep
+// their space. It runs under mu.
 func (v *Vault) freeDisk(need, budget int64) (deleted []backup, err error) {
 	var gone []string
 	for _, hash := range v.order {
@@ -250,16 +250,19 @@ func (v *Vault) removeIdle(hash string) (b backup, disk int64, err error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); errors.Is(err, syscall.EWOULDBLOCK) {
 		return b, 0, fmt.Errorf("files: %s is being read", hash)
 	}
+	disk = fi.Size()
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		if st.Nlink > 1 {
+			return b, 0, fmt.Errorf("files: %s has other links", hash)
+		}
+		disk = max(disk, st.Blocks*512)
+	}
 	content := make([]byte, fi.Size())
 	if _, err := io.ReadFull(f, content); err != nil {
 		return b, 0, err
 	}
 	if err := os.Remove(v.path(hash)); err != nil {
 		return b, 0, err
-	}
-	disk = fi.Size()
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		disk = max(disk, st.Blocks*512)
 	}
 	return backup{hash, content, fi.ModTime()}, disk, nil
 }
@@ -354,6 +357,8 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 	if err := v.checkTarget(hash); err != nil {
 		return false, err
 	}
+	_, err := os.Lstat(v.subdir(hash))
+	newDir := errors.Is(err, fs.ErrNotExist)
 	var order []string
 	var deleted []backup
 	budget := int64(maxBackupBytes)
@@ -385,6 +390,10 @@ func (v *Vault) Put(hash string, content []byte) (bool, error) {
 		err = v.commit(tmp, hash, size)
 	}
 	if err != nil {
+		if newDir {
+			// It takes disk space that the deleted files need.
+			os.Remove(v.subdir(hash))
+		}
 		return false, errors.Join(err, v.restore(order, deleted))
 	}
 	return true, nil

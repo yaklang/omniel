@@ -871,6 +871,36 @@ func TestVaultPutFullDisk(t *testing.T) {
 		checkVault(t, v, sha, next)
 	})
 
+	t.Run("linked file keeps its space", func(t *testing.T) {
+		v, held := diskVault(t, 100, 10, 10)
+		if err := os.Link(v.path(held[0]), filepath.Join(t.TempDir(), "link")); err != nil {
+			t.Skip("no hard links:", err)
+		}
+		if _, err := put(v, 10); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		checkVault(t, v, held...)
+	})
+
+	t.Run("new directory is removed", func(t *testing.T) {
+		v, held := diskVault(t, 100, 10, 10)
+		var sub string
+		v.write = func(hash string, content []byte) (string, int64, error) {
+			sub = v.subdir(hash)
+			if err := os.MkdirAll(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return "", 0, syscall.ENOSPC
+		}
+		if _, err := put(v, 10); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		if _, err := os.Stat(sub); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("directory of the new file: %v", err)
+		}
+		checkVault(t, v, held...)
+	})
+
 	t.Run("unreadable file", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root ignores file permissions")
