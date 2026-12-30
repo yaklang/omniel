@@ -13,6 +13,7 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/yaklang/shark"
 
+	"github.com/yaklang/omniel/internal/capture"
 	"github.com/yaklang/omniel/internal/pipeline"
 )
 
@@ -336,10 +337,11 @@ func TestIdentity(t *testing.T) {
 		// ICS identities.
 		event("modbus", "tcp", "10.1.0.2:502", "10.1.0.1:50000", nil, map[string]any{"Role": "response", "Unit ID": 7}, nil),
 		event("dnp3", "tcp", "10.1.0.3:20000", "10.1.0.1:50001", nil, map[string]any{"Role": "response", "Source": 4}, nil),
-		event("iec104", "tcp", "10.1.0.1:50002", "10.1.0.4:2404", nil, map[string]any{"Format": "I", "Role": "request",
+		event("iec104", "tcp", "10.1.0.4:2404", "10.1.0.1:50002", nil, map[string]any{"Format": "I", "Role": "response",
 			"ASDU": map[string]any{"Common Address": uint16(10516)}}, nil),
 		event("s7comm", "tcp", "10.1.0.1:50003", "10.1.0.5:102", nil, map[string]any{"Packet Name": "Connection Request",
 			"Parameters": []map[string]any{{"Code": uint8(0xc1), "Value": []byte{1, 0}}, {"Code": uint8(0xc2), "Value": []byte{1, 2}}}}, nil),
+		event("s7comm", "tcp", "10.1.0.5:102", "10.1.0.1:50003", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil),
 		event("bacnet", "udp", "10.1.0.6:47808", "10.1.0.255:47808", nil, map[string]any{"Service": "I-Am"}, nil),
 	}
 	for i, e := range events {
@@ -560,5 +562,162 @@ func TestAssetValueLengthAndSetByteBudget(t *testing.T) {
 	bad := add(nil, strings.Repeat("a", maxValueBytes-1)+"\xe4b")
 	if len(bad) != 1 || len(bad[0]) != maxValueBytes-1 || !utf8.ValidString(bad[0]) {
 		t.Fatalf("unexpected truncated value: %q", bad)
+	}
+}
+
+func TestIEC104CommonAddressAttribution(t *testing.T) {
+	c := NewCollector(Config{Cores: 2})
+	// Unanswered request must not create an asset or attribute a common address to destination.
+	c.WriteEvent(0, event("iec104", "tcp", "10.0.0.9:50000", "10.0.0.5:2404", nil, map[string]any{
+		"Format": "I", "Role": "request",
+		"ASDU": map[string]any{"Common Address": uint16(5161), "Cause": uint8(6)},
+	}, nil))
+	if hosts, _ := drain(t, c); len(hosts) != 0 {
+		t.Fatalf("one-way request created hosts: %v", keys(hosts))
+	}
+
+	// Negative or unknown-address replies must not record a common address.
+	c.WriteEvent(0, event("iec104", "tcp", "10.0.0.5:2404", "10.0.0.9:50000", nil, map[string]any{
+		"Format": "I", "Role": "response",
+		"ASDU": map[string]any{"Common Address": uint16(9999), "Cause": uint8(7), "Negative": true},
+	}, nil))
+	c.WriteEvent(1, event("iec104", "tcp", "10.0.0.5:2404", "10.0.0.9:50000", nil, map[string]any{
+		"Format": "I", "Role": "indication",
+		"ASDU": map[string]any{"Common Address": uint16(9998), "Cause": uint8(46)},
+	}, nil))
+	if hosts, _ := drain(t, c); len(hosts) != 0 {
+		t.Fatalf("negative/error reply created hosts: %v", keys(hosts))
+	}
+
+	// Positive response and indication record the sender's own common address.
+	c.WriteEvent(0, event("iec104", "tcp", "10.0.0.5:2404", "10.0.0.9:50000", nil, map[string]any{
+		"Format": "I", "Role": "response",
+		"ASDU": map[string]any{"Common Address": uint16(5161), "Cause": uint8(7)},
+	}, nil))
+	c.WriteEvent(1, event("iec104", "tcp", "10.0.0.6:2404", "10.0.0.9:50001", nil, map[string]any{
+		"Format": "I", "Role": "indication",
+		"ASDU": map[string]any{"Common Address": uint16(42), "Cause": uint8(3)},
+	}, nil))
+	hosts, _ := drain(t, c)
+	if h := hosts["10.0.0.5"]; h == nil || !slices.Equal(h.ICS, []string{"iec104 common address 5161"}) {
+		t.Errorf("response sender: %+v", h)
+	}
+	if h := hosts["10.0.0.6"]; h == nil || !slices.Equal(h.ICS, []string{"iec104 common address 42"}) {
+		t.Errorf("indication sender: %+v", h)
+	}
+	if hosts["10.0.0.9"] != nil {
+		t.Errorf("unexpected client host: %+v", hosts["10.0.0.9"])
+	}
+}
+
+func TestS7RackSlotAttribution(t *testing.T) {
+	cr := func(src, dst string, rackSlot byte) *shark.Event {
+		return event("s7comm", "tcp", src, dst, nil, map[string]any{
+			"Packet Name": "Connection Request",
+			"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, rackSlot}}},
+		}, nil)
+	}
+
+	c := NewCollector(Config{Cores: 2})
+	// Unanswered Connection Request must not create an asset on the destination.
+	c.WriteEvent(0, cr("10.0.0.9:50000", "10.0.0.6:102", 0x02))
+	// Forward-direction Connection Confirm cannot confirm the destination.
+	c.WriteEvent(1, event("s7comm", "tcp", "10.0.0.9:50000", "10.0.0.6:102", nil, map[string]any{
+		"Packet Name": "Connection Confirm",
+	}, nil))
+	if hosts, _ := drain(t, c); hosts["10.0.0.6"] != nil {
+		t.Fatalf("unanswered S7 request attributed destination: %+v", hosts["10.0.0.6"])
+	}
+
+	// Confirming on the reverse 4-tuple after a drain commits the pending rack/slot to the responder.
+	c.WriteEvent(1, event("s7comm", "tcp", "10.0.0.6:102", "10.0.0.9:50000", nil, map[string]any{
+		"Packet Name": "Connection Confirm",
+	}, nil))
+	hosts, _ := drain(t, c)
+	if h := hosts["10.0.0.6"]; h == nil || !slices.Equal(h.ICS, []string{"s7 rack 0 slot 2"}) {
+		t.Fatalf("confirmed responder: %+v", h)
+	}
+
+	// Connection Confirm carrying its own called TSAP takes precedence over a pending request.
+	c.WriteEvent(0, cr("10.0.0.9:50001", "10.0.0.7:102", 0x02))
+	c.WriteEvent(1, event("s7comm", "tcp", "10.0.0.7:102", "10.0.0.9:50001", nil, map[string]any{
+		"Packet Name": "Connection Confirm",
+		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, (1 << 5) | 3}}},
+	}, nil))
+	hosts, _ = drain(t, c)
+	if h := hosts["10.0.0.7"]; h == nil || !slices.Equal(h.ICS, []string{"s7 rack 1 slot 3"}) {
+		t.Fatalf("confirm with TSAP: %+v", h)
+	}
+
+	// An S7 response PDU also confirms a pending Connection Request when CC was missed.
+	c.WriteEvent(0, cr("10.0.0.9:50002", "10.0.0.8:102", 0x04))
+	c.WriteEvent(1, event("s7comm", "tcp", "10.0.0.8:102", "10.0.0.9:50002", nil, map[string]any{
+		"Packet Name": "S7 PDU", "ROSCTR": uint8(3),
+	}, nil))
+	hosts, _ = drain(t, c)
+	if h := hosts["10.0.0.8"]; h == nil || !slices.Equal(h.ICS, []string{"s7 rack 0 slot 4"}) {
+		t.Fatalf("confirmed by S7 response: %+v", h)
+	}
+
+	// Expired pending S7 requests are pruned and do not match later confirms.
+	expire := func() {
+		c.WriteEvent(0, cr("10.0.0.9:50003", "10.0.0.11:102", 0x05))
+		for k, v := range c.s7 {
+			v.seen = v.seen.Add(-s7TTL - time.Second)
+			c.s7[k] = v
+		}
+	}
+	expire()
+	c.WriteEvent(1, event("s7comm", "tcp", "10.0.0.11:102", "10.0.0.9:50003", nil, map[string]any{
+		"Packet Name": "Connection Confirm",
+	}, nil))
+	if hosts, _ := drain(t, c); len(hosts) != 0 {
+		t.Errorf("expired S7 request created hosts: %v", hosts)
+	}
+	expire()
+	c.Drain()
+	if len(c.s7) != 0 {
+		t.Fatalf("%d expired S7 requests kept", len(c.s7))
+	}
+}
+
+func TestOneWayIEC104AndS7PacketsDoNotAttributeDestination(t *testing.T) {
+	c := NewCollector(Config{Cores: 1})
+	w, err := capture.NewWorker(0, capture.Options{Packets: c, Events: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedTCP := func(srcIP, dstIP []byte, sport, dport uint16, seq uint32, payload []byte, ts time.Time) {
+		eth := &layers.Ethernet{SrcMAC: make([]byte, 6), DstMAC: make([]byte, 6), EthernetType: layers.EthernetTypeIPv4}
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+		tcp := &layers.TCP{SrcPort: layers.TCPPort(sport), DstPort: layers.TCPPort(dport), Seq: seq, ACK: true, PSH: true, Window: 4096}
+		tcp.SetNetworkLayerForChecksum(ip)
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, eth, ip, tcp, gopacket.Payload(payload)); err != nil {
+			t.Fatal(err)
+		}
+		raw := buf.Bytes()
+		w.Feed(raw, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(raw), Length: len(raw)}, layers.LinkTypeEthernet)
+	}
+
+	// Minimal one-way IEC 104 I-format interrogation request (COT=6, CA=5161).
+	iecReq := []byte{0x68, 0x0e, 0x00, 0x00, 0x00, 0x00, 100, 1, 6, 0, 0x29, 0x14, 0, 0, 0, 20}
+	feedTCP([]byte{10, 0, 0, 9}, []byte{10, 0, 0, 5}, 50000, 2404, 1, iecReq, t0)
+
+	// Minimal one-way S7 COTP Connection Request (rack 0, slot 2) + Setup Communication request.
+	cotpCR := []byte{3, 0, 0, 22, 17, 0xe0, 0, 0, 0, 1, 0, 0xc0, 1, 10, 0xc1, 2, 1, 0, 0xc2, 2, 1, 2}
+	s7Setup := []byte{3, 0, 0, 25, 2, 0xf0, 0x80, 0x32, 1, 0, 0, 0, 1, 0, 8, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1, 0xe0}
+	feedTCP([]byte{10, 0, 0, 9}, []byte{10, 0, 0, 6}, 50001, 102, 1, cotpCR, t0.Add(time.Millisecond))
+	feedTCP([]byte{10, 0, 0, 9}, []byte{10, 0, 0, 6}, 50001, 102, 1+uint32(len(cotpCR)), s7Setup, t0.Add(2*time.Millisecond))
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	hosts, _ := drain(t, c)
+	if hosts["10.0.0.5"] != nil {
+		t.Errorf("one-way IEC 104 packet attributed destination: %+v", hosts["10.0.0.5"])
+	}
+	if hosts["10.0.0.6"] != nil {
+		t.Errorf("one-way S7 packet attributed destination: %+v", hosts["10.0.0.6"])
 	}
 }

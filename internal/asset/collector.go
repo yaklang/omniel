@@ -84,6 +84,9 @@ type Collector struct {
 
 	dhcpMu sync.Mutex
 	dhcp   map[dhcpKey]dhcpClient // Drain drops those older than dhcpTTL
+
+	s7Mu sync.Mutex
+	s7   map[s7Key]s7Pending // Drain drops those older than s7TTL
 }
 
 type dhcpKey struct {
@@ -127,6 +130,44 @@ func (c *Collector) dhcpTake(k dhcpKey, lease dhcpLease) (dhcpClient, bool) {
 	return v, time.Since(v.seen) <= dhcpTTL
 }
 
+type s7Key struct {
+	cli, srv     netip.Addr
+	cport, sport uint16
+}
+
+// s7TTL is how long an S7 connection request waits for the PLC's answer.
+const s7TTL = 30 * time.Second
+
+type s7Pending struct {
+	role string
+	seen time.Time
+}
+
+func (c *Collector) s7Pend(k s7Key, role string) {
+	if !c.tracked(k.srv) || role == "" {
+		return
+	}
+	c.s7Mu.Lock()
+	if _, ok := c.s7[k]; ok || len(c.s7) < c.cfg.MaxHosts {
+		c.s7[k] = s7Pending{role: role, seen: time.Now()}
+	}
+	c.s7Mu.Unlock()
+}
+
+func (c *Collector) s7Take(k s7Key) string {
+	c.s7Mu.Lock()
+	defer c.s7Mu.Unlock()
+	v, ok := c.s7[k]
+	if !ok {
+		return ""
+	}
+	delete(c.s7, k)
+	if time.Since(v.seen) > s7TTL {
+		return ""
+	}
+	return v.role
+}
+
 type shard struct {
 	mu    sync.Mutex
 	hosts map[netip.Addr]*Host
@@ -141,7 +182,7 @@ func NewCollector(cfg Config) *Collector {
 	if cfg.MaxHosts <= 0 {
 		cfg.MaxHosts = 1 << 16
 	}
-	c := &Collector{cfg: cfg, dhcp: map[dhcpKey]dhcpClient{}}
+	c := &Collector{cfg: cfg, dhcp: map[dhcpKey]dhcpClient{}, s7: map[s7Key]s7Pending{}}
 	for range cfg.Cores {
 		c.shards = append(c.shards, newShard())
 	}
@@ -326,6 +367,13 @@ func (c *Collector) Drain() ([]*Host, []*Service) {
 		}
 	}
 	c.dhcpMu.Unlock()
+	c.s7Mu.Lock()
+	for k, v := range c.s7 {
+		if time.Since(v.seen) > s7TTL {
+			delete(c.s7, k)
+		}
+	}
+	c.s7Mu.Unlock()
 	outH := make([]*Host, 0, len(hosts))
 	for _, h := range hosts {
 		outH = append(outH, h)

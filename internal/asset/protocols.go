@@ -418,36 +418,71 @@ func dnp3(m *msg) {
 	}
 }
 
-// IEC 104 common address of the controlled station.
+// IEC 104 common address of the controlled station, from its own positive
+// responses and indications.
 func iec104(m *msg) {
 	s := m.e.Session
-	ca, ok := num(get(s, "ASDU", "Common Address"))
-	if !ok || str(s["Format"]) != "I" {
+	if str(s["Format"]) != "I" {
 		return
 	}
-	station := m.src
-	if str(s["Role"]) == "request" {
-		station = m.dst
+	role := str(s["Role"])
+	if role != "response" && role != "indication" {
+		return
 	}
-	m.ics(station, "iec104 common address "+strconv.FormatUint(ca, 10))
+	asdu := get(s, "ASDU")
+	if neg, _ := get(asdu, "Negative").(bool); neg {
+		return
+	}
+	if cot, ok := num(get(asdu, "Cause")); ok && cot >= 44 && cot <= 47 {
+		return
+	}
+	if ca, ok := num(get(asdu, "Common Address")); ok {
+		m.ics(m.src, "iec104 common address "+strconv.FormatUint(ca, 10))
+	}
 }
 
 // S7 connection requests address the PLC by rack and slot in the called
-// TSAP (COTP parameter 0xc2); Read SZL responses identify the PLC.
+// TSAP (COTP parameter 0xc2). The role waits until the PLC answers on the
+// same connection; Read SZL responses identify the PLC directly.
 func s7comm(m *msg) {
-	if str(m.e.Session["Userdata Type"]) == "response" && str(m.e.Session["Userdata Service"]) == "Read SZL" {
+	s := m.e.Session
+	if str(s["Userdata Type"]) == "response" && str(s["Userdata Service"]) == "Read SZL" {
 		device(m)
 	}
-	if str(m.e.Session["Packet Name"]) != "Connection Request" {
+	switch str(s["Packet Name"]) {
+	case "Connection Request":
+		if role := s7TSAPRole(s["Parameters"]); role != "" && m.src.IsValid() && m.dst.IsValid() {
+			m.c.s7Pend(s7Key{cli: m.src, srv: m.dst, cport: m.sport, sport: m.dport}, role)
+		}
+		return
+	case "Connection Confirm":
+		pending := m.c.s7Take(s7Key{cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport})
+		if role := s7TSAPRole(s["Parameters"]); role != "" {
+			m.ics(m.src, role)
+			return
+		}
+		if pending != "" {
+			m.ics(m.src, pending)
+		}
 		return
 	}
-	for _, p := range list(m.e.Session["Parameters"]) {
+	rosctr, _ := num(s["ROSCTR"])
+	if rosctr == 2 || rosctr == 3 || str(s["Userdata Type"]) == "response" {
+		if pending := m.c.s7Take(s7Key{cli: m.dst, srv: m.src, cport: m.dport, sport: m.sport}); pending != "" {
+			m.ics(m.src, pending)
+		}
+	}
+}
+
+func s7TSAPRole(params any) string {
+	for _, p := range list(params) {
 		code, _ := num(get(p, "Code"))
 		tsap, _ := get(p, "Value").([]byte)
 		if code == 0xc2 && len(tsap) == 2 {
-			m.ics(m.dst, fmt.Sprintf("s7 rack %d slot %d", tsap[1]>>5, tsap[1]&0x1f))
+			return fmt.Sprintf("s7 rack %d slot %d", tsap[1]>>5, tsap[1]&0x1f)
 		}
 	}
+	return ""
 }
 
 // BACnet devices announce themselves with I-Am and answer ReadProperty
