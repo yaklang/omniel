@@ -888,34 +888,64 @@ func TestS7PendingIsolationByDomainAndLifecycle(t *testing.T) {
 		t.Fatalf("VLAN S7 ICS = %q, want %q", h.ICS, want)
 	}
 
-	// 2. Closing a flow clears its pending S7 record so a later connection reusing the 4-tuple
-	// cannot inherit it, while leaving another VLAN's pending record intact.
+	// 2. Closing a TCP flow clears its pending S7 record only when the full capture
+	// domain and TCP stream generation match; outer-VLAN FlowRecords and mismatched
+	// close events leave other connections untouched.
 	c2 := NewCollector(Config{Cores: 2})
 	cr10 := event("s7comm", "tcp", "10.0.0.9:50010", "10.0.0.7:102", nil, map[string]any{
 		"Packet Name": "Connection Request",
 		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x02}}},
 	}, nil)
 	cr10.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}
+	cr10.TCPFlowID = 10
 	cr20 := event("s7comm", "tcp", "10.0.0.9:50010", "10.0.0.7:102", nil, map[string]any{
 		"Packet Name": "Connection Request",
 		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x03}}},
 	}, nil)
 	cr20.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:20"}
+	cr20.TCPFlowID = 20
 
 	c2.WriteEvent(0, cr10)
 	c2.WriteEvent(0, cr20)
-	// Flow on VLAN 10 closes without answer.
+	// Outer-VLAN FlowRecord alone, zero TCPFlowID, wrong TCPFlowID, and double-VLAN
+	// close must not remove single-VLAN 10's pending entry.
 	c2.WriteFlow(0, &pipeline.FlowRecord{
 		Transport: "tcp", SrcIP: "10.0.0.9", DstIP: "10.0.0.7", SrcPort: 50010, DstPort: 102,
 		VLAN: 10, Packets: [2]uint64{1, 0}, FirstSeenNs: t0.UnixNano(), LastSeenNs: t0.UnixNano(),
 	})
+	src10, dst10 := netip.MustParseAddr("10.0.0.9"), netip.MustParseAddr("10.0.0.7")
+	c2.CloseTCPFlow(0, pipeline.TCPFlowClose{
+		Domain: pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}, TCPFlowID: 0,
+		SrcIP: src10, DstIP: dst10, SrcPort: 50010, DstPort: 102,
+	})
+	c2.CloseTCPFlow(0, pipeline.TCPFlowClose{
+		Domain: pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}, TCPFlowID: 99,
+		SrcIP: src10, DstIP: dst10, SrcPort: 50010, DstPort: 102,
+	})
+	c2.CloseTCPFlow(0, pipeline.TCPFlowClose{
+		Domain: pcaputil.CaptureDomain{Encapsulation: "/vlan:10/vlan:20"}, TCPFlowID: 10,
+		SrcIP: src10, DstIP: dst10, SrcPort: 50010, DstPort: 102,
+	})
+	if got := c2.s7Count.Load(); got != 2 {
+		t.Fatalf("pending S7 count after non-matching closes = %d, want 2", got)
+	}
+	// Exact close of VLAN 10 generation 10 removes only its pending entry.
+	c2.CloseTCPFlow(0, pipeline.TCPFlowClose{
+		Domain: pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}, TCPFlowID: 10,
+		SrcIP: src10, DstIP: dst10, SrcPort: 50010, DstPort: 102,
+	})
+	if got := c2.s7Count.Load(); got != 1 {
+		t.Fatalf("pending S7 count after exact close = %d, want 1", got)
+	}
 	// Reused 4-tuple on VLAN 10 sends Connection Confirm without 0xc2: must not inherit slot 2.
 	cc10 := event("s7comm", "tcp", "10.0.0.7:102", "10.0.0.9:50010", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil)
 	cc10.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:10"}
+	cc10.TCPFlowID = 11
 	c2.WriteEvent(1, cc10)
-	// VLAN 20's open connection confirms and keeps slot 3.
+	// VLAN 20's open connection confirms on its matching generation and keeps slot 3.
 	cc20 := event("s7comm", "tcp", "10.0.0.7:102", "10.0.0.9:50010", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil)
 	cc20.Domain = pcaputil.CaptureDomain{Encapsulation: "/vlan:20"}
+	cc20.TCPFlowID = 20
 	c2.WriteEvent(1, cc20)
 
 	hosts, _ = drain(t, c2)
@@ -923,7 +953,8 @@ func TestS7PendingIsolationByDomainAndLifecycle(t *testing.T) {
 		t.Fatalf("after flow close: %+v, want only slot 3", h)
 	}
 
-	// 3. Different TCPFlowID generation on the same 4-tuple must not consume an earlier generation's CR.
+	// 3. Different TCPFlowID generation on the same 4-tuple must not consume an earlier generation's CR,
+	// and a late close from an earlier generation must not clear a newer generation's pending CR.
 	crGen1 := event("s7comm", "tcp", "10.0.0.9:50011", "10.0.0.8:102", nil, map[string]any{
 		"Packet Name": "Connection Request",
 		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x05}}},
@@ -936,4 +967,180 @@ func TestS7PendingIsolationByDomainAndLifecycle(t *testing.T) {
 	if hosts, _ := drain(t, c2); hosts["10.0.0.8"] != nil {
 		t.Fatalf("new TCP generation inherited prior slot: %+v", hosts["10.0.0.8"])
 	}
+
+	crGen2 := event("s7comm", "tcp", "10.0.0.9:50012", "10.0.0.8:102", nil, map[string]any{
+		"Packet Name": "Connection Request",
+		"Parameters":  []map[string]any{{"Code": uint8(0xc2), "Value": []byte{1, 0x06}}},
+	}, nil)
+	crGen2.TCPFlowID = 21
+	c2.WriteEvent(0, crGen2)
+	// Late close for generation 20 on the same 4-tuple must not clear generation 21.
+	c2.CloseTCPFlow(0, pipeline.TCPFlowClose{
+		TCPFlowID: 20,
+		SrcIP:     netip.MustParseAddr("10.0.0.9"), DstIP: netip.MustParseAddr("10.0.0.8"),
+		SrcPort: 50012, DstPort: 102,
+	})
+	ccGen2OK := event("s7comm", "tcp", "10.0.0.8:102", "10.0.0.9:50012", nil, map[string]any{"Packet Name": "Connection Confirm"}, nil)
+	ccGen2OK.TCPFlowID = 21
+	c2.WriteEvent(1, ccGen2OK)
+	if hosts, _ := drain(t, c2); hosts["10.0.0.8"] == nil || !slices.Equal(hosts["10.0.0.8"].ICS, []string{"s7 rack 0 slot 6"}) {
+		t.Fatalf("late close of prior generation evicted active slot: %+v", hosts["10.0.0.8"])
+	}
+}
+
+func TestS7PendingDoubleVLANClosePreservesSingleVLAN(t *testing.T) {
+	feedVLANs := func(w *capture.Worker, vids []uint16, srcIP, dstIP []byte, sport, dport uint16, seq, ack uint32, syn, ackFlag, rst, fin bool, payload []byte, ts time.Time) {
+		var ls []gopacket.SerializableLayer
+		ethType := layers.EthernetTypeIPv4
+		if len(vids) > 0 {
+			ethType = layers.EthernetTypeDot1Q
+		}
+		ls = append(ls, &layers.Ethernet{SrcMAC: make([]byte, 6), DstMAC: make([]byte, 6), EthernetType: ethType})
+		for i, vid := range vids {
+			next := layers.EthernetTypeIPv4
+			if i+1 < len(vids) {
+				next = layers.EthernetTypeDot1Q
+			}
+			ls = append(ls, &layers.Dot1Q{VLANIdentifier: vid, Type: next})
+		}
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+		tcp := &layers.TCP{
+			SrcPort: layers.TCPPort(sport), DstPort: layers.TCPPort(dport),
+			Seq: seq, Ack: ack, SYN: syn, ACK: ackFlag, RST: rst, FIN: fin,
+			PSH: len(payload) > 0, Window: 4096,
+		}
+		tcp.SetNetworkLayerForChecksum(ip)
+		ls = append(ls, ip, tcp, gopacket.Payload(payload))
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ls...); err != nil {
+			t.Fatal(err)
+		}
+		raw := buf.Bytes()
+		w.Feed(raw, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(raw), Length: len(raw)}, layers.LinkTypeEthernet)
+	}
+
+	cli, srv := []byte{10, 0, 0, 9}, []byte{10, 0, 0, 6}
+	cotpCR := func(slot byte) []byte {
+		return []byte{3, 0, 0, 22, 17, 0xe0, 0, 0, 0, 1, 0, 0xc0, 1, 10, 0xc1, 2, 1, 0, 0xc2, 2, 1, slot}
+	}
+	cotpCC := []byte{3, 0, 0, 11, 6, 0xd0, 0, 1, 0, 2, 0}
+	s7SetupReq := []byte{3, 0, 0, 25, 2, 0xf0, 0x80, 0x32, 1, 0, 0, 0, 1, 0, 8, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1, 0xe0}
+	s7SetupAck := []byte{3, 0, 0, 27, 2, 0xf0, 0x80, 0x32, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1, 0xe0}
+
+	for _, closeMode := range []string{"rst", "fin"} {
+		t.Run("outer-vlan-close-"+closeMode, func(t *testing.T) {
+			c := NewCollector(Config{Cores: 1})
+			w, err := capture.NewWorker(0, capture.Options{
+				Packets: c,
+				Events:  c,
+				Shark:   []shark.CaptureOption{pcaputil.WithCaptureReplayClock()},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := t0
+			step := func() time.Time { ts = ts.Add(time.Millisecond); return ts }
+
+			// Open single-VLAN 10 S7 flow and stage slot 2.
+			cr := cotpCR(2)
+			feedVLANs(w, []uint16{10}, cli, srv, 50000, 102, 100, 0, true, false, false, false, nil, step())
+			feedVLANs(w, []uint16{10}, srv, cli, 102, 50000, 200, 101, true, true, false, false, nil, step())
+			feedVLANs(w, []uint16{10}, cli, srv, 50000, 102, 101, 201, false, true, false, false, cr, step())
+			feedVLANs(w, []uint16{10}, cli, srv, 50000, 102, 101+uint32(len(cr)), 201, false, true, false, false, s7SetupReq, step())
+			if got := c.s7Count.Load(); got != 1 {
+				t.Fatalf("pending S7 count before double-VLAN close = %d, want 1", got)
+			}
+
+			// Open and close a double-VLAN 10/20 TCP flow on the same 4-tuple.
+			feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 300, 0, true, false, false, false, nil, step())
+			feedVLANs(w, []uint16{10, 20}, srv, cli, 102, 50000, 400, 301, true, true, false, false, nil, step())
+			if closeMode == "rst" {
+				feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 301, 401, false, true, true, false, nil, step())
+			} else {
+				feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 301, 401, false, true, false, true, nil, step())
+				feedVLANs(w, []uint16{10, 20}, srv, cli, 102, 50000, 401, 302, false, true, false, true, nil, step())
+				feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 302, 402, false, true, false, false, nil, step())
+			}
+			if got := c.s7Count.Load(); got != 1 {
+				t.Fatalf("pending S7 count after double-VLAN %s close = %d, want 1", closeMode, got)
+			}
+
+			// Single-VLAN 10 responder confirms and sends S7 ack on the original connection.
+			cliNext := uint32(101 + len(cr) + len(s7SetupReq))
+			feedVLANs(w, []uint16{10}, srv, cli, 102, 50000, 201, cliNext, false, true, false, false, cotpCC, step())
+			feedVLANs(w, []uint16{10}, srv, cli, 102, 50000, 201+uint32(len(cotpCC)), cliNext, false, true, false, false, s7SetupAck, step())
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			hosts, _ := drain(t, c)
+			h := hosts["10.0.0.6"]
+			if h == nil {
+				t.Fatal("missing responder 10.0.0.6")
+			}
+			slices.Sort(h.ICS)
+			if want := []string{"s7 rack 0 slot 2", "s7comm server"}; !slices.Equal(h.ICS, want) {
+				t.Fatalf("ICS = %q, want %q", h.ICS, want)
+			}
+		})
+	}
+
+	t.Run("double-vlan-own-close-clears-pending-without-affecting-single-vlan", func(t *testing.T) {
+		c := NewCollector(Config{Cores: 1})
+		w, err := capture.NewWorker(0, capture.Options{
+			Packets: c,
+			Events:  c,
+			Shark:   []shark.CaptureOption{pcaputil.WithCaptureReplayClock()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := t0
+		step := func() time.Time { ts = ts.Add(time.Millisecond); return ts }
+
+		// Single-VLAN 10 stages slot 2.
+		cr2 := cotpCR(2)
+		feedVLANs(w, []uint16{10}, cli, srv, 50000, 102, 100, 0, true, false, false, false, nil, step())
+		feedVLANs(w, []uint16{10}, srv, cli, 102, 50000, 200, 101, true, true, false, false, nil, step())
+		feedVLANs(w, []uint16{10}, cli, srv, 50000, 102, 101, 201, false, true, false, false, cr2, step())
+		feedVLANs(w, []uint16{10}, cli, srv, 50000, 102, 101+uint32(len(cr2)), 201, false, true, false, false, s7SetupReq, step())
+
+		// Double-VLAN 10/20 stages slot 4, then resets without server reply.
+		cr4 := cotpCR(4)
+		feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 300, 0, true, false, false, false, nil, step())
+		feedVLANs(w, []uint16{10, 20}, srv, cli, 102, 50000, 400, 301, true, true, false, false, nil, step())
+		feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 301, 401, false, true, false, false, cr4, step())
+		feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 301+uint32(len(cr4)), 401, false, true, false, false, s7SetupReq, step())
+		if got := c.s7Count.Load(); got != 2 {
+			t.Fatalf("pending S7 count before double-VLAN reset = %d, want 2", got)
+		}
+		feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 301+uint32(len(cr4)+len(s7SetupReq)), 401, false, true, true, false, nil, step())
+		if got := c.s7Count.Load(); got != 1 {
+			t.Fatalf("pending S7 count after double-VLAN reset = %d, want 1", got)
+		}
+
+		// Reused 4-tuple on double-VLAN 10/20 confirms without 0xc2: must not inherit slot 4.
+		feedVLANs(w, []uint16{10, 20}, cli, srv, 50000, 102, 5000, 0, true, false, false, false, nil, step())
+		feedVLANs(w, []uint16{10, 20}, srv, cli, 102, 50000, 6000, 5001, true, true, false, false, nil, step())
+		feedVLANs(w, []uint16{10, 20}, srv, cli, 102, 50000, 6001, 5001, false, true, false, false, cotpCC, step())
+		feedVLANs(w, []uint16{10, 20}, srv, cli, 102, 50000, 6001+uint32(len(cotpCC)), 5001, false, true, false, false, s7SetupAck, step())
+
+		// Single-VLAN 10 confirms and keeps slot 2.
+		cliNext := uint32(101 + len(cr2) + len(s7SetupReq))
+		feedVLANs(w, []uint16{10}, srv, cli, 102, 50000, 201, cliNext, false, true, false, false, cotpCC, step())
+		feedVLANs(w, []uint16{10}, srv, cli, 102, 50000, 201+uint32(len(cotpCC)), cliNext, false, true, false, false, s7SetupAck, step())
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		hosts, _ := drain(t, c)
+		h := hosts["10.0.0.6"]
+		if h == nil {
+			t.Fatal("missing responder 10.0.0.6")
+		}
+		slices.Sort(h.ICS)
+		if want := []string{"s7 rack 0 slot 2", "s7comm server"}; !slices.Equal(h.ICS, want) {
+			t.Fatalf("ICS = %q, want %q", h.ICS, want)
+		}
+	})
 }

@@ -10,8 +10,6 @@ import (
 
 	"github.com/yaklang/shark"
 	"github.com/yaklang/shark/pcaputil"
-
-	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // msg is one event being read, with its shard locked.
@@ -447,9 +445,7 @@ func iec104(m *msg) {
 }
 
 func s7Domain(e *shark.Event) pcaputil.CaptureDomain {
-	d := e.Domain
-	d.Encapsulation = pipeline.Encapsulation(e)
-	return d
+	return normalizeDomain(e.Domain)
 }
 
 // S7 connection requests address the PLC by rack and slot in the called
@@ -464,7 +460,7 @@ func s7comm(m *msg) {
 	switch str(s["Packet Name"]) {
 	case "Connection Request":
 		if role := s7TSAPRole(s["Parameters"]); role != "" && m.src.IsValid() && m.dst.IsValid() {
-			m.c.s7Pend(s7Key{domain: dom, cli: m.src, srv: m.dst, cport: m.sport, sport: m.dport}, role, m.e.TCPFlowID, m.ts)
+			m.c.s7Pend(s7Key{domain: dom, cli: m.src, srv: m.dst, cport: m.sport, sport: m.dport}, role, m.e.TCPFlowID)
 		}
 		return
 	case "Connection Confirm":

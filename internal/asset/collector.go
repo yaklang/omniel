@@ -148,17 +148,23 @@ const s7TTL = 30 * time.Second
 type s7Pending struct {
 	role      string
 	tcpFlowID uint64
-	eventTs   int64
 	seen      time.Time
 }
 
-func (c *Collector) s7Pend(k s7Key, role string, tcpFlowID uint64, eventTs int64) {
+func normalizeDomain(d pcaputil.CaptureDomain) pcaputil.CaptureDomain {
+	if d.Encapsulation == "" {
+		d.Encapsulation = "/"
+	}
+	return d
+}
+
+func (c *Collector) s7Pend(k s7Key, role string, tcpFlowID uint64) {
 	if !c.tracked(k.srv) || role == "" {
 		return
 	}
 	c.s7Mu.Lock()
 	if _, ok := c.s7[k]; ok || len(c.s7) < c.cfg.MaxHosts {
-		c.s7[k] = s7Pending{role: role, tcpFlowID: tcpFlowID, eventTs: eventTs, seen: time.Now()}
+		c.s7[k] = s7Pending{role: role, tcpFlowID: tcpFlowID, seen: time.Now()}
 		c.s7Count.Store(uint64(len(c.s7)))
 	}
 	c.s7Mu.Unlock()
@@ -186,24 +192,30 @@ func (c *Collector) s7Take(k s7Key, tcpFlowID uint64) string {
 	return v.role
 }
 
-func (c *Collector) s7DropFlow(f *pipeline.FlowRecord, a, b netip.Addr) {
-	if f.Transport != "tcp" || c.s7Count.Load() == 0 {
+// CloseTCPFlow removes any pending S7 connection request owned by the closed
+// TCP flow. Ownership requires the full capture domain and exact TCP stream
+// generation so a closing flow in another encapsulation or generation cannot
+// clear an active connection's pending role.
+func (c *Collector) CloseTCPFlow(_ int, f pipeline.TCPFlowClose) {
+	if f.TCPFlowID == 0 || c.s7Count.Load() == 0 || !f.SrcIP.IsValid() || !f.DstIP.IsValid() {
 		return
 	}
-	a, b = a.Unmap(), b.Unmap()
-	d := pcaputil.CaptureDomain{Encapsulation: f.Encapsulation()}
+	a, b := f.SrcIP.Unmap(), f.DstIP.Unmap()
+	d := normalizeDomain(f.Domain)
 	c.s7Mu.Lock()
 	for _, k := range [2]s7Key{
 		{domain: d, cli: a, srv: b, cport: f.SrcPort, sport: f.DstPort},
 		{domain: d, cli: b, srv: a, cport: f.DstPort, sport: f.SrcPort},
 	} {
-		if v, ok := c.s7[k]; ok && (f.LastSeenNs == 0 || v.eventTs == 0 || v.eventTs <= f.LastSeenNs) {
+		if v, ok := c.s7[k]; ok && v.tcpFlowID == f.TCPFlowID {
 			delete(c.s7, k)
 		}
 	}
 	c.s7Count.Store(uint64(len(c.s7)))
 	c.s7Mu.Unlock()
 }
+
+var _ pipeline.TCPFlowCloseSink = (*Collector)(nil)
 
 type shard struct {
 	mu    sync.Mutex

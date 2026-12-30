@@ -36,6 +36,16 @@ func (f eventFanout) WriteFlow(core int, r *pipeline.FlowRecord) error {
 	return errors.Join(errs...)
 }
 
+func (f eventFanout) CloseTCPFlow(core int, closed pipeline.TCPFlowClose) {
+	for _, s := range f {
+		if cs, ok := s.(pipeline.TCPFlowCloseSink); ok {
+			cs.CloseTCPFlow(core, closed)
+		}
+	}
+}
+
+var _ pipeline.TCPFlowCloseSink = eventFanout(nil)
+
 func (f eventFanout) Close() error {
 	var errs []error
 	for _, s := range f {

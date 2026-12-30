@@ -4,6 +4,7 @@
 package capture
 
 import (
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -114,6 +115,31 @@ func NewWorker(core int, opts Options) (*Worker, error) {
 			}
 		}
 		base = append(base, pcaputil.WithFlowRecordLimits(opts.FlowLimits), pcaputil.WithOnFlowRecord(onFlow))
+		if closeSink, ok := events.(pipeline.TCPFlowCloseSink); ok {
+			onTCPClose := func(_ pcaputil.TrafficFlowCloseReason, flow *pcaputil.TrafficFlow) {
+				if flow == nil || flow.ClientConn == nil || flow.ServerConn == nil {
+					return
+				}
+				src, ok1 := netip.AddrFromSlice(flow.ClientConn.LocalIP())
+				dst, ok2 := netip.AddrFromSlice(flow.ServerConn.LocalIP())
+				lp, rp := flow.ClientConn.LocalPort(), flow.ServerConn.LocalPort()
+				if !ok1 || !ok2 || lp < 0 || lp > 0xffff || rp < 0 || rp > 0xffff {
+					return
+				}
+				f := pipeline.TCPFlowClose{
+					Domain:    flow.CaptureDomain(),
+					TCPFlowID: flow.Index,
+					SrcIP:     src.Unmap(),
+					DstIP:     dst.Unmap(),
+					SrcPort:   uint16(lp),
+					DstPort:   uint16(rp),
+				}
+				w.sinkMu.Lock()
+				closeSink.CloseTCPFlow(core, f)
+				w.sinkMu.Unlock()
+			}
+			base = append(base, pcaputil.WithOnTrafficFlowClosed(onTCPClose))
+		}
 	}
 	a, err := pcaputil.NewPacketAnalyzer(append(base, opts.Shark...)...)
 	if err != nil {
