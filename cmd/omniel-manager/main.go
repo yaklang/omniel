@@ -189,7 +189,7 @@ func run(ctx context.Context, cfg Config) error {
 	}
 	link := platform.New(cfg.Auth.Dir, version, cfg.Auth.TLS != auth.TLSOff, store, new(intel.Engine).AttachPlatform(), m.PublishIndicators)
 	link.ProbeAlertsUntil = m.ProbeAlertsUntil
-	admin := &http.Server{Handler: link.Handler(guard, mux), ReadHeaderTimeout: 10 * time.Second}
+	admin := newAdminServer(link.Handler(guard, mux))
 	agents := &http.Server{Handler: m.AgentHandler(), TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -215,4 +215,13 @@ func run(ctx context.Context, cfg Config) error {
 	agents.Shutdown(shut)
 	slog.Info("omniel-manager stopped")
 	return first
+}
+
+func newAdminServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 }
