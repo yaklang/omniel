@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"golang.org/x/sys/unix"
 )
 
@@ -203,5 +205,48 @@ func TestRingFailureStopsOtherCores(t *testing.T) {
 func TestFanoutIDZeroIsKept(t *testing.T) {
 	if c := withDefaults(Config{FanoutID: 0}); c.FanoutID != 0 {
 		t.Fatalf("fanout ID 0 became %d", c.FanoutID)
+	}
+}
+
+type cancelSink struct {
+	plainSink
+	cancel context.CancelFunc
+}
+
+func (s *cancelSink) WritePacket(int, gopacket.CaptureInfo, layers.LinkType, []byte) error {
+	s.calls++
+	s.cancel()
+	return nil
+}
+
+func TestRunDrainsReadyBlocks(t *testing.T) {
+	tx, rx := veth(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &cancelSink{cancel: cancel}
+	e, err := Open(Config{Interface: rx, Cores: 1, FanoutID: uint16(os.Getpid()), Blocks: 4,
+		BlockSize: os.Getpagesize(), Options: Options{Packets: sink}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Queue one packet per block. The sink cancels during the first walk.
+	send := rawSender(t, tx)
+	r := e.rings[0]
+	for i := 0; i < 3; i++ {
+		send(udpFrame(t, "192.0.2.1", "192.0.2.2", 1234, 4321, nil))
+		deadline := time.Now().Add(time.Second)
+		for r.readyBlocks() <= i {
+			if time.Now().After(deadline) {
+				e.close()
+				t.Fatalf("block %d did not become ready", i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if err := e.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sink.calls != 3 {
+		t.Fatalf("delivered %d packets, want 3", sink.calls)
 	}
 }

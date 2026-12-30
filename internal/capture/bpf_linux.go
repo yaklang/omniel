@@ -198,7 +198,7 @@ func CheckBPF(iface, expr string) error {
 func (r *ring) attach(f []unix.SockFilter) error {
 	r.fdMu.Lock()
 	defer r.fdMu.Unlock()
-	if r.fd < 0 {
+	if r.fd < 0 || r.draining {
 		return errors.New("capture closed")
 	}
 	if f == nil {
