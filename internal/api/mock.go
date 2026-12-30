@@ -1005,7 +1005,7 @@ func matchFlow(fl Flow, f FlowFilter) bool {
 	if f.Protocol != "" && !strings.EqualFold(protocolLabel(fl), f.Protocol) {
 		return false
 	}
-	if f.Transport != "" && !strings.EqualFold(fl.Transport, f.Transport) {
+	if f.Transport != "" && pipeline.CanonicalTransport(fl.Transport) != pipeline.CanonicalTransport(f.Transport) {
 		return false
 	}
 	if f.CommunityID != "" && fl.CommunityID != f.CommunityID {

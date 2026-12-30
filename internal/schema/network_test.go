@@ -83,6 +83,58 @@ func TestNetworkProtocolsShareConnCommunityID(t *testing.T) {
 			if event.Protocol != c.protocol || conn.CommunityID == "" || event.CommunityID != conn.CommunityID {
 				t.Errorf("%s event has Community ID %q, conn %q", event.Protocol, event.CommunityID, conn.CommunityID)
 			}
+			if event.Transport != conn.Transport || event.Transport != c.protocol {
+				t.Errorf("%s event transport = %q, conn transport = %q, want %q", c.protocol, event.Transport, conn.Transport, c.protocol)
+			}
 		})
 	}
+
+	t.Run("icmpv6", func(t *testing.T) {
+		srcIP := net.ParseIP("2001:db8::1")
+		dstIP := net.ParseIP("2001:db8::2")
+		ip6 := &layers.IPv6{Version: 6, HopLimit: 64, NextHeader: layers.IPProtocolICMPv6, SrcIP: srcIP, DstIP: dstIP}
+		icmp6 := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0)}
+		icmp6.SetNetworkLayerForChecksum(ip6)
+		r, err := pcapgo.NewReader(lanCapture(t, []gopacket.SerializableLayer{
+			&layers.Ethernet{SrcMAC: hostMAC, DstMAC: serverMAC, EthernetType: layers.EthernetTypeIPv6},
+			ip6,
+			icmp6,
+			&layers.ICMPv6Echo{Identifier: 1, SeqNumber: 1},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, ci, err := r.ReadPacketData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, rows := collect()
+		m.ProtocolEventsPerSec = 10
+		w, err := capture.NewWorker(0, capture.Options{Events: mapperSink{m}, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Feed(data, ci, r.LinkType())
+		w.Close()
+		m.Close()
+		var conn *Conn
+		var event *ProtocolEvent
+		for _, row := range *rows {
+			switch r := row.(type) {
+			case *Conn:
+				conn = r
+			case *ProtocolEvent:
+				event = r
+			}
+		}
+		if conn == nil || event == nil {
+			t.Fatalf("conn %+v, event %+v, undecoded %d", conn, event, m.Undecoded)
+		}
+		if event.Protocol != "icmpv6" || conn.CommunityID == "" || event.CommunityID != conn.CommunityID {
+			t.Errorf("icmpv6 event has Community ID %q, conn %q", event.CommunityID, conn.CommunityID)
+		}
+		if event.Transport != conn.Transport || event.Transport != "icmp6" {
+			t.Errorf("icmpv6 event transport = %q, conn transport = %q, want %q", event.Transport, conn.Transport, "icmp6")
+		}
+	})
 }

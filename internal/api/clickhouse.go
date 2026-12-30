@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yaklang/omniel/internal/pipeline"
 	"github.com/yaklang/omniel/internal/schema"
 )
 
@@ -549,7 +550,12 @@ func buildFlowWhere(f FlowFilter) (string, map[string]string, error) {
 		w.add("lower("+protocolExpr+") = lower({protocol:String})", "protocol", f.Protocol)
 	}
 	if f.Transport != "" {
-		w.add("lower(transport) = lower({transport:String})", "transport", f.Transport)
+		if ts := transportMatches(f.Transport); len(ts) == 1 {
+			w.add("lower(transport) = lower({transport:String})", "transport", ts[0])
+		} else {
+			w.add("(lower(transport) = lower({transport:String}) OR lower(transport) = lower({transport_alt:String}))", "transport", ts[0])
+			w.params["transport_alt"] = ts[1]
+		}
 	}
 	if f.CommunityID != "" {
 		w.add("community_id = {cid:String}", "cid", f.CommunityID)
@@ -558,6 +564,24 @@ func buildFlowWhere(f FlowFilter) (string, map[string]string, error) {
 		w.add("(positionCaseInsensitive(toString(src_ip), {q:String}) > 0 OR positionCaseInsensitive(toString(dst_ip), {q:String}) > 0 OR positionCaseInsensitive(community_id, {q:String}) > 0 OR positionCaseInsensitive(app_proto, {q:String}) > 0)", "q", f.Query)
 	}
 	return w.build()
+}
+
+// transportMatches returns the stored conn.transport values matching a query
+// filter, normalizing aliases and retaining pre-upgrade numeric names.
+func transportMatches(transport string) []string {
+	t := pipeline.CanonicalTransport(transport)
+	switch t {
+	case "icmp6":
+		return []string{"icmp6", "icmpv6"}
+	case "rsvp":
+		return []string{"rsvp", "46"}
+	case "pim":
+		return []string{"pim", "103"}
+	case "l2tp":
+		return []string{"l2tp", "115"}
+	default:
+		return []string{t}
+	}
 }
 
 func endpoints(w *where, ip, src, dst string) error {

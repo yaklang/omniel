@@ -3,7 +3,52 @@ package pipeline
 import (
 	"net/netip"
 	"testing"
+
+	"github.com/gopacket/gopacket/layers"
 )
+
+func TestIPProtocol(t *testing.T) {
+	cases := []struct {
+		name string
+		want layers.IPProtocol
+	}{
+		{"tcp", layers.IPProtocolTCP},
+		{"udp", layers.IPProtocolUDP},
+		{"sctp", layers.IPProtocolSCTP},
+		{"icmp", layers.IPProtocolICMPv4},
+		{"icmp6", layers.IPProtocolICMPv6},
+		{"ICMPv6", layers.IPProtocolICMPv6},
+		{"igmp", layers.IPProtocolIGMP},
+		{"rsvp", 46},
+		{"ospf", layers.IPProtocolOSPF},
+		{"pim", 103},
+		{"vrrp", layers.IPProtocolVRRP},
+		{"l2tp", 115},
+		{"gre", 0},
+	}
+	for _, c := range cases {
+		if got := IPProtocol(c.name); got != c.want {
+			t.Errorf("IPProtocol(%q) = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestCanonicalTransport(t *testing.T) {
+	cases := map[string]string{
+		"tcp":    "tcp",
+		"ICMPv6": "icmp6",
+		"icmp6":  "icmp6",
+		"46":     "rsvp",
+		"103":    "pim",
+		"115":    "l2tp",
+		"IGMP":   "igmp",
+	}
+	for in, want := range cases {
+		if got := CanonicalTransport(in); got != want {
+			t.Errorf("CanonicalTransport(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
 
 // Vectors from https://github.com/corelight/pycommunityid
 func TestCommunityID(t *testing.T) {

@@ -80,6 +80,24 @@ func (f *FlowRecord) Encapsulation() string {
 	return "/vlan:" + strconv.Itoa(int(f.VLAN))
 }
 
+// CanonicalTransport normalizes transport aliases and unnamed IP protocol
+// numbers to the lowercase name shared across conn, protocol_events and
+// flow queries.
+func CanonicalTransport(transport string) string {
+	switch strings.ToLower(transport) {
+	case "icmpv6":
+		return "icmp6"
+	case "46":
+		return "rsvp"
+	case "103":
+		return "pim"
+	case "115":
+		return "l2tp"
+	default:
+		return strings.ToLower(transport)
+	}
+}
+
 // IPProtocol maps a transport name as used in FlowRecord.Transport and
 // shark events to its IP protocol number, 0 when unknown.
 func IPProtocol(transport string) layers.IPProtocol {
@@ -94,6 +112,18 @@ func IPProtocol(transport string) layers.IPProtocol {
 		return layers.IPProtocolICMPv4
 	case "icmp6", "icmpv6":
 		return layers.IPProtocolICMPv6
+	case "igmp":
+		return layers.IPProtocolIGMP
+	case "rsvp":
+		return 46
+	case "ospf":
+		return layers.IPProtocolOSPF
+	case "pim":
+		return 103
+	case "vrrp":
+		return layers.IPProtocolVRRP
+	case "l2tp":
+		return 115
 	}
 	return 0
 }

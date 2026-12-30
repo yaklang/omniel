@@ -106,6 +106,7 @@ func NewWorker(core int, opts Options) (*Worker, error) {
 		onFlow := func(r *pcaputil.FlowRecord) {
 			w.c.flows.Add(1)
 			f := pipeline.FlowRecord(*r)
+			f.Transport = pipeline.CanonicalTransport(f.Transport)
 			w.sinkMu.Lock()
 			err := events.WriteFlow(core, &f)
 			w.sinkMu.Unlock()
