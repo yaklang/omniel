@@ -277,6 +277,43 @@ func TestDNSTunnelOverTCP(t *testing.T) {
 		9100002, "name=a.test txt_bytes=201")
 }
 
+func TestDNSLongNameEscapedLabels(t *testing.T) {
+	tcpQuery := func(labels ...string) []*shark.Event {
+		var q strings.Builder
+		for _, l := range labels {
+			q.WriteByte(byte(len(l)))
+			q.WriteString(l)
+		}
+		q.WriteString("\x00\x00\x10\x00\x01")
+		m := "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + q.String()
+		framed := string([]byte{byte(len(m) >> 8), byte(len(m))}) + m
+		return sessionEvents(t, 53, msg{0, framed})
+	}
+
+	dotLabel := strings.Repeat("a", 25) + "." + strings.Repeat("b", 25) // 51 wire bytes
+	escapedDot := strings.Repeat("a", 25) + `\.` + strings.Repeat("b", 25)
+	expect(t, "51-byte label with dot", run(tcpQuery(dotLabel, "test")...), 9100001, "query="+escapedDot+".test")
+
+	binLabel := strings.Repeat("\x01", 26)
+	expect(t, "short binary label", run(tcpQuery(binLabel, strings.Repeat("a", 30))...), 0, "")
+
+	backslashBin := strings.Repeat(`\`, 20) + strings.Repeat("\x01", 20) // 40 wire bytes
+	expect(t, "escaped backslash and binary label", run(tcpQuery(backslashBin, "test")...), 0, "")
+
+	expect(t, "100-byte name at limit", run(tcpQuery(strings.Repeat("a", 49), strings.Repeat("b", 50))...), 0, "")
+	expect(t, "101-byte name over limit", run(tcpQuery(strings.Repeat("a", 50), strings.Repeat("b", 50))...),
+		9100001, "query="+strings.Repeat("a", 50)+"."+strings.Repeat("b", 50))
+
+	// Fallback when Name Wire is not populated on a synthetic event.
+	raw := make([]byte, 128)
+	synth := func(name string) *shark.Event {
+		return &shark.Event{Protocol: "dns", Transport: "udp", Source: "10.0.0.1:5353", Destination: "10.0.0.53:53", Raw: raw,
+			Fields: map[string]any{"Response": false, "Questions": []any{map[string]any{"Name": name, "Type": 16}}}}
+	}
+	expect(t, "synthetic escaped dot", run(synth(escapedDot+".test")), 9100001, "query="+escapedDot+".test")
+	expect(t, "synthetic escaped binary", run(synth(strings.Repeat(`\001`, 26)+"."+strings.Repeat("a", 30))), 0, "")
+}
+
 func TestTLSOddPort(t *testing.T) {
 	hello := func(dst string) *shark.Event {
 		return &shark.Event{Protocol: "tls", Transport: "tcp", Source: "10.0.0.1:50000", Destination: dst,

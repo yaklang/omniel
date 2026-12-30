@@ -45,7 +45,8 @@ func dnsLongName(e *Event) (string, bool) {
 		}
 		for _, q := range list(f["Questions"]) {
 			name, _ := q["Name"].(string)
-			if len(name) > dnsMaxName || longestLabel(name) > dnsMaxLabel {
+			nameLen, maxLabel := dnsQuestionLengths(q, name)
+			if nameLen > dnsMaxName || maxLabel > dnsMaxLabel {
 				return "query=" + name, true
 			}
 		}
@@ -53,13 +54,69 @@ func dnsLongName(e *Event) (string, bool) {
 	})
 }
 
-func longestLabel(name string) int {
-	n := 0
-	for _, l := range strings.Split(name, ".") {
-		n = max(n, len(l))
+func dnsQuestionLengths(q map[string]any, name string) (nameLen, maxLabel int) {
+	if wire, ok := q["Name Wire"].([]byte); ok {
+		if n, l, ok := dnsWireLengths(wire); ok {
+			return n, l
+		}
 	}
-	return n
+	return dnsNameLengths(name)
 }
+
+// dnsWireLengths returns the unescaped dotted name length and longest label
+// length from an expanded RFC 1035 wire-format domain name.
+func dnsWireLengths(wire []byte) (nameLen, maxLabel int, ok bool) {
+	for at := 0; at < len(wire); {
+		l := int(wire[at])
+		at++
+		if l == 0 {
+			return nameLen, maxLabel, at == len(wire)
+		}
+		if l > 63 || l > len(wire)-at {
+			return 0, 0, false
+		}
+		if nameLen > 0 {
+			nameLen++
+		}
+		nameLen += l
+		maxLabel = max(maxLabel, l)
+		at += l
+	}
+	return 0, 0, false
+}
+
+// dnsNameLengths returns the unescaped dotted name length and longest label
+// length of an RFC 1035 escaped presentation name.
+func dnsNameLengths(name string) (nameLen, maxLabel int) {
+	label := 0
+	for i := 0; i < len(name); {
+		switch name[i] {
+		case '.':
+			maxLabel = max(maxLabel, label)
+			label = 0
+			nameLen++
+			i++
+		case '\\':
+			if i+3 < len(name) && isASCIIDigit(name[i+1]) && isASCIIDigit(name[i+2]) && isASCIIDigit(name[i+3]) {
+				i += 4
+			} else if i+1 < len(name) {
+				i += 2
+			} else {
+				i++
+			}
+			label++
+			nameLen++
+		default:
+			label++
+			nameLen++
+			i++
+		}
+	}
+	maxLabel = max(maxLabel, label)
+	return nameLen, maxLabel
+}
+
+func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // dnsLargeTXT skips SPF, DKIM and DMARC records.
 func dnsLargeTXT(e *Event) (string, bool) {
