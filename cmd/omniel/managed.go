@@ -65,6 +65,8 @@ type managed struct {
 	started time.Time
 	prev    []capture.CoreStats
 	prevAt  time.Time
+
+	localFallback bool // preserve existing storage when no accepted revision is available
 }
 
 // joinManager enrolls with the manager if one is configured and returns
@@ -82,6 +84,7 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 		return nil, cfg, err
 	}
 	m := &managed{agent: ag, base: cfg, run: cfg, started: time.Now()}
+	cached := ag.CachedConfig() // Bootstrap replaces the legacy cache.
 	mc, err := ag.Bootstrap(ctx)
 	if err != nil {
 		slog.Warn("manager unreachable, starting with the cached managed config", "url", cfg.Manager.URL, "version", mc.Version, "err", err)
@@ -95,7 +98,8 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 	}
 	version := mc.Version
 	if err != nil {
-		eff, version = fallbackConfig(ag, cfg, mc)
+		eff, version = fallbackConfig(ag, cfg, mc, cached)
+		m.localFallback = version == 0
 	}
 	if eff.Log != cfg.Log {
 		log, err := newLogger(eff.Log)
@@ -119,7 +123,7 @@ func joinManager(ctx context.Context, cfg Config) (*managed, Config, error) {
 // managed config it accepted, or else, as version 0, cfg with the database
 // mc assigns. The local ttl_days may be shorter than the one the logs there
 // were kept with, so it only applies to new tables.
-func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config, uint64) {
+func fallbackConfig(ag *agent.Agent, cfg Config, mc, cached agent.ManagedConfig) (Config, uint64) {
 	if last := ag.LastApplied(); last.Version != 0 {
 		if eff, err := overlay(cfg, last); err == nil {
 			ag.Applied(last, nil, nil)
@@ -135,7 +139,30 @@ func fallbackConfig(ag *agent.Agent, cfg Config, mc agent.ManagedConfig) (Config
 		cfg.ClickHouse.Database = doc.ClickHouse.Database
 	}
 	cfg.ClickHouse.KeepTTL = true
+	last := ag.LastRetention()
+	if last.PCAPDir == "" && cached.Version != 0 && cached.Version != mc.Version {
+		// Older probes may have only the previous download. Use its limits
+		// if valid, without treating the revision as accepted.
+		if prev, err := overlay(cfg, cached); err == nil {
+			last = retention(prev)
+		}
+	}
+	if last.PCAPDir == cfg.PCAP.Dir && last.BlockBytes >= pcapstore.MinFrameBlockBytes && last.BlockBytes < 4<<30 {
+		cfg.PCAP.BlockSize = ByteSize(last.BlockBytes)
+		cfg.PCAP.MaxSize = max(cfg.PCAP.MaxSize, ByteSize(last.PCAPBytes), cfg.PCAP.BlockSize*ByteSize(cfg.Capture.Cores))
+	}
+	if last.FilesDir == cfg.Files.Dir && cfg.Files.Enabled && cfg.Files.Store {
+		cfg.Files.MaxSize = max(cfg.Files.MaxSize, ByteSize(last.FilesBytes))
+	}
 	return cfg, 0
+}
+
+func retention(cfg Config) agent.Retention {
+	r := agent.Retention{PCAPDir: cfg.PCAP.Dir, PCAPBytes: int64(cfg.PCAP.MaxSize), BlockBytes: int64(cfg.PCAP.BlockSize)}
+	if cfg.Files.Enabled && cfg.Files.Store {
+		r.FilesDir, r.FilesBytes = cfg.Files.Dir, int64(cfg.Files.MaxSize)
+	}
+	return r
 }
 
 // overlay decodes the managed YAML over base, like the file over defaults.

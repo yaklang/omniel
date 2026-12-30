@@ -28,6 +28,7 @@ type ring struct {
 	next      int
 	scratch   []byte                // frame with its offloaded VLAN tag restored
 	fdMu      sync.Mutex            // close against SetBPF from another goroutine
+	draining  bool                  // protected by fdMu
 	filter    bpfFilter             // in effect, only touched by setFilter
 	kernel    []unix.SockFilter     // attached for filter, only touched by setFilter
 	exact     bool                  // kernel is all of filter, only touched by setFilter
@@ -127,7 +128,30 @@ func (r *ring) setup(c ringConfig) error {
 const blockHdr = unsafe.Offsetof(unix.TpacketBlockDesc{}.Hdr)
 
 func (r *ring) header() *unix.TpacketHdrV1 {
-	return (*unix.TpacketHdrV1)(unsafe.Pointer(&r.mem[r.next*r.blockSize+int(blockHdr)]))
+	return r.headerAt(r.next)
+}
+
+func (r *ring) headerAt(i int) *unix.TpacketHdrV1 {
+	return (*unix.TpacketHdrV1)(unsafe.Pointer(&r.mem[i*r.blockSize+int(blockHdr)]))
+}
+
+// stopInput leaves the user-space judge in place for frames already queued.
+func (r *ring) stopInput() error {
+	r.fdMu.Lock()
+	defer r.fdMu.Unlock()
+	r.draining = true
+	return attachFilter(r.fd, dropAll.prog)
+}
+
+// readyBlocks counts only the contiguous backlog already owned by the reader.
+func (r *ring) readyBlocks() int {
+	for i := 0; i < r.blocks; i++ {
+		h := r.headerAt((r.next + i) % r.blocks)
+		if atomic.LoadUint32(&h.Block_status)&unix.TP_STATUS_USER == 0 {
+			return i
+		}
+	}
+	return r.blocks
 }
 
 // wait blocks until the next block belongs to user space. It reports false

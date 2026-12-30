@@ -462,4 +462,16 @@ func TestFleetFlowProbe(t *testing.T) {
 	if err != nil || len(alerts.Items) != 2 || alerts.Items[0].ID == alerts.Items[1].ID {
 		t.Errorf("expected distinct alert IDs across probes, got %+v, %v", alerts.Items, err)
 	}
+
+	// Both probes logged the same ID, but only the east flow spans three hours.
+	start := time.Unix(1700000000, 0)
+	for probe, duration := range map[string]time.Duration{"east": 3 * time.Hour, "west": time.Minute} {
+		exec(fmt.Sprintf("INSERT INTO %s.conn (ts, community_id, duration_ns) VALUES (fromUnixTimestamp64Nano(%d), 'long', %d)",
+			f.database(probe), start.UnixNano(), duration))
+	}
+	end := start.Add(3 * time.Hour)
+	q := pcapstore.Query{StartNs: end.Add(-10 * time.Minute).UnixNano(), EndNs: end.UnixNano()}
+	if probes, err := f.locate(ctx, "long", q); err != nil || fmt.Sprint(probes) != "[east]" {
+		t.Fatalf("late window: probes %v, %v, want [east]", probes, err)
+	}
 }
