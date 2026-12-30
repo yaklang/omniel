@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,4 +246,124 @@ func TestRetriedInsertStoresRowsOnce(t *testing.T) {
 
 func alertAt(ts time.Time) *schema.Alert {
 	return &schema.Alert{Meta: schema.Meta{TS: ts, SrcIP: netip.IPv6Unspecified(), DstIP: netip.IPv6Unspecified()}}
+}
+
+type delayedProxy struct {
+	addr  string
+	delay atomic.Int64
+
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func startDelayedProxy(t *testing.T, target string) *delayedProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &delayedProxy{addr: ln.Addr().String()}
+	t.Cleanup(func() {
+		ln.Close()
+		p.dropAll()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go p.handle(c, target)
+		}
+	}()
+	return p
+}
+
+func (p *delayedProxy) track(cs ...net.Conn) {
+	p.mu.Lock()
+	p.conns = append(p.conns, cs...)
+	p.mu.Unlock()
+}
+
+func (p *delayedProxy) dropAll() {
+	p.mu.Lock()
+	cs := p.conns
+	p.conns = nil
+	p.mu.Unlock()
+	for _, c := range cs {
+		c.Close()
+	}
+}
+
+func (p *delayedProxy) handle(client net.Conn, target string) {
+	up, err := net.Dial("tcp", target)
+	if err != nil {
+		client.Close()
+		return
+	}
+	p.track(client, up)
+	if d := time.Duration(p.delay.Load()); d > 0 {
+		time.Sleep(d)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	pipe := func(dst, src net.Conn) {
+		defer wg.Done()
+		io.Copy(dst, src)
+		dst.Close()
+	}
+	go pipe(up, client)
+	go pipe(client, up)
+	wg.Wait()
+}
+
+// StartTimeout applies only to startup migration; runtime reconnects keep
+// the driver's default dial timeout.
+func TestRuntimeReconnectNotBoundedByStartTimeout(t *testing.T) {
+	addr := testAddr(t)
+	ctx := context.Background()
+	db := "omniel_test_runtime_reconnect"
+	admin, err := ch.Open(&ch.Options{Addr: []string{addr}})
+	must(t, err)
+	defer admin.Close()
+	must(t, admin.Exec(ctx, "DROP DATABASE IF EXISTS "+db))
+	t.Cleanup(func() { admin.Exec(ctx, "DROP DATABASE IF EXISTS "+db) })
+	// Pre-create the schema so startup migration finishes well within StartTimeout.
+	must(t, migrate(ctx, admin, db, 0, false))
+
+	proxy := startDelayedProxy(t, addr)
+	const startTimeout = 650 * time.Millisecond
+	s, err := New(ctx, Config{
+		Addr:          []string{proxy.addr},
+		Database:      db,
+		StartTimeout:  startTimeout,
+		FlushInterval: 50 * time.Millisecond,
+	})
+	must(t, err)
+
+	// Warm the runtime pool, then drop its idle connection and delay the
+	// reconnect handshake past StartTimeout.
+	must(t, s.WriteAlerts(ctx, "warm", []*detect.Alert{{
+		TsNs:   time.Now().UTC().UnixNano(),
+		Source: detect.SourceRule,
+		Type:   detect.TypeAlert,
+	}}))
+	proxy.dropAll()
+	proxy.delay.Store(int64(900 * time.Millisecond))
+
+	must(t, s.WriteAlert(&detect.Alert{
+		TsNs:   time.Now().UTC().UnixNano(),
+		Source: detect.SourceRule,
+		Type:   detect.TypeAlert,
+	}))
+	must(t, s.Close())
+
+	if st := s.Stats(); st.Rows != 2 || st.FailedRows != 0 {
+		t.Fatalf("stats %+v, want Rows=2 FailedRows=0", st)
+	}
+	var rows uint64
+	must(t, admin.QueryRow(ctx, "SELECT count() FROM "+db+".alerts").Scan(&rows))
+	if rows != 2 {
+		t.Fatalf("alerts rows = %d, want 2", rows)
+	}
 }
