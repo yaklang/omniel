@@ -68,7 +68,8 @@ declared inbound only for public-to-nonpublic TCP with a consistent client
 endpoint and a server answer. A request that a reverse proxy forwards, naming
 the client in `X-Forwarded-For`, is declared lateral under the same conditions
 and carries the site name. When a connection carries requests for several
-sites, the alert gets the site of the last request sent before it. Missing, incomplete or conflicting connection
+sites, the alert gets the site of the last request sent before it, or none if
+only later requests name one and they differ. Missing, incomplete or conflicting connection
 data leaves direction unknown. Direction lookups can use up to half the
 50-second sync budget, and those for forwarded requests up to a further
 fifth. If either budget runs out, the console warns that

@@ -266,6 +266,7 @@ func (c connection) opened(a api.Alert) (bool, string, string) {
 		return y > until || x <= until && x > y
 	})
 	var host, outcome string
+	guess, unclear := false, false // the site comes from later requests, and they disagree
 	for _, l := range c.logs {
 		if !same(l.SrcIP, l.SrcPort, l.Probe) {
 			return false, "", ""
@@ -283,8 +284,14 @@ func (c connection) opened(a api.Alert) (bool, string, string) {
 		case "ssh":
 			answered = answered || (str(fields["client"]) != "" && str(fields["server"]) != "")
 		}
-		if host == "" && siteName.MatchString(printable(name)) {
-			host = printable(name)
+		if !siteName.MatchString(printable(name)) {
+			continue
+		}
+		if guess && printable(name) != host {
+			unclear = true
+		}
+		if host == "" {
+			host, guess = printable(name), l.TimestampNs > until
 			if method := str(fields["method"]); l.Protocol == "http" && status > 0 && letters.MatchString(method) {
 				outcome = fmt.Sprintf("%s answered %d", method, status)
 			}
@@ -292,6 +299,9 @@ func (c connection) opened(a api.Alert) (bool, string, string) {
 	}
 	if !answered {
 		return false, "", ""
+	}
+	if unclear {
+		return true, "", ""
 	}
 	return true, host, outcome
 }
