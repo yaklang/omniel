@@ -233,7 +233,8 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	return c
 }
 
-func (c connection) inbound(a api.Alert) (bool, string, string) {
+// opened reports whether the source of the alert opened an answered connection, the site it asked for and the reply.
+func (c connection) opened(a api.Alert) (bool, string, string) {
 	answered := false
 	same := func(addr string, port uint16, probe string) bool {
 		return ip(addr) == ip(a.SrcIP) && port == a.SrcPort && probe == a.Probe
@@ -276,6 +277,15 @@ func (c connection) inbound(a api.Alert) (bool, string, string) {
 	return true, host, outcome
 }
 
+// forwarded is the client an internal proxy names for a request to an internal server, or the zero address.
+func forwarded(a api.Alert) netip.Addr {
+	src, dst, client := ip(a.SrcIP), ip(a.DstIP), ip(a.XFF)
+	if !src.IsValid() || !dst.IsValid() || public(src) || public(dst) || client == src {
+		return netip.Addr{}
+	}
+	return client
+}
+
 func (r *round) finding(ctx context.Context, a api.Alert, uid string, n int, raised bool) object {
 	rule := ruleID(a)
 	title := printable(a.Signature)
@@ -296,17 +306,27 @@ func (r *round) finding(ctx context.Context, a api.Alert, uid string, n int, rai
 	}
 	outcome := ""
 	if src.IsValid() && dst.IsValid() && !public(dst) {
-		if x := ip(a.XFF); !public(src) && x.IsValid() && x != src {
-			evidence["http_request"] = object{"x_forwarded_for": []string{x.String()}}
+		request := object{}
+		client := forwarded(a)
+		proxied := client.IsValid()
+		if proxied {
+			request["x_forwarded_for"] = []string{client.String()}
 		}
-		if raised && a.Type == "alert" && a.Transport == "tcp" && public(src) {
-			if ok, host, result := r.connection(ctx, a).inbound(a); ok {
+		if raised && a.Type == "alert" && a.Transport == "tcp" && (public(src) || proxied) {
+			if ok, host, result := r.connection(ctx, a).opened(a); ok {
+				// Lateral still says who opened the connection: the proxy, for the client it names.
 				conn["direction_id"] = 1
+				if proxied {
+					conn["direction_id"] = 3
+				}
 				outcome = result
 				if host != "" {
-					evidence["http_request"] = object{"url": object{"hostname": host}}
+					request["url"] = object{"hostname": host}
 				}
 			}
+		}
+		if len(request) > 0 {
+			evidence["http_request"] = request
 		}
 	}
 	event := object{

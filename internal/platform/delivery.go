@@ -72,6 +72,7 @@ type disposition struct {
 type recent struct {
 	Time     time.Time   `json:"time"`
 	Source   string      `json:"source"`
+	Via      string      `json:"via,omitempty"` // The proxy that named Source as its client.
 	Title    string      `json:"title"`
 	Severity string      `json:"severity"`
 	Raised   bool        `json:"raised"`
@@ -409,6 +410,9 @@ func (s *Service) forward(ctx context.Context, r *round, items []api.Alert) erro
 			continue
 		}
 		v := queued{UID: uid, Row: recent{Time: time.Unix(0, a.TimestampNs).UTC(), Title: printable(a.Signature), Severity: a.Severity, Source: a.SrcIP, Raised: raised}}
+		if client := forwarded(a); client.IsValid() {
+			v.Row.Source, v.Row.Via = client.String(), a.SrcIP
+		}
 		if !raised {
 			v.Conversation = conversation(a)
 			last, ok := sent[v.Conversation]

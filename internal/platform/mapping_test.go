@@ -116,6 +116,34 @@ func TestDirectionAndPrivacy(t *testing.T) {
 	}
 }
 
+func TestForwardedRequest(t *testing.T) {
+	a := api.Alert{Source: "rule", Type: "alert", Signature: "rule", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 34444, Transport: "tcp", CommunityID: "cid", XFF: "8.8.8.8"}
+	log := api.ProtocolLog{SrcIP: a.SrcIP, SrcPort: a.SrcPort, Protocol: "http", Fields: object{"status_code": 200, "host": "example.org"}}
+	reply := a
+	reply.SrcIP, reply.DstIP, reply.SrcPort = a.DstIP, a.SrcIP, 80
+	direct := a
+	direct.XFF = ""
+	for name, tc := range map[string]struct {
+		alert     api.Alert
+		logs      []api.ProtocolLog
+		direction int
+		request   object
+	}{
+		"proxy opened it": {a, []api.ProtocolLog{log}, 3, object{"x_forwarded_for": []any{"8.8.8.8"}, "url": map[string]any{"hostname": "example.org"}}},
+		"not answered":    {a, nil, 0, object{"x_forwarded_for": []any{"8.8.8.8"}}},
+		"reply":           {reply, []api.ProtocolLog{log}, 0, object{"x_forwarded_for": []any{"8.8.8.8"}}},
+		"no client named": {direct, []api.ProtocolLog{log}, 0, nil},
+	} {
+		r := round{store: &memoryStore{logs: tc.logs}, cache: map[lookupKey]connection{}}
+		evidence := r.finding(context.Background(), tc.alert, identity(tc.alert), 4, true)["evidences"].([]object)[0]
+		if evidence["connection_info"].(object)["direction_id"] != tc.direction {
+			t.Errorf("%s: direction %v", name, evidence["connection_info"])
+		}
+		request, _ := evidence["http_request"].(object)
+		equalJSON(t, request, tc.request)
+	}
+}
+
 func TestIndicatorPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		feed, origin string

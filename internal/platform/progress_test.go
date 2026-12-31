@@ -163,16 +163,16 @@ func TestDirectionTimeBudget(t *testing.T) {
 	r := round{store: m, cache: map[lookupKey]connection{}}
 	for i := 0; i < 250; i++ {
 		a.CommunityID = fmt.Sprint(i)
-		if ok, _, _ := r.connection(context.Background(), a).inbound(a); !ok || r.limited {
+		if ok, _, _ := r.connection(context.Background(), a).opened(a); !ok || r.limited {
 			t.Fatalf("query %d was skipped", i)
 		}
 	}
 	r.directionTime = roundTimeout / 2
-	if ok, _, _ := r.connection(context.Background(), a).inbound(a); !ok {
+	if ok, _, _ := r.connection(context.Background(), a).opened(a); !ok {
 		t.Fatal("cached evidence unavailable")
 	}
 	a.CommunityID = "over budget"
-	if ok, _, _ := r.connection(context.Background(), a).inbound(a); ok || !r.limited {
+	if ok, _, _ := r.connection(context.Background(), a).opened(a); ok || !r.limited {
 		t.Fatal("direction budget ignored")
 	}
 	st := status{Enabled: true, Alerts: true, limited: r.limited}
