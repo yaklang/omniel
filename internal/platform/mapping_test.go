@@ -144,6 +144,21 @@ func TestForwardedRequest(t *testing.T) {
 	}
 }
 
+func TestSiteOfReusedConnection(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	a := api.Alert{SrcIP: "10.0.0.1", SrcPort: 34444}
+	request := func(at int64, host string) api.ProtocolLog {
+		return api.ProtocolLog{SrcIP: a.SrcIP, SrcPort: a.SrcPort, Protocol: "http", TimestampNs: at, Fields: object{"status_code": 200, "host": host}}
+	}
+	for at, want := range map[int64]string{900 * ms: "a.example", 1000 * ms: "a.example", 1900 * ms: "a.example", 1995 * ms: "b.example", 2500 * ms: "b.example", 9000 * ms: "c.example"} {
+		c := connection{logs: []api.ProtocolLog{request(3000*ms, "c.example"), request(1000*ms, "a.example"), request(2000*ms, "b.example")}}
+		a.TimestampNs = at
+		if _, host, _ := c.opened(a); host != want {
+			t.Errorf("alert at %d ms: got %s, want %s", at/ms, host, want)
+		}
+	}
+}
+
 func TestIndicatorPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		feed, origin string

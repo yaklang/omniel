@@ -173,9 +173,13 @@ type round struct {
 	cache         map[lookupKey]connection
 	warning       string
 	directionTime time.Duration
+	forwardedTime time.Duration
 	limited       bool
 	incomplete    bool
 }
+
+// forwardedShare bounds lookups for forwarded requests on their own, so they never use the time of public ones.
+const forwardedShare = roundTimeout / 5
 
 func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	const around = int64(10 * time.Minute)
@@ -186,7 +190,11 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	if key.community == "" {
 		return connection{}
 	}
-	remaining := roundTimeout/2 - r.directionTime
+	spent, share := &r.directionTime, roundTimeout/2
+	if forwarded(a).IsValid() {
+		spent, share = &r.forwardedTime, forwardedShare
+	}
+	remaining := share - *spent
 	if remaining <= 0 {
 		r.limited = true
 		return connection{}
@@ -194,8 +202,8 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, min(remaining, 5*time.Second))
 	defer func() {
-		r.directionTime += time.Since(began)
-		if ctx.Err() == context.DeadlineExceeded && r.directionTime >= roundTimeout/2 {
+		*spent += time.Since(began)
+		if ctx.Err() == context.DeadlineExceeded && *spent >= share {
 			r.limited = true
 		}
 		cancel()
@@ -233,6 +241,9 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	return c
 }
 
+// clockSkew is how far the engine may date an alert before the end of its request.
+const clockSkew = 10 * time.Millisecond
+
 // opened reports whether the source of the alert opened an answered connection, the site it asked for and the reply.
 func (c connection) opened(a api.Alert) (bool, string, string) {
 	answered := false
@@ -245,7 +256,15 @@ func (c connection) opened(a api.Alert) (bool, string, string) {
 		}
 		answered = answered || f.TCPFlagsS2C&0x1a == 0x1a
 	}
-	sort.SliceStable(c.logs, func(i, j int) bool { return c.logs[i].TimestampNs > c.logs[j].TimestampNs })
+	// A connection may carry requests for several sites. The alert is about the last one sent before it.
+	until := a.TimestampNs + int64(clockSkew)
+	sort.SliceStable(c.logs, func(i, j int) bool {
+		x, y := c.logs[i].TimestampNs, c.logs[j].TimestampNs
+		if x > until && y > until {
+			return x < y
+		}
+		return y > until || x <= until && x > y
+	})
 	var host, outcome string
 	for _, l := range c.logs {
 		if !same(l.SrcIP, l.SrcPort, l.Probe) {
