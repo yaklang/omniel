@@ -173,9 +173,13 @@ type round struct {
 	cache         map[lookupKey]connection
 	warning       string
 	directionTime time.Duration
+	forwardedTime time.Duration
 	limited       bool
 	incomplete    bool
 }
+
+// forwardedShare bounds lookups for forwarded requests on their own, so they never use the time of public ones.
+const forwardedShare = roundTimeout / 5
 
 func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	const around = int64(10 * time.Minute)
@@ -186,7 +190,11 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	if key.community == "" {
 		return connection{}
 	}
-	remaining := roundTimeout/2 - r.directionTime
+	spent, share := &r.directionTime, roundTimeout/2
+	if forwarded(a).IsValid() {
+		spent, share = &r.forwardedTime, forwardedShare
+	}
+	remaining := share - *spent
 	if remaining <= 0 {
 		r.limited = true
 		return connection{}
@@ -194,8 +202,8 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, min(remaining, 5*time.Second))
 	defer func() {
-		r.directionTime += time.Since(began)
-		if ctx.Err() == context.DeadlineExceeded && r.directionTime >= roundTimeout/2 {
+		*spent += time.Since(began)
+		if ctx.Err() == context.DeadlineExceeded && *spent >= share {
 			r.limited = true
 		}
 		cancel()
@@ -233,7 +241,11 @@ func (r *round) connection(ctx context.Context, a api.Alert) connection {
 	return c
 }
 
-func (c connection) inbound(a api.Alert) (bool, string, string) {
+// clockSkew is how far the engine may date an alert before the end of its request.
+const clockSkew = 10 * time.Millisecond
+
+// opened reports whether the source of the alert opened an answered connection, the site it asked for and the reply.
+func (c connection) opened(a api.Alert) (bool, string, string) {
 	answered := false
 	same := func(addr string, port uint16, probe string) bool {
 		return ip(addr) == ip(a.SrcIP) && port == a.SrcPort && probe == a.Probe
@@ -244,8 +256,17 @@ func (c connection) inbound(a api.Alert) (bool, string, string) {
 		}
 		answered = answered || f.TCPFlagsS2C&0x1a == 0x1a
 	}
-	sort.SliceStable(c.logs, func(i, j int) bool { return c.logs[i].TimestampNs > c.logs[j].TimestampNs })
+	// A connection may carry requests for several sites. The alert is about the last one sent before it.
+	until := a.TimestampNs + int64(clockSkew)
+	sort.SliceStable(c.logs, func(i, j int) bool {
+		x, y := c.logs[i].TimestampNs, c.logs[j].TimestampNs
+		if x > until && y > until {
+			return x < y
+		}
+		return y > until || x <= until && x > y
+	})
 	var host, outcome string
+	guess, unclear := false, false // the site comes from later requests, and they disagree
 	for _, l := range c.logs {
 		if !same(l.SrcIP, l.SrcPort, l.Probe) {
 			return false, "", ""
@@ -263,8 +284,14 @@ func (c connection) inbound(a api.Alert) (bool, string, string) {
 		case "ssh":
 			answered = answered || (str(fields["client"]) != "" && str(fields["server"]) != "")
 		}
-		if host == "" && siteName.MatchString(printable(name)) {
-			host = printable(name)
+		if !siteName.MatchString(printable(name)) {
+			continue
+		}
+		if guess && printable(name) != host {
+			unclear = true
+		}
+		if host == "" {
+			host, guess = printable(name), l.TimestampNs > until
 			if method := str(fields["method"]); l.Protocol == "http" && status > 0 && letters.MatchString(method) {
 				outcome = fmt.Sprintf("%s answered %d", method, status)
 			}
@@ -273,7 +300,19 @@ func (c connection) inbound(a api.Alert) (bool, string, string) {
 	if !answered {
 		return false, "", ""
 	}
+	if unclear {
+		return true, "", ""
+	}
 	return true, host, outcome
+}
+
+// forwarded is the client an internal proxy names for a request to an internal server, or the zero address.
+func forwarded(a api.Alert) netip.Addr {
+	src, dst, client := ip(a.SrcIP), ip(a.DstIP), ip(a.XFF)
+	if !src.IsValid() || !dst.IsValid() || public(src) || public(dst) || client == src {
+		return netip.Addr{}
+	}
+	return client
 }
 
 func (r *round) finding(ctx context.Context, a api.Alert, uid string, n int, raised bool) object {
@@ -296,17 +335,27 @@ func (r *round) finding(ctx context.Context, a api.Alert, uid string, n int, rai
 	}
 	outcome := ""
 	if src.IsValid() && dst.IsValid() && !public(dst) {
-		if x := ip(a.XFF); !public(src) && x.IsValid() && x != src {
-			evidence["http_request"] = object{"x_forwarded_for": []string{x.String()}}
+		request := object{}
+		client := forwarded(a)
+		proxied := client.IsValid()
+		if proxied {
+			request["x_forwarded_for"] = []string{client.String()}
 		}
-		if raised && a.Type == "alert" && a.Transport == "tcp" && public(src) {
-			if ok, host, result := r.connection(ctx, a).inbound(a); ok {
+		if raised && a.Type == "alert" && a.Transport == "tcp" && (public(src) || proxied) {
+			if ok, host, result := r.connection(ctx, a).opened(a); ok {
+				// Lateral still says who opened the connection: the proxy, for the client it names.
 				conn["direction_id"] = 1
+				if proxied {
+					conn["direction_id"] = 3
+				}
 				outcome = result
 				if host != "" {
-					evidence["http_request"] = object{"url": object{"hostname": host}}
+					request["url"] = object{"hostname": host}
 				}
 			}
+		}
+		if len(request) > 0 {
+			evidence["http_request"] = request
 		}
 	}
 	event := object{

@@ -116,6 +116,53 @@ func TestDirectionAndPrivacy(t *testing.T) {
 	}
 }
 
+func TestForwardedRequest(t *testing.T) {
+	a := api.Alert{Source: "rule", Type: "alert", Signature: "rule", SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 34444, Transport: "tcp", CommunityID: "cid", XFF: "8.8.8.8"}
+	log := api.ProtocolLog{SrcIP: a.SrcIP, SrcPort: a.SrcPort, Protocol: "http", Fields: object{"status_code": 200, "host": "example.org"}}
+	reply := a
+	reply.SrcIP, reply.DstIP, reply.SrcPort = a.DstIP, a.SrcIP, 80
+	direct := a
+	direct.XFF = ""
+	for name, tc := range map[string]struct {
+		alert     api.Alert
+		logs      []api.ProtocolLog
+		direction int
+		request   object
+	}{
+		"proxy opened it": {a, []api.ProtocolLog{log}, 3, object{"x_forwarded_for": []any{"8.8.8.8"}, "url": map[string]any{"hostname": "example.org"}}},
+		"not answered":    {a, nil, 0, object{"x_forwarded_for": []any{"8.8.8.8"}}},
+		"reply":           {reply, []api.ProtocolLog{log}, 0, object{"x_forwarded_for": []any{"8.8.8.8"}}},
+		"no client named": {direct, []api.ProtocolLog{log}, 0, nil},
+	} {
+		r := round{store: &memoryStore{logs: tc.logs}, cache: map[lookupKey]connection{}}
+		evidence := r.finding(context.Background(), tc.alert, identity(tc.alert), 4, true)["evidences"].([]object)[0]
+		if evidence["connection_info"].(object)["direction_id"] != tc.direction {
+			t.Errorf("%s: direction %v", name, evidence["connection_info"])
+		}
+		request, _ := evidence["http_request"].(object)
+		equalJSON(t, request, tc.request)
+	}
+}
+
+func TestSiteOfReusedConnection(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	a := api.Alert{SrcIP: "10.0.0.1", SrcPort: 34444}
+	request := func(at int64, host string) api.ProtocolLog {
+		return api.ProtocolLog{SrcIP: a.SrcIP, SrcPort: a.SrcPort, Protocol: "http", TimestampNs: at, Fields: object{"status_code": 200, "host": host}}
+	}
+	for at, want := range map[int64]string{900 * ms: "", 1000 * ms: "a.example", 1900 * ms: "a.example", 1995 * ms: "b.example", 2500 * ms: "b.example", 9000 * ms: "c.example"} {
+		c := connection{logs: []api.ProtocolLog{request(3000*ms, "c.example"), request(1000*ms, "a.example"), request(2000*ms, "b.example")}}
+		a.TimestampNs = at
+		if _, host, _ := c.opened(a); host != want {
+			t.Errorf("alert at %d ms: got %s, want %s", at/ms, host, want)
+		}
+	}
+	a.TimestampNs = 0
+	if _, host, _ := (connection{logs: []api.ProtocolLog{request(ms*100, "a.example"), request(ms*200, "a.example")}}).opened(a); host != "a.example" {
+		t.Errorf("only site of the connection: got %q", host)
+	}
+}
+
 func TestIndicatorPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		feed, origin string

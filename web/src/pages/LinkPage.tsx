@@ -18,7 +18,7 @@ const utc = (v?: string) => v && !v.startsWith('0001') && Number.isFinite(Date.p
 
 type Activity = { last: string; count: number };
 type Row = {
-  time: string; source: string; title: string; severity: string; raised: boolean;
+  time: string; source: string; via?: string; title: string; severity: string; raised: boolean;
   result: {
     id: string; status: string; alerted: boolean;
     incident?: { verdict: string; url: string };
@@ -217,7 +217,7 @@ export function LinkPage() {
           return <tr key={row.result.id}>
             <td className="mono">{utc(row.time)}</td>
             <td><span className={'badge badge-' + row.severity}>{label({ high: '高危', medium: '中危', low: '低危' }, row.severity)}</span></td>
-            <td>{row.title}</td><td className="mono">{row.source}</td>
+            <td>{row.title}</td><td className="mono">{row.source}{row.via && <small> 经 {row.via}</small>}</td>
             <td>{row.raised ? '已送达' : '仅证据'}</td><td>{outcome(row.result)}</td>
             <td>{block.point.label || '—'}</td><td className="mono">{utc(block.expiresAt)}</td>
             <td>{link && <a className="btn-ghost-xs" href={link} target="_blank" rel="noreferrer">在平台查看<IconExternal /></a>}</td>

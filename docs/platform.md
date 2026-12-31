@@ -65,9 +65,14 @@ High, medium and low map to 4, 3 and 2. The default threshold is 3. Lower
 severities and anomalies are evidence. Repeated evidence for one rule,
 host pair, transport and service port is sent once per day. Direction is
 declared inbound only for public-to-nonpublic TCP with a consistent client
-endpoint and a server answer. Missing, incomplete or conflicting connection
+endpoint and a server answer. A request that a reverse proxy forwards, naming
+the client in `X-Forwarded-For`, is declared lateral under the same conditions
+and carries the site name. When a connection carries requests for several
+sites, the alert gets the site of the last request sent before it, or none if
+only later requests name one and they differ. Missing, incomplete or conflicting connection
 data leaves direction unknown. Direction lookups can use up to half the
-50-second sync budget. If this budget runs out, the console warns that
+50-second sync budget, and those for forwarded requests up to a further
+fifth. If either budget runs out, the console warns that
 some directions are unknown. The worker queries dispositions for up to
 200 recent records no more than once per minute. Times are UTC.
 

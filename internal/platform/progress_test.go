@@ -163,17 +163,28 @@ func TestDirectionTimeBudget(t *testing.T) {
 	r := round{store: m, cache: map[lookupKey]connection{}}
 	for i := 0; i < 250; i++ {
 		a.CommunityID = fmt.Sprint(i)
-		if ok, _, _ := r.connection(context.Background(), a).inbound(a); !ok || r.limited {
+		if ok, _, _ := r.connection(context.Background(), a).opened(a); !ok || r.limited {
 			t.Fatalf("query %d was skipped", i)
 		}
 	}
 	r.directionTime = roundTimeout / 2
-	if ok, _, _ := r.connection(context.Background(), a).inbound(a); !ok {
+	if ok, _, _ := r.connection(context.Background(), a).opened(a); !ok {
 		t.Fatal("cached evidence unavailable")
 	}
 	a.CommunityID = "over budget"
-	if ok, _, _ := r.connection(context.Background(), a).inbound(a); ok || !r.limited {
+	if ok, _, _ := r.connection(context.Background(), a).opened(a); ok || !r.limited {
 		t.Fatal("direction budget ignored")
+	}
+	// Forwarded requests have a budget of their own: neither kind uses up the other's.
+	proxied := api.Alert{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: 443, XFF: "8.8.8.8", CommunityID: "proxied"}
+	m.flows[0].SrcIP = proxied.SrcIP
+	if ok, _, _ := r.connection(context.Background(), proxied).opened(proxied); !ok || r.forwardedTime == 0 {
+		t.Fatal("forwarded request used the direct budget")
+	}
+	r.directionTime, r.forwardedTime, r.limited = 0, forwardedShare, false
+	proxied.CommunityID = "over budget too"
+	if ok, _, _ := r.connection(context.Background(), proxied).opened(proxied); ok || !r.limited || r.directionTime != 0 {
+		t.Fatal("forwarded budget ignored")
 	}
 	st := status{Enabled: true, Alerts: true, limited: r.limited}
 	if !strings.Contains(st.warnings(time.Now(), false), "方向未知") {
