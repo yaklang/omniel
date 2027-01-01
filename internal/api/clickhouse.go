@@ -253,7 +253,7 @@ func (s *ClickHouseStore) QueryRequests(ctx context.Context, f RequestFilter) (R
 	from := "src_ip = {client:IPv6}"
 	if len(f.Proxies) > 0 {
 		client, _ := netip.ParseAddr(f.Client)
-		w.add("true", "forwarded_for", client.Unmap().String())
+		w.add("true", "forwarded_for", client.Unmap().WithZone("").String())
 		var proxies []string
 		for i, p := range f.Proxies {
 			name := "proxy" + strconv.Itoa(i)
@@ -262,7 +262,7 @@ func (s *ClickHouseStore) QueryRequests(ctx context.Context, f RequestFilter) (R
 			}
 			proxies = append(proxies, "{"+name+":IPv6}")
 		}
-		from += " OR forwarded_for = {forwarded_for:String} AND src_ip IN (" + strings.Join(proxies, ", ") + ")"
+		from += " OR (forwarded_for = {forwarded_for:String} AND src_ip IN (" + strings.Join(proxies, ", ") + "))"
 	}
 	w.conds = append(w.conds, "("+from+")")
 	cond, params, err := w.build()

@@ -79,13 +79,17 @@ func httpMessage(c *msg, message any) {
 func forwardedFor(h []string) string {
 	last := ""
 	for _, l := range h {
-		if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "X-Forwarded-For") {
+		// Exact name: a proxy passes "X-Forwarded-For :" on as some other header.
+		if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(k, "X-Forwarded-For") {
 			last = v
 		}
 	}
 	last = strings.TrimSpace(last[strings.LastIndexByte(last, ',')+1:])
-	a, err := netip.ParseAddr(strings.Trim(last, "[]"))
+	a, err := netip.ParseAddr(last)
 	if err != nil {
+		if strings.HasSuffix(last, "]") {
+			last += ":0"
+		}
 		p, err := netip.ParseAddrPort(last)
 		if err != nil {
 			return ""

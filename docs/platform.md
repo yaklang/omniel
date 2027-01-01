@@ -105,7 +105,7 @@ one of these proxies sent with the address last in `X-Forwarded-For`, each
 with the number of requests, distinct paths and sites, and responses by
 status class. A part without requests is absent. Plaintext requests to a
 proxy can appear in both. Encrypted requests are only seen behind the proxy
-that decrypts them. The other filters are refused in this view, and `via` in
+that decrypts them. HTTP/2 requests are not counted. The other filters are refused in this view, and `via` in
 the others.
 
 ## Storage and upgrades

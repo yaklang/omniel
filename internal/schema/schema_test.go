@@ -92,7 +92,7 @@ func TestForwardedFor(t *testing.T) {
 			{"X-Forwarded-For: 198.51.100.1", "X-Forwarded-For: 203.0.113.7"}, {"X-Forwarded-For: ::ffff:203.0.113.7"},
 		},
 		"2001:db8::7": {{"X-Forwarded-For: 2001:DB8::7"}, {"X-Forwarded-For: [2001:db8::7]:4711"}, {"X-Forwarded-For: [2001:db8::7]"}},
-		"":            {nil, {"Host: example.test"}, {"X-Forwarded-For: "}, {"X-Forwarded-For: 203.0.113.7, unknown"}, {"X-Forwarded-For: 203.0.113.7,"}},
+		"":            {nil, {"Host: example.test"}, {"X-Forwarded-For: "}, {"X-Forwarded-For: 203.0.113.7, unknown"}, {"X-Forwarded-For: 203.0.113.7,"}, {"X-Forwarded-For : 203.0.113.7"}, {"X-Forwarded-For: [203.0.113.7]"}, {"X-Forwarded-For: [[2001:db8::7]"}},
 	} {
 		for _, h := range headers {
 			if got := forwardedFor(h); got != want {
