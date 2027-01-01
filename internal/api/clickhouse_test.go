@@ -143,6 +143,74 @@ func TestClickHouseStoreRealTables(t *testing.T) {
 	}
 }
 
+// Requests a proxy forwarded count for the client it names, and only if the
+// proxy is one of those asked for.
+func TestClickHouseRequestTotals(t *testing.T) {
+	native, endpoint := os.Getenv("OMNIEL_CLICKHOUSE"), os.Getenv("OMNIEL_CLICKHOUSE_HTTP")
+	if native == "" || endpoint == "" {
+		t.Skip("OMNIEL_CLICKHOUSE or OMNIEL_CLICKHOUSE_HTTP not set")
+	}
+	ctx := context.Background()
+	db := "omniel_test_requests"
+	sink, err := clickhouse.New(ctx, clickhouse.Config{Addr: []string{native}, Database: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if conn, err := ch.Open(&ch.Options{Addr: []string{native}}); err == nil {
+			conn.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
+			conn.Close()
+		}
+	})
+	now := time.Now().UTC().Truncate(time.Second)
+	id := uint64(0)
+	request := func(src, host, uri, status, client string, ago time.Duration) {
+		id++
+		headers := []any{"Host: " + host}
+		if client != "" {
+			headers = append(headers, "X-Forwarded-For: 198.51.100.99, "+client)
+		}
+		message := func(half string, m map[string]any) map[string]any {
+			return map[string]any{"Message": map[string]any{half: m}}
+		}
+		must(t, sink.WriteEvent(0, &shark.Event{Protocol: "http", Status: "decoded", Transport: "tcp", Source: src + ":40000", Destination: "192.0.2.80:80", Timestamp: now.Add(-ago), TransactionID: id,
+			Fields: message("HTTP Request", map[string]any{"FirstLine": map[string]any{"Method": "GET", "Path": uri, "Version": "HTTP/1.1"}, "Headers": headers})}))
+		must(t, sink.WriteEvent(0, &shark.Event{Protocol: "http", Status: "decoded", Transport: "tcp", Source: "192.0.2.80:80", Destination: src + ":40000", Timestamp: now.Add(-ago), TransactionID: id, ResponseTo: id, Direction: 1,
+			Fields: message("HTTP Response", map[string]any{"FirstLine": map[string]any{"Status": status, "Version": "HTTP/1.1"}})}))
+	}
+	request("192.0.2.1", "a.example", "/one?x=1", "404", "203.0.113.7", 3*time.Minute)
+	request("192.0.2.1", "A.example", "/one?x=2", "403", "203.0.113.7", 2*time.Minute)
+	request("192.0.2.1", "b.example", "/two", "200", "203.0.113.7", time.Minute)
+	request("192.0.2.1", "b.example", "/other-client", "200", "203.0.113.8", time.Minute)
+	request("192.0.2.1", "b.example", "/too-old", "200", "203.0.113.7", 2*time.Hour)
+	request("192.0.2.66", "b.example", "/not-the-proxy", "500", "203.0.113.7", time.Minute)
+	request("203.0.113.7", "a.example", "/one", "308", "", time.Minute)
+	must(t, sink.Close())
+
+	store, err := NewClickHouseStore(ClickHouseConfig{Endpoint: endpoint, Schema: ClickHouseSchema{Database: db}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := RequestFilter{StartNs: now.Add(-time.Hour).UnixNano(), EndNs: now.UnixNano(), Client: "203.0.113.7"}
+	minute := now.Add(-time.Minute).UnixNano()
+	direct := RequestCount{Requests: 1, Paths: 1, Sites: 1, Status3: 1, FirstNs: minute, LastNs: minute}
+	if got, err := store.QueryRequests(ctx, f); err != nil || got != (RequestTotals{Direct: direct}) {
+		t.Fatalf("direct %+v %v", got, err)
+	}
+	f.Proxies = []string{"192.0.2.1", "192.0.2.2"}
+	want := RequestTotals{Direct: direct, Forwarded: RequestCount{Requests: 3, Paths: 2, Sites: 2, Status2: 1, Status4: 2, FirstNs: now.Add(-3 * time.Minute).UnixNano(), LastNs: minute}}
+	if got, err := store.QueryRequests(ctx, f); err != nil || got != want {
+		t.Fatalf("got %+v %v, want %+v", got, err, want)
+	}
+	if got, err := store.QueryRequests(ctx, RequestFilter{StartNs: f.StartNs, EndNs: f.EndNs, Client: "2001:db8::1", Proxies: f.Proxies}); err != nil || got != (RequestTotals{}) {
+		t.Fatalf("nobody: %+v %v", got, err)
+	}
+	fleet, _ := NewClickHouseStore(ClickHouseConfig{Endpoint: endpoint, Schema: ClickHouseSchema{Database: db, ProbePrefix: "x"}})
+	if _, err := fleet.QueryRequests(ctx, f); err == nil {
+		t.Fatal("fleet totals would count requests twice")
+	}
+}
+
 // The severity filter selects the alerts the breakdown counts under that
 // name. Set OMNIEL_CLICKHOUSE and OMNIEL_CLICKHOUSE_HTTP to run.
 func TestAlertSeverityFilterMatchesCounts(t *testing.T) {

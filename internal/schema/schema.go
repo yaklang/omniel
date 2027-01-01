@@ -105,6 +105,7 @@ type HTTP struct {
 	Server          string `ch:"server" type:"LowCardinality(String)"`
 	Location        string `ch:"location"`
 	LatencyNs       int64  `ch:"latency_ns"`
+	ForwardedFor    string `ch:"forwarded_for"` // last X-Forwarded-For address, "" when absent or not an address
 }
 
 // DNS is one query and its response; either half may be missing.

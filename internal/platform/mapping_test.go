@@ -18,6 +18,13 @@ type memoryStore struct {
 	alerts []api.Alert
 	flows  []api.Flow
 	logs   []api.ProtocolLog
+	totals api.RequestTotals
+	asked  api.RequestFilter
+}
+
+func (m *memoryStore) QueryRequests(_ context.Context, f api.RequestFilter) (api.RequestTotals, error) {
+	m.asked = f
+	return m.totals, nil
 }
 
 func (m *memoryStore) QueryAlerts(_ context.Context, f api.AlertFilter) (api.AlertPageResult, error) {
@@ -211,6 +218,42 @@ func TestTrafficContract(t *testing.T) {
 	call("FAKE-other", input, 401)
 	if len(answer("records", []object{{"v": strings.Repeat("x", 1<<20)}}, false)) >= 1<<20 {
 		t.Fatal("answer too large")
+	}
+}
+
+func TestTrafficActivity(t *testing.T) {
+	store := &memoryStore{totals: api.RequestTotals{Forwarded: api.RequestCount{Requests: 9, Paths: 7, Sites: 2, Status2: 1, Status3: 1, Status4: 6, Status5: 1, FirstNs: 1e9, LastNs: 2e9}}}
+	s := New(t.TempDir(), "test", true, store, nil, nil)
+	token := "FAKE-read-only"
+	s.lookup.Store(&token)
+	call := func(extra string) (int, string) {
+		req := httptest.NewRequest("POST", "https://sensor.example/v1/query", strings.NewReader(`{"version":1,"address":"203.0.113.7","from":"2026-01-01T00:00:00Z","to":"2026-01-01T01:00:00Z",`+extra+`}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.traffic(w, req)
+		return w.Code, w.Body.String()
+	}
+	code, body := call(`"view":"activity","via":["::ffff:192.0.2.1"]`)
+	want := `{"activity":{"forwarded":{"first":"1970-01-01T00:00:01Z","last":"1970-01-01T00:00:02Z","paths":7,"requests":9,"sites":2,"status2xx":1,"status3xx":1,"status4xx":6,"status5xx":1}},"truncated":false,"version":1}`
+	if code != 200 || body != want {
+		t.Fatalf("got %d %s", code, body)
+	}
+	if store.asked.Client != "203.0.113.7" || !reflect.DeepEqual(store.asked.Proxies, []string{"192.0.2.1"}) || store.asked.EndNs-store.asked.StartNs != int64(time.Hour) {
+		t.Fatalf("asked %+v", store.asked)
+	}
+	if code, _ := call(`"view":"activity"`); code != 200 || store.asked.Proxies != nil {
+		t.Fatalf("direct only: %d %+v", code, store.asked)
+	}
+	for _, bad := range []string{
+		`"view":"activity","via":["proxy.example"]`, `"view":"activity","via":[null]`, `"view":"activity","via":"192.0.2.1"`,
+		`"view":"activity","via":["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4","192.0.2.5","192.0.2.6","192.0.2.7","192.0.2.8","192.0.2.9"]`,
+		// A filter this view does not apply must not be ignored, nor via by the others.
+		`"view":"activity","peer":"192.0.2.1"`, `"view":"activity","protocol":"http"`, `"view":"activity","communityId":"1:x"`, `"view":"activity","limit":5`,
+		`"view":"sessions","via":["192.0.2.1"]`, `"view":"records","via":[]`,
+	} {
+		if code, _ := call(bad); code != 400 {
+			t.Errorf("%s: %d", bad, code)
+		}
 	}
 }
 

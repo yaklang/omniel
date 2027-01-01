@@ -23,6 +23,7 @@ type Store interface {
 	QueryFlows(ctx context.Context, f FlowFilter) (PageResult[Flow], error)
 	GetFlow(ctx context.Context, communityID string) (*FlowDetail, error)
 	QueryProtocols(ctx context.Context, f ProtocolFilter) (PageResult[ProtocolLog], error)
+	QueryRequests(ctx context.Context, f RequestFilter) (RequestTotals, error)
 	QueryAlerts(ctx context.Context, f AlertFilter) (AlertPageResult, error)
 	QueryOverview(ctx context.Context, window time.Duration) (Overview, error)
 	Health(ctx context.Context) error

@@ -204,6 +204,30 @@ type ProtocolFilter struct {
 	PageSize    int
 }
 
+// RequestFilter selects the HTTP requests one client made, either directly or
+// through one of Proxies, whose X-Forwarded-For names it.
+type RequestFilter struct {
+	StartNs int64
+	EndNs   int64
+	Client  string
+	Proxies []string
+}
+
+// RequestTotals keeps the two ways apart: a plaintext request to a proxy
+// appears once on each side of it.
+type RequestTotals struct {
+	Direct    RequestCount
+	Forwarded RequestCount
+}
+
+// RequestCount counts requests, distinct paths without query strings,
+// distinct hosts and responses by status class.
+type RequestCount struct {
+	Requests, Paths, Sites             int64
+	Status2, Status3, Status4, Status5 int64
+	FirstNs, LastNs                    int64
+}
+
 // AlertFilter defines query parameters for alert listing.
 type AlertFilter struct {
 	probeDB     string  // restrict fleet flow details to one probe

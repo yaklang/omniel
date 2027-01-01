@@ -59,7 +59,7 @@ func TestHTTPPairsRequestAndResponse(t *testing.T) {
 	m, rows := collect()
 	req := event("http", "10.0.0.1:40000", "10.0.0.2:80", 0, map[string]any{"Message": map[string]any{"HTTP Request": map[string]any{
 		"FirstLine": map[string]any{"Method": "POST", "Path": "/login", "Version": "HTTP/1.1"},
-		"Headers":   []any{"Host: example.test", "User-Agent: curl/8", "Content-Type: text/plain", ""},
+		"Headers":   []any{"Host: example.test", "User-Agent: curl/8", "Content-Type: text/plain", "X-Forwarded-For: 203.0.113.7", ""},
 		"Body":      map[string]any{"Octets": "hello"},
 	}}})
 	req.TransactionID = 7
@@ -78,9 +78,27 @@ func TestHTTPPairsRequestAndResponse(t *testing.T) {
 	}
 	r := (*rows)[0].(*HTTP)
 	if r.Method != "POST" || r.Host != "example.test" || r.URI != "/login" || r.ReqBodyLen != 5 ||
-		r.StatusCode != 302 || r.Location != "/home" || r.Server != "nginx" ||
+		r.StatusCode != 302 || r.Location != "/home" || r.ForwardedFor != "203.0.113.7" || r.Server != "nginx" ||
 		r.LatencyNs != int64(30*time.Millisecond) || r.SrcPort != 40000 || !r.TS.Equal(t0) {
 		t.Fatalf("got %+v", r)
+	}
+}
+
+// Only the entry of the nearest proxy counts: a client can send its own.
+func TestForwardedFor(t *testing.T) {
+	for want, headers := range map[string][][]string{
+		"203.0.113.7": {
+			{"X-Forwarded-For: 203.0.113.7"}, {"x-forwarded-for:198.51.100.1, 203.0.113.7 "}, {"X-Forwarded-For: 203.0.113.7:4711"},
+			{"X-Forwarded-For: 198.51.100.1", "X-Forwarded-For: 203.0.113.7"}, {"X-Forwarded-For: ::ffff:203.0.113.7"},
+		},
+		"2001:db8::7": {{"X-Forwarded-For: 2001:DB8::7"}, {"X-Forwarded-For: [2001:db8::7]:4711"}, {"X-Forwarded-For: [2001:db8::7]"}},
+		"":            {nil, {"Host: example.test"}, {"X-Forwarded-For: "}, {"X-Forwarded-For: 203.0.113.7, unknown"}, {"X-Forwarded-For: 203.0.113.7,"}},
+	} {
+		for _, h := range headers {
+			if got := forwardedFor(h); got != want {
+				t.Errorf("%q: got %q, want %q", h, got, want)
+			}
+		}
 	}
 }
 
