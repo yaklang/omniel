@@ -22,6 +22,7 @@ type query struct {
 	Version                                              int
 	View, Address, Peer, Protocol, CommunityID, From, To string
 	Limit                                                int
+	Via                                                  []string
 	start, end                                           int64
 }
 
@@ -33,7 +34,7 @@ var errStore = errors.New("无法查询本地存储")
 func parseQuery(body []byte) (query, error) {
 	q := query{Limit: 50}
 	// An unknown, duplicated or null filter must never widen a query.
-	keys := object{"version": &q.Version, "view": &q.View, "address": &q.Address, "peer": &q.Peer, "protocol": &q.Protocol, "communityId": &q.CommunityID, "from": &q.From, "to": &q.To, "limit": &q.Limit}
+	keys := object{"version": &q.Version, "view": &q.View, "address": &q.Address, "peer": &q.Peer, "protocol": &q.Protocol, "communityId": &q.CommunityID, "from": &q.From, "to": &q.To, "limit": &q.Limit, "via": &q.Via}
 	d := json.NewDecoder(bytes.NewReader(body))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') || !utf8.Valid(body) {
 		return q, errQuery
@@ -50,11 +51,24 @@ func parseQuery(body []byte) (query, error) {
 	if t, e := d.Token(); e != nil || t != json.Delim('}') || d.Decode(new(any)) != io.EOF {
 		return q, errQuery
 	}
-	if q.Version != 1 || q.View != "sessions" && q.View != "records" || q.Limit < 1 || q.Limit > 50 ||
+	if q.View == "activity" {
+		for _, k := range []string{"peer", "protocol", "communityId", "limit"} {
+			if keys[k] == nil {
+				return q, errQuery
+			}
+		}
+	} else if keys["via"] == nil {
+		return q, errQuery
+	}
+	if q.Version != 1 || q.View != "sessions" && q.View != "records" && q.View != "activity" || len(q.Via) > 8 || q.Limit < 1 || q.Limit > 50 ||
 		keys["protocol"] == nil && !protocolName.MatchString(q.Protocol) || utf8.RuneCountInString(q.CommunityID) > 64 || controls.MatchString(q.CommunityID) {
 		return q, errQuery
 	}
-	for _, v := range []*string{&q.Address, &q.Peer} {
+	addresses := []*string{&q.Address, &q.Peer}
+	for i := range q.Via {
+		addresses = append(addresses, &q.Via[i])
+	}
+	for _, v := range addresses {
 		if v == &q.Peer && keys["peer"] != nil {
 			continue
 		}
@@ -223,6 +237,23 @@ func (q query) records(ctx context.Context, store api.Store) ([]object, bool, er
 	return out, true, nil
 }
 
+// activity counts the HTTP requests of an address: what it sent itself and
+// what the proxies in via forwarded for it. Nothing about single requests.
+func (q query) activity(ctx context.Context, store api.Store) ([]byte, error) {
+	t, err := store.QueryRequests(ctx, api.RequestFilter{StartNs: q.start, EndNs: q.end, Client: q.Address, Proxies: q.Via})
+	if err != nil {
+		return nil, errStore
+	}
+	out := object{}
+	for k, c := range map[string]api.RequestCount{"direct": t.Direct, "forwarded": t.Forwarded} {
+		if c.Requests > 0 {
+			out[k] = object{"requests": c.Requests, "paths": c.Paths, "sites": c.Sites, "status2xx": c.Status2, "status3xx": c.Status3,
+				"status4xx": c.Status4, "status5xx": c.Status5, "first": stamp(c.FirstNs), "last": stamp(c.LastNs)}
+		}
+	}
+	return json.Marshal(object{"version": 1, "truncated": false, "activity": out})
+}
+
 func answer(view string, rows []object, more bool) []byte {
 	// Encode each row once. Re-encoding a large response for each discarded
 	// record can cost more than the entire lookup deadline.
@@ -291,11 +322,17 @@ func (s *Service) traffic(w http.ResponseWriter, r *http.Request) {
 		fail(400, "invalid_argument")
 		return
 	}
-	fn := q.sessions
-	if q.View == "records" {
-		fn = q.records
+	var data []byte
+	var rows []object
+	var more bool
+	switch q.View {
+	case "activity":
+		data, err = q.activity(ctx, s.store)
+	case "records":
+		rows, more, err = q.records(ctx, s.store)
+	default:
+		rows, more, err = q.sessions(ctx, s.store)
 	}
-	rows, more, err := fn(ctx, s.store)
 	if ctx.Err() != nil {
 		fail(504, "timeout")
 		return
@@ -304,7 +341,9 @@ func (s *Service) traffic(w http.ResponseWriter, r *http.Request) {
 		fail(503, "unavailable")
 		return
 	}
-	data := answer(q.View, rows, more)
+	if data == nil {
+		data = answer(q.View, rows, more)
+	}
 	if ctx.Err() != nil {
 		fail(504, "timeout")
 		return

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -137,6 +138,11 @@ func (s *MockStore) QueryProtocols(_ context.Context, f ProtocolFilter) (PageRes
 		Page:     page,
 		PageSize: pageSize,
 	}, nil
+}
+
+// QueryRequests is not available on demo data.
+func (s *MockStore) QueryRequests(context.Context, RequestFilter) (RequestTotals, error) {
+	return RequestTotals{}, errors.New("request totals need ClickHouse")
 }
 
 // QueryAlerts searches alerts and computes severity breakdown.

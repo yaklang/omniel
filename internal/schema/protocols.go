@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -46,6 +47,7 @@ func httpMessage(c *msg, message any) {
 			Host: header(h, "Host"), UserAgent: header(h, "User-Agent"), Referrer: header(h, "Referer"),
 			ReqContentType: header(h, "Content-Type"),
 			ReqBodyLen:     bodyLen(get(req, "Body")),
+			ForwardedFor:   forwardedFor(h),
 		})
 		return
 	}
@@ -70,6 +72,31 @@ func httpMessage(c *msg, message any) {
 	r.Location = header(h, "Location")
 	r.RespBodyLen = bodyLen(get(resp, "Body"))
 	c.emit(r)
+}
+
+// forwardedFor is the address the nearest proxy appended to
+// X-Forwarded-For. Earlier entries may come from the client itself.
+func forwardedFor(h []string) string {
+	last := ""
+	for _, l := range h {
+		// Exact name: a proxy passes "X-Forwarded-For :" on as some other header.
+		if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(k, "X-Forwarded-For") {
+			last = v
+		}
+	}
+	last = strings.TrimSpace(last[strings.LastIndexByte(last, ',')+1:])
+	a, err := netip.ParseAddr(last)
+	if err != nil {
+		if strings.HasSuffix(last, "]") {
+			last += ":0"
+		}
+		p, err := netip.ParseAddrPort(last)
+		if err != nil {
+			return ""
+		}
+		a = p.Addr()
+	}
+	return a.Unmap().WithZone("").String()
 }
 
 // bodyLen counts the body bytes; a chunked body has them per chunk.

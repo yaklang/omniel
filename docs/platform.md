@@ -90,14 +90,23 @@ before enabling built-in indicator updates. Manual and confirmed indicators
 use their severity tags. Hits on already blocked addresses remain evidence.
 
 The independent HTTPS endpoint `POST /v1/query` accepts only its own Bearer
-token. Supply version 1, a view (`sessions` or `records`), an address and
-inclusive RFC 3339 bounds `from` and `to`. Optional filters are `peer`,
+token. Supply version 1, a view (`sessions`, `records` or `activity`), an
+address and inclusive RFC 3339 bounds `from` and `to`. Optional filters are `peer`,
 `communityId`, `protocol` and `limit`. Queries are limited to one hour,
 50 results, four concurrent calls, eight seconds and 1 MiB per response.
-Check `truncated` before interpreting a partial result. Only selected
-protocol fields are returned. Raw requests, headers such as Cookie and
-Authorization, query strings, SQL statements, bodies, summaries and
-packet data are excluded.
+Check `truncated` before interpreting a partial result. Only selected protocol
+fields are returned. Raw requests, headers such as Cookie and Authorization,
+query strings, SQL statements, bodies, summaries and packet data are excluded.
+
+The view `activity` counts the HTTP requests one address made, without
+listing any of them. `via` names up to eight trusted proxies. The answer has
+`direct` for requests the address sent itself and `forwarded` for requests
+one of these proxies sent with the address last in `X-Forwarded-For`, each
+with the number of requests, distinct paths and sites, and responses by
+status class. A part without requests is absent. Plaintext requests to a
+proxy can appear in both. Encrypted requests are only seen behind the proxy
+that decrypts them. HTTP/2 requests are not counted. The other filters are refused in this view, and `via` in
+the others.
 
 ## Storage and upgrades
 

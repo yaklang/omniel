@@ -238,6 +238,69 @@ FORMAT JSONEachRow`, params, &raw)
 	return PageResult[ProtocolLog]{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
+// QueryRequests counts the HTTP requests of one client on this probe. Fleet
+// tables are refused: several probes can see the same request.
+func (s *ClickHouseStore) QueryRequests(ctx context.Context, f RequestFilter) (RequestTotals, error) {
+	var out RequestTotals
+	if s.schema.ProbePrefix != "" {
+		return out, fmt.Errorf("%w: request totals are per probe", ErrInvalidQuery)
+	}
+	var w where
+	w.time(f.StartNs, f.EndNs)
+	if err := w.ip("true", "client", f.Client); err != nil {
+		return out, err
+	}
+	from := "src_ip = {client:IPv6}"
+	if len(f.Proxies) > 0 {
+		client, _ := netip.ParseAddr(f.Client)
+		w.add("true", "forwarded_for", client.Unmap().WithZone("").String())
+		var proxies []string
+		for i, p := range f.Proxies {
+			name := "proxy" + strconv.Itoa(i)
+			if err := w.ip("true", name, p); err != nil {
+				return out, err
+			}
+			proxies = append(proxies, "{"+name+":IPv6}")
+		}
+		from += " OR (forwarded_for = {forwarded_for:String} AND src_ip IN (" + strings.Join(proxies, ", ") + "))"
+	}
+	w.conds = append(w.conds, "("+from+")")
+	cond, params, err := w.build()
+	if err != nil {
+		return out, err
+	}
+	var rows []struct {
+		Direct   uint8     `json:"direct"`
+		Requests flexInt64 `json:"requests"`
+		Paths    flexInt64 `json:"paths"`
+		Sites    flexInt64 `json:"sites"`
+		Status2  flexInt64 `json:"s2"`
+		Status3  flexInt64 `json:"s3"`
+		Status4  flexInt64 `json:"s4"`
+		Status5  flexInt64 `json:"s5"`
+		First    flexInt64 `json:"first"`
+		Last     flexInt64 `json:"last"`
+	}
+	// uniq is exact up to 65536 values and bounded in memory above that.
+	err = s.queryRows(ctx, `SELECT src_ip = {client:IPv6} AS direct, count() AS requests,
+	uniqIf(cutQueryStringAndFragment(uri), uri != '') AS paths, uniqIf(lower(host), host != '') AS sites,
+	countIf(intDiv(status_code, 100) = 2) AS s2, countIf(intDiv(status_code, 100) = 3) AS s3,
+	countIf(intDiv(status_code, 100) = 4) AS s4, countIf(intDiv(status_code, 100) = 5) AS s5,
+	toUnixTimestamp64Nano(min(ts)) AS first, toUnixTimestamp64Nano(max(ts)) AS last
+FROM `+s.schema.table("http")+" "+cond+`
+GROUP BY direct
+FORMAT JSONEachRow`, params, &rows)
+	for _, r := range rows {
+		c := RequestCount{int64(r.Requests), int64(r.Paths), int64(r.Sites), int64(r.Status2), int64(r.Status3), int64(r.Status4), int64(r.Status5), int64(r.First), int64(r.Last)}
+		if r.Direct == 1 {
+			out.Direct = c
+		} else {
+			out.Forwarded = c
+		}
+	}
+	return out, err
+}
+
 // protocolUnion selects the common columns plus a JSON object of the
 // table's own columns from every matching table. It is "" when the
 // protocol filter names no table.

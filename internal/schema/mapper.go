@@ -272,7 +272,7 @@ func rowBytes(r Row) int {
 	case *HTTP:
 		n += len(v.Method) + len(v.Host) + len(v.URI) + len(v.Version) +
 			len(v.UserAgent) + len(v.Referrer) + len(v.ReqContentType) +
-			len(v.StatusMsg) + len(v.RespContentType) + len(v.Server) + len(v.Location)
+			len(v.StatusMsg) + len(v.RespContentType) + len(v.Server) + len(v.Location) + len(v.ForwardedFor)
 	case *DNS:
 		n += len(v.Query) + sliceBytes(v.Answers) + len(v.AnswerTypes)*2 + len(v.TTLs)*4
 	case *TLS:
