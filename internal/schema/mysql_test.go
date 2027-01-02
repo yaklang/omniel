@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	mysqlLongPassword = 1 << 0 // unset by MariaDB
-	mysqlProtocol41   = 1 << 9
-	mysqlSSL          = 1 << 11
-	mysqlSecure       = 1 << 15
-	mysqlPluginAuth   = 1 << 19
-	mysqlDeprecateEOF = 1 << 24
+	mysqlLongPassword   = 1 << 0 // unset by MariaDB
+	mysqlProtocol41     = 1 << 9
+	mysqlSSL            = 1 << 11
+	mysqlSecure         = 1 << 15
+	mysqlPSMultiResults = 1 << 18
+	mysqlPluginAuth     = 1 << 19
+	mysqlDeprecateEOF   = 1 << 24
 )
 
 func mysqlGreeting(version string, caps uint32) []byte {
@@ -176,10 +177,47 @@ func mysqlBinaryInt32Row(val int32) []byte {
 }
 
 func mysqlEOF(deprecated bool) []byte {
+	return mysqlEOFStatus(deprecated, 0x0002)
+}
+
+func mysqlEOFStatus(deprecated bool, status uint16) []byte {
 	if deprecated {
-		return []byte{0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}
+		b := []byte{0xfe, 0x00, 0x00}
+		b = binary.LittleEndian.AppendUint16(b, status)
+		return append(b, 0x00, 0x00)
 	}
-	return []byte{0xfe, 0x00, 0x00, 0x02, 0x00}
+	b := []byte{0xfe, 0x00, 0x00}
+	return binary.LittleEndian.AppendUint16(b, status)
+}
+
+func mysqlLenEncIntBytes(v uint64) []byte {
+	switch {
+	case v < 0xfb:
+		return []byte{byte(v)}
+	case v < 1<<16:
+		return []byte{0xfc, byte(v), byte(v >> 8)}
+	case v < 1<<24:
+		return []byte{0xfd, byte(v), byte(v >> 8), byte(v >> 16)}
+	default:
+		b := []byte{0xfe}
+		return binary.LittleEndian.AppendUint64(b, v)
+	}
+}
+
+func mysqlOK(affected, lastInsertID uint64, status uint16) []byte {
+	b := []byte{0x00}
+	b = append(b, mysqlLenEncIntBytes(affected)...)
+	b = append(b, mysqlLenEncIntBytes(lastInsertID)...)
+	b = binary.LittleEndian.AppendUint16(b, status)
+	return append(b, 0x00, 0x00)
+}
+
+func mysqlExecuteNoParams(stmtID uint32) []byte {
+	b := []byte{0x17}
+	b = binary.LittleEndian.AppendUint32(b, stmtID)
+	b = append(b, 0x00)                        // flags
+	b = binary.LittleEndian.AppendUint32(b, 1) // iteration count
+	return b
 }
 
 func TestMySQLPreparedFromCapture(t *testing.T) {
@@ -200,11 +238,12 @@ func TestMySQLPreparedFromCapture(t *testing.T) {
 		{"deprecate-eof", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			caps := uint32(mysqlLongPassword | mysqlProtocol41 | mysqlSecure | mysqlPluginAuth)
+			caps := uint32(mysqlLongPassword | mysqlProtocol41 | mysqlSecure | mysqlPSMultiResults | mysqlPluginAuth)
 			if tt.deprecated {
 				caps |= mysqlDeprecateEOF
 			}
 			eof := mysqlEOF(tt.deprecated)
+			eofMore := mysqlEOFStatus(tt.deprecated, 0x000a) // SERVER_STATUS_AUTOCOMMIT | SERVER_MORE_RESULTS_EXISTS
 			var pkts []wirePacket
 			add := func(server bool, seq byte, data []byte) {
 				pkts = append(pkts, wirePacket{server, seq, data})
@@ -280,9 +319,86 @@ func TestMySQLPreparedFromCapture(t *testing.T) {
 				add(true, s, eof)
 			}
 
-			// COM_STMT_EXECUTE returning OK.
+			// COM_STMT_EXECUTE returning OK with non-zero affected rows.
 			add(false, 0, mysqlExecuteInt32(2, 0, 42))
-			add(true, 1, ok)
+			add(true, 1, mysqlOK(5, 0, 0x0002))
+
+			// COM_STMT_PREPARE with 0 params and 0 columns (PREPARE_OK starts with 0x00
+			// and statement ID 3; must not be mistaken for affected_rows).
+			add(false, 0, append([]byte{0x16}, "CALL proc()"...))
+			add(true, 1, mysqlPrepareOK(3, 0, 0))
+
+			// Multi-result COM_STMT_EXECUTE: first result set returns 2 rows with
+			// SERVER_MORE_RESULTS_EXISTS, followed by ERR 1064.
+			add(false, 0, mysqlExecuteNoParams(3))
+			s = 1
+			add(true, s, []byte{0x01})
+			s++
+			add(true, s, colDef)
+			s++
+			if !tt.deprecated {
+				add(true, s, eof)
+				s++
+			}
+			add(true, s, mysqlBinaryInt32Row(1))
+			s++
+			add(true, s, mysqlBinaryInt32Row(2))
+			s++
+			add(true, s, eofMore)
+			s++
+			add(true, s, syntaxErr)
+
+			// Multi-result COM_STMT_EXECUTE succeeding across two result sets (2 + 1 rows)
+			// and a final OK packet carrying multi-byte affected_rows=300.
+			add(false, 0, mysqlExecuteNoParams(3))
+			s = 1
+			add(true, s, []byte{0x01})
+			s++
+			add(true, s, colDef)
+			s++
+			if !tt.deprecated {
+				add(true, s, eof)
+				s++
+			}
+			add(true, s, mysqlBinaryInt32Row(10))
+			s++
+			add(true, s, mysqlBinaryInt32Row(11))
+			s++
+			add(true, s, eofMore)
+			s++
+			add(true, s, []byte{0x01})
+			s++
+			add(true, s, colDef)
+			s++
+			if !tt.deprecated {
+				add(true, s, eof)
+				s++
+			}
+			add(true, s, mysqlBinaryInt32Row(12))
+			s++
+			add(true, s, eofMore)
+			s++
+			add(true, s, mysqlOK(300, 0, 0x0002))
+
+			// Mid-result-set ERR after 1 binary row (no intervening EOF).
+			add(false, 0, mysqlExecuteNoParams(3))
+			s = 1
+			add(true, s, []byte{0x01})
+			s++
+			add(true, s, colDef)
+			s++
+			if !tt.deprecated {
+				add(true, s, eof)
+				s++
+			}
+			add(true, s, mysqlBinaryInt32Row(99))
+			s++
+			add(true, s, syntaxErr)
+
+			// Multi-result OK (affected_rows=4, more results) followed by ERR 1064.
+			add(false, 0, mysqlExecuteNoParams(3))
+			add(true, 1, mysqlOK(4, 0, 0x000a))
+			add(true, 2, syntaxErr)
 
 			// COM_STMT_PREPARE returning ERR.
 			add(false, 0, append([]byte{0x16}, "INVALID SQL"...))
@@ -356,8 +472,13 @@ func TestMySQLPreparedFromCapture(t *testing.T) {
 				MySQL{Command: "COM_STMT_RESET", Arg: "1", Success: true},
 				MySQL{Command: "COM_STMT_CLOSE", Arg: "1", Success: false},
 				MySQL{Command: "COM_STMT_PREPARE", Arg: "DELETE FROM items WHERE id = ?", Success: true},
-				MySQL{Command: "COM_STMT_EXECUTE", Arg: "2", Success: true},
-				MySQL{Command: "COM_STMT_PREPARE", Arg: "INVALID SQL", Success: false, ErrorCode: 1064},
+				MySQL{Command: "COM_STMT_EXECUTE", Arg: "2", Success: true, AffectedRows: 5},
+				MySQL{Command: "COM_STMT_PREPARE", Arg: "CALL proc()", Success: true},
+				MySQL{Command: "COM_STMT_EXECUTE", Arg: "3", Success: false, ErrorCode: 1064, ErrorMsg: "syntax error", Rows: 2},
+				MySQL{Command: "COM_STMT_EXECUTE", Arg: "3", Success: true, Rows: 3, AffectedRows: 300},
+				MySQL{Command: "COM_STMT_EXECUTE", Arg: "3", Success: false, ErrorCode: 1064, ErrorMsg: "syntax error", Rows: 1},
+				MySQL{Command: "COM_STMT_EXECUTE", Arg: "3", Success: false, ErrorCode: 1064, ErrorMsg: "syntax error", AffectedRows: 4},
+				MySQL{Command: "COM_STMT_PREPARE", Arg: "INVALID SQL", Success: false, ErrorCode: 1064, ErrorMsg: "syntax error"},
 				MySQL{Command: "COM_QUERY", Arg: "SELECT 1", Success: true},
 			)
 			if len(*rows) != len(want) {
@@ -439,5 +560,70 @@ func TestMySQLPreparedDoesNotCollideWithClassicOpenRow(t *testing.T) {
 	}
 	if r := (*rows)[1].(*MySQL); r.Command != "COM_QUERY" || r.Arg != "SELECT 1" || r.Success {
 		t.Fatalf("classic row = %+v", r)
+	}
+}
+
+func TestMySQLPreparedRawExtractionBounds(t *testing.T) {
+	frame := func(body []byte) []byte {
+		n := len(body)
+		return append([]byte{byte(n), byte(n >> 8), byte(n >> 16), 1}, body...)
+	}
+
+	// Length-encoded integer boundaries (1, 2, 3, 8 bytes and malformed).
+	for _, v := range []uint64{0, 5, 250, 251, 300, 65535, 70000, 1 << 24} {
+		raw := frame(mysqlOK(v, 1024, 0x0002))
+		got, ok := mysqlPreparedAffectedRows(map[string]any{
+			"Status Flags":   uint16(0x0002),
+			"Prepared Stage": "result",
+		}, raw)
+		if !ok || got != v {
+			t.Fatalf("affected_rows(%d) = (%d, %v), want (%d, true)", v, got, ok, v)
+		}
+	}
+	for _, bad := range [][]byte{
+		nil,
+		{0x01, 0x00, 0x00, 0x01},                                  // declared length > slice
+		{0x01, 0x00, 0x00, 0x01, 0x00, 0x00},                      // trailing bytes past header length
+		frame([]byte{0x00, 0xfb, 0x00, 0x02, 0x00, 0x00, 0x00}),   // invalid 0xfb marker
+		frame([]byte{0x00, 0xfc, 0x01}),                           // truncated 2-byte lenenc
+		frame([]byte{0x00, 0xfd, 0x01, 0x02}),                     // truncated 3-byte lenenc
+		frame([]byte{0x00, 0xfe, 0x01, 0x02, 0x03}),               // truncated 8-byte lenenc
+		frame([]byte{0x00, 0x05, 0x00, 0x02, 0x00}),               // truncated status/warnings
+		frame([]byte{0x00, 0x05, 0x00, 0x99, 0x00, 0x00, 0x00}),   // mismatched status flags
+		frame(mysqlPrepareOK(5, 0, 0)),                            // PREPARE_OK with 0x00 header
+	} {
+		if got, ok := mysqlPreparedAffectedRows(map[string]any{
+			"Status Flags":   uint16(0x0002),
+			"Prepared Stage": "result",
+		}, bad); ok || got != 0 {
+			t.Fatalf("mysqlPreparedAffectedRows(%x) = (%d, %v), want (0, false)", bad, got, ok)
+		}
+	}
+	// PREPARE_OK has no Status Flags and must never yield affected rows.
+	if got, ok := mysqlPreparedAffectedRows(map[string]any{
+		"Prepared Stage": "prepare-columns",
+	}, frame(mysqlPrepareOK(5, 0, 0))); ok || got != 0 {
+		t.Fatalf("PREPARE_OK affected_rows = (%d, %v), want (0, false)", got, ok)
+	}
+	// Session["Affected Rows"] takes precedence when provided by the decoder.
+	if got, ok := mysqlPreparedAffectedRows(map[string]any{"Affected Rows": uint64(9)}, nil); !ok || got != 9 {
+		t.Fatalf("session affected_rows = (%d, %v), want (9, true)", got, ok)
+	}
+
+	// Error message extraction and bounds checks.
+	if got := mysqlPreparedErrorMsg(nil, frame(append([]byte{0xff, 0x28, 0x04}, "#42000syntax error"...)), 1064); got != "syntax error" {
+		t.Fatalf("err41 = %q, want %q", got, "syntax error")
+	}
+	if got := mysqlPreparedErrorMsg(nil, frame(append([]byte{0xff, 0x28, 0x04}, "#42000"...)), 1064); got != "" {
+		t.Fatalf("empty err41 = %q, want empty", got)
+	}
+	if got := mysqlPreparedErrorMsg(nil, frame(append([]byte{0xff, 0x28, 0x04}, "#42"...)), 1064); got != "" {
+		t.Fatalf("truncated sqlstate = %q, want empty", got)
+	}
+	if got := mysqlPreparedErrorMsg(nil, frame(append([]byte{0xff, 0x28, 0x04}, "#42000syntax error"...)), 1045); got != "" {
+		t.Fatalf("code mismatch = %q, want empty", got)
+	}
+	if got := mysqlPreparedErrorMsg(map[string]any{"Error Message": "from session"}, nil, 1064); got != "from session" {
+		t.Fatalf("session error_msg = %q, want %q", got, "from session")
 	}
 }
