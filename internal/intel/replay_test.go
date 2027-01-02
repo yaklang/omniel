@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -411,6 +412,94 @@ func TestRequestTargetDomainReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.check(t, "host")
+		})
+	}
+}
+
+func TestLongDomainSuffixReplay(t *testing.T) {
+	longHost := strings.Repeat("a", 250) + ".omniel.test"
+
+	// Build a minimal RFC 1035 DNS query whose escaped presentation name exceeds 254 bytes.
+	var dnsWire bytes.Buffer
+	dnsWire.Write([]byte{0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	dnsWire.WriteByte(32)
+	dnsWire.Write(bytes.Repeat([]byte{0x01}, 32))
+	dnsWire.WriteByte(32)
+	dnsWire.Write(bytes.Repeat([]byte{0x01}, 32))
+	dnsWire.Write([]byte{6, 'o', 'm', 'n', 'i', 'e', 'l', 4, 't', 'e', 's', 't', 0, 0x00, 0x01, 0x00, 0x01})
+
+	// Build a minimal HTTP/2 request with a >254-byte :authority.
+	var h2Long bytes.Buffer
+	h2Long.WriteString(http2.ClientPreface)
+	fr := http2.NewFramer(&h2Long, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	enc.WriteField(hpack.HeaderField{Name: ":method", Value: "GET"})
+	enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+	enc.WriteField(hpack.HeaderField{Name: ":authority", Value: longHost})
+	enc.WriteField(hpack.HeaderField{Name: ":path", Value: "/"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a minimal TLS ClientHello with a >254-byte SNI.
+	sniLen := len(longHost)
+	ext := []byte{
+		0x00, 0x00, byte((sniLen + 5) >> 8), byte(sniLen + 5),
+		byte((sniLen + 3) >> 8), byte(sniLen + 3),
+		0x00, byte(sniLen >> 8), byte(sniLen),
+	}
+	ext = append(ext, longHost...)
+	hello := append([]byte{0x03, 0x03}, make([]byte, 32)...) // TLS 1.2 legacy version + random
+	hello = append(hello, 0x00, 0x00, 0x02, 0xc0, 0x2b, 0x01, 0x00, byte(len(ext)>>8), byte(len(ext)))
+	hello = append(hello, ext...)
+	hs := append([]byte{0x01, byte(len(hello) >> 16), byte(len(hello) >> 8), byte(len(hello))}, hello...)
+	tlsRec := append([]byte{22, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+
+	for _, c := range []struct {
+		name    string
+		udp     bool
+		dstPort uint16
+		payload []byte
+		want    string
+	}{
+		{"dns escaped label", true, 53, dnsWire.Bytes(), "query"},
+		{"http11 long host", false, 80, []byte("GET / HTTP/1.1\r\nHost: " + longHost + "\r\n\r\n"), "host"},
+		{"http2 long authority", false, 80, h2Long.Bytes(), "host"},
+		{"tls long sni", false, 443, tlsRec, "sni"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t, "domain", "omniel.test")
+			w, err := capture.NewWorker(0, capture.Options{Events: g, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ip := &layers.IPv4{Version: 4, TTL: 64, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 9)}
+			var transport gopacket.SerializableLayer
+			if c.udp {
+				ip.Protocol = layers.IPProtocolUDP
+				u := &layers.UDP{SrcPort: 40000, DstPort: layers.UDPPort(c.dstPort)}
+				u.SetNetworkLayerForChecksum(ip)
+				transport = u
+			} else {
+				ip.Protocol = layers.IPProtocolTCP
+				tc := &layers.TCP{SrcPort: 44000, DstPort: layers.TCPPort(c.dstPort), Seq: 1, ACK: true, PSH: true, Window: 65535}
+				tc.SetNetworkLayerForChecksum(ip)
+				transport = tc
+			}
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, transport, gopacket.Payload(c.payload)); err != nil {
+				t.Fatal(err)
+			}
+			wire := buf.Bytes()
+			w.Feed(wire, gopacket.CaptureInfo{Timestamp: time.Unix(1800000000, 0), CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, c.want)
 		})
 	}
 }

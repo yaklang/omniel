@@ -124,14 +124,19 @@ func (m *match) ip(x *index, field, v string) {
 }
 
 func (m *match) domain(x *index, field, v string) {
-	if !x.hasDomains || len(v) > 254 {
+	if !x.hasDomains || v == "" {
 		return
 	}
 	m.suffix(x, field, v, domain(v))
 }
 
 func (m *match) suffix(x *index, field, v, name string) {
-	for name != "" && len(name) < len(x.domains) {
+	if len(name) >= len(x.domains) {
+		// Stored indicators are at most len(x.domains)-1 bytes; skip leading
+		// labels until the remaining suffix fits the length-indexed table.
+		_, name, _ = strings.Cut(name[len(name)-len(x.domains):], ".")
+	}
+	for name != "" {
 		if e := x.domains[len(name)][name]; e != nil {
 			m.emit(e, field, v)
 		}

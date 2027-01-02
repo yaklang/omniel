@@ -530,3 +530,81 @@ func TestRequestTargetDomain(t *testing.T) {
 	})
 	r.check(t, "host", "host")
 }
+
+func TestLongDomainSuffix(t *testing.T) {
+	maxDomain := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 56) + ".test"
+	if len(maxDomain) != 253 {
+		t.Fatalf("maxDomain len = %d, want 253", len(maxDomain))
+	}
+	g, r := engine(t, "domain", "omniel.test", "domain", maxDomain)
+
+	longHost := strings.Repeat("a", 250) + ".omniel.test"
+	manyLabels := strings.Repeat("a.", 500) + "omniel.test"
+
+	// DNS query whose escaped presentation name exceeds 254 bytes.
+	escapedDNS := strings.Repeat(`\001`, 64) + ".omniel.test"
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "dns",
+		Status:   "decoded",
+		Fields: map[string]any{
+			"Response":  false,
+			"Questions": []map[string]any{{"Name": escapedDNS}},
+		},
+	})
+	r.check(t, "query")
+
+	// HTTP/1.1 Host exceeding 254 bytes.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http",
+		Status:   "decoded",
+		Fields: map[string]any{
+			"Message": map[string]any{
+				"HTTP Request": map[string]any{
+					"FirstLine": map[string]any{"Method": "GET", "Path": "/"},
+					"Headers":   []any{"Host: " + longHost},
+				},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/2 :authority exceeding 254 bytes.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "GET"},
+				{"Name": ":scheme", "Value": "https"},
+				{"Name": ":authority", "Value": manyLabels},
+				{"Name": ":path", "Value": "/"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// TLS SNI exceeding 254 bytes and boundary 255-byte name wrapping a 253-byte indicator.
+	for _, sni := range []string{longHost, "x." + maxDomain} {
+		g.WriteEvent(0, &shark.Event{
+			Protocol: "tls",
+			Status:   "decoded",
+			Session: map[string]any{
+				"SNI":                sni,
+				"Handshake Messages": []map[string]any{{"Type": byte(1)}},
+			},
+		})
+		r.check(t, "sni")
+	}
+
+	// Long name without dots does not match or panic.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "tls",
+		Status:   "decoded",
+		Session: map[string]any{
+			"SNI":                strings.Repeat("z", 254),
+			"Handshake Messages": []map[string]any{{"Type": byte(1)}},
+		},
+	})
+	r.check(t)
+}
