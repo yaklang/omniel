@@ -364,3 +364,53 @@ func TestDoHAndIPPReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestTargetDomainReplay(t *testing.T) {
+	var h2Abs bytes.Buffer
+	h2Abs.WriteString(http2.ClientPreface)
+	fr := http2.NewFramer(&h2Abs, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	enc.WriteField(hpack.HeaderField{Name: ":method", Value: "GET"})
+	enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+	enc.WriteField(hpack.HeaderField{Name: ":authority", Value: "other.example"})
+	enc.WriteField(hpack.HeaderField{Name: ":path", Value: "http://sub.target.test/p"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"http11 absolute", []byte("GET http://sub.target.test/p HTTP/1.1\r\nHost: other.example\r\n\r\n")},
+		{"http10 absolute", []byte("GET http://sub.target.test/p HTTP/1.0\r\n\r\n")},
+		{"http11 connect", []byte("CONNECT sub.target.test:443 HTTP/1.1\r\nHost: other.example\r\n\r\n")},
+		{"http10 connect", []byte("CONNECT sub.target.test:443 HTTP/1.0\r\n\r\n")},
+		{"http2 absolute", h2Abs.Bytes()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t, "domain", "target.test")
+			w, err := capture.NewWorker(0, capture.Options{Events: g, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 9)}
+			tcp := &layers.TCP{SrcPort: 44000, DstPort: 80, Seq: 1, ACK: true, PSH: true, Window: 65535}
+			tcp.SetNetworkLayerForChecksum(ip)
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(c.payload)); err != nil {
+				t.Fatal(err)
+			}
+			wire := buf.Bytes()
+			w.Feed(wire, gopacket.CaptureInfo{Timestamp: time.Unix(1800000000, 0), CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, "host")
+		})
+	}
+}

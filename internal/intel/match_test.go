@@ -409,3 +409,124 @@ func TestDoHAndIPP(t *testing.T) {
 	})
 	r.check(t, "answer")
 }
+
+func TestRequestTargetDomain(t *testing.T) {
+	g, r := engine(t, "domain", "target.test")
+
+	httpEvent := func(method, path string, headers ...any) *shark.Event {
+		return &shark.Event{
+			Protocol: "http",
+			Status:   "decoded",
+			Fields: map[string]any{
+				"Message": map[string]any{
+					"HTTP Request": map[string]any{
+						"FirstLine": map[string]any{"Method": method, "Path": path},
+						"Headers":   headers,
+					},
+				},
+			},
+		}
+	}
+
+	// Absolute-form HTTP/1.1 with unrelated Host matches target domain.
+	g.WriteEvent(0, httpEvent("GET", "http://sub.target.test/p", "Host: other.example"))
+	r.check(t, "host")
+
+	// Absolute-form HTTP/1.0 without Host matches target domain.
+	g.WriteEvent(0, httpEvent("GET", "https://sub.target.test:8443/p"))
+	r.check(t, "host")
+
+	// Absolute-form with matching Host deduplicates the domain match.
+	g.WriteEvent(0, httpEvent("GET", "http://sub.target.test:80/p", "Host: SUB.TARGET.TEST."))
+	r.check(t, "host")
+
+	// CONNECT authority-form with unrelated or absent Host matches target domain.
+	g.WriteEvent(0, httpEvent("CONNECT", "sub.target.test:443", "Host: other.example"))
+	r.check(t, "host")
+	g.WriteEvent(0, httpEvent("CONNECT", "sub.target.test:443"))
+	r.check(t, "host")
+
+	// CONNECT with matching Host deduplicates the domain match.
+	g.WriteEvent(0, httpEvent("CONNECT", "sub.target.test:443", "Host: sub.target.test:443"))
+	r.check(t, "host")
+
+	// Asterisk-form OPTIONS does not match.
+	g.WriteEvent(0, httpEvent("OPTIONS", "*", "Host: other.example"))
+	r.check(t)
+
+	// HTTP/2 absolute-form :path with unrelated :authority matches target domain.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "GET"},
+				{"Name": ":scheme", "Value": "http"},
+				{"Name": ":authority", "Value": "other.example"},
+				{"Name": ":path", "Value": "http://sub.target.test/p"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/2 matching :authority and absolute :path deduplicates the domain match.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "GET"},
+				{"Name": ":scheme", "Value": "http"},
+				{"Name": ":authority", "Value": "sub.target.test"},
+				{"Name": ":path", "Value": "http://sub.target.test/p"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/2 CONNECT with authority-form :path matches target domain.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "CONNECT"},
+				{"Name": ":authority", "Value": "other.example"},
+				{"Name": ":path", "Value": "sub.target.test:443"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/3 absolute-form :path matches target domain and deduplicates with :authority.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http3",
+		Status:   "decoded",
+		Session: map[string]any{
+			"HTTP3 Frames": []map[string]any{
+				{
+					"Header Kind": "request",
+					"Headers": []map[string]any{
+						{"Name": ":method", "Value": "GET"},
+						{"Name": ":scheme", "Value": "https"},
+						{"Name": ":authority", "Value": "other.example"},
+						{"Name": ":path", "Value": "https://sub.target.test/p"},
+					},
+				},
+				{
+					"Header Kind": "request",
+					"Headers": []map[string]any{
+						{"Name": ":method", "Value": "GET"},
+						{"Name": ":scheme", "Value": "https"},
+						{"Name": ":authority", "Value": "sub.target.test"},
+						{"Name": ":path", "Value": "https://sub.target.test/p"},
+					},
+				},
+			},
+		},
+	})
+	r.check(t, "host", "host")
+}

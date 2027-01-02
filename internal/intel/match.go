@@ -235,24 +235,28 @@ func (m *match) http(x *index, f map[string]any) {
 		return
 	}
 	req := obj(obj(f["Message"])["HTTP Request"])
-	var host, target string
+	var method, host, target string
 	if req != nil {
+		line := obj(req["FirstLine"])
+		method = str(line["Method"])
 		host = hostHeader(req["Headers"])
-		target = str(obj(req["FirstLine"])["Path"])
+		target = str(line["Path"])
 	} else {
-		host, target = str(f["Host"]), str(f["Request URI"])
+		method, host, target = str(f["Method"]), str(f["Host"]), str(f["Request URI"])
 	}
-	m.request(x, "http", host, target)
+	m.request(x, method, "http", host, target)
 }
 
 func (g *Engine) requestHeaders(m *match, frame map[string]any) {
 	if frame["Header Kind"] != "request" {
 		return
 	}
-	var scheme, target string
+	var method, scheme, target string
 	headers := list(frame["Headers"])
 	for _, h := range headers {
 		switch h["Name"] {
+		case ":method":
+			method = str(h["Value"])
 		case ":scheme":
 			scheme = strings.ToLower(str(h["Value"]))
 		case ":path":
@@ -271,42 +275,83 @@ func (g *Engine) requestHeaders(m *match, frame map[string]any) {
 			hosts = append(hosts, host)
 		}
 	}
+	var seenDomains map[string]bool
+	if target != "" && !strings.HasPrefix(target, "/") {
+		seenDomains = make(map[string]bool, len(hosts))
+		for _, host := range hosts {
+			if name, _, _ := strings.Cut(authority(host, scheme), ":"); name != "" {
+				seenDomains[name] = true
+			}
+		}
+	}
 	for _, f := range g.feeds {
 		if x := f.current.Load(); x != nil && (x.hasDomains || x.urls != nil) {
-			path := target
-			if !strings.HasPrefix(path, "/") {
-				// An absolute URL supplies its own authority. Match it once.
-				m.request(x, scheme, "", path)
-				path = ""
+			if !strings.HasPrefix(target, "/") {
+				for _, host := range hosts {
+					m.request(x, method, scheme, host, "")
+				}
+				// An absolute or authority-form target supplies its own host. Match it once.
+				m.requestTarget(x, method, target, seenDomains)
+				continue
 			}
 			for _, host := range hosts {
-				m.request(x, scheme, host, path)
+				m.request(x, method, scheme, host, target)
 			}
 		}
 	}
 }
 
-func (m *match) request(x *index, scheme, host, target string) {
+func (m *match) request(x *index, method, scheme, host, target string) {
 	author := authority(host, scheme)
+	var hostName string
 	if x.hasDomains && host != "" {
-		name, _, _ := strings.Cut(author, ":")
-		m.suffix(x, "host", host, name)
+		hostName, _, _ = strings.Cut(author, ":")
+		m.suffix(x, "host", host, hostName)
 	}
-	if x.urls == nil || target == "" {
+	if target == "" {
 		return
 	}
-	var k urlKey
-	if target[0] == '/' {
-		k = urlKey{scheme, author, target}
-	} else {
-		var ok bool
-		k, ok = absoluteURL(target)
-		if !ok {
+	if target[0] != '/' {
+		if x.hasDomains {
+			if obs, name := targetHost(method, target); name != "" && name != hostName {
+				m.suffix(x, "host", obs, name)
+			}
+		}
+		if x.urls == nil {
 			return
 		}
+		if k, ok := absoluteURL(target); ok {
+			if e := x.urls[k]; e != nil {
+				m.emit(e, "url", k.scheme+"://"+k.host+k.target)
+			}
+		}
+		return
 	}
+	if x.urls == nil {
+		return
+	}
+	k := urlKey{scheme, author, target}
 	if e := x.urls[k]; e != nil {
 		m.emit(e, "url", k.scheme+"://"+k.host+k.target)
+	}
+}
+
+func (m *match) requestTarget(x *index, method, target string, seenDomains map[string]bool) {
+	if target == "" {
+		return
+	}
+	if x.hasDomains {
+		if obs, name := targetHost(method, target); name != "" && !seenDomains[name] {
+			m.suffix(x, "host", obs, name)
+		}
+	}
+	if x.urls == nil {
+		return
+	}
+	if k, ok := absoluteURL(target); ok {
+		if e := x.urls[k]; e != nil {
+			m.emit(e, "url", k.scheme+"://"+k.host+k.target)
+		}
 	}
 }
 
