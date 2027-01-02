@@ -2,6 +2,7 @@ package detect
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"slices"
 	"strconv"
@@ -458,6 +459,204 @@ func TestSMBExecutableStreams(t *testing.T) {
 		expect(t, name, run(smb2Create(false, name, "write-data")), 0, "")
 	}
 	expect(t, "stream read", run(smb2Create(false, "tool.exe::$DATA", "read-data")), 0, "")
+}
+
+func smb2WireFrame(payload []byte) []byte {
+	return append([]byte{0, byte(len(payload) >> 16), byte(len(payload) >> 8), byte(len(payload))}, payload...)
+}
+
+func smb2WireHeader(cmd uint16, flags uint32, mid, sid uint64, tid uint32) []byte {
+	h := make([]byte, 64)
+	binary.LittleEndian.PutUint32(h[0:], 0x424d53fe)
+	binary.LittleEndian.PutUint16(h[4:], 64)
+	binary.LittleEndian.PutUint16(h[12:], cmd)
+	binary.LittleEndian.PutUint16(h[14:], 1)
+	binary.LittleEndian.PutUint32(h[16:], flags)
+	binary.LittleEndian.PutUint64(h[24:], mid)
+	binary.LittleEndian.PutUint32(h[36:], tid)
+	binary.LittleEndian.PutUint64(h[40:], sid)
+	return h
+}
+
+func smb2UTF16LE(s string) []byte {
+	out := make([]byte, len(s)*2)
+	for i := 0; i < len(s); i++ {
+		out[i*2] = s[i]
+	}
+	return out
+}
+
+func smb2WireTreeConnect(mid, sid uint64, path string) []byte {
+	p := smb2UTF16LE(path)
+	body := make([]byte, 8+len(p))
+	binary.LittleEndian.PutUint16(body[0:], 9)
+	binary.LittleEndian.PutUint16(body[4:], 72)
+	binary.LittleEndian.PutUint16(body[6:], uint16(len(p)))
+	copy(body[8:], p)
+	return smb2WireFrame(append(smb2WireHeader(3, 0, mid, sid, 0), body...))
+}
+
+func smb2WireCreate(mid, sid uint64, tid uint32, access uint32, name string) []byte {
+	n := smb2UTF16LE(name)
+	body := make([]byte, 56+len(n))
+	binary.LittleEndian.PutUint16(body[0:], 57)
+	binary.LittleEndian.PutUint32(body[4:], 2)
+	binary.LittleEndian.PutUint32(body[24:], access)
+	binary.LittleEndian.PutUint32(body[36:], 1)
+	binary.LittleEndian.PutUint16(body[44:], 120)
+	binary.LittleEndian.PutUint16(body[46:], uint16(len(n)))
+	copy(body[56:], n)
+	return smb2WireFrame(append(smb2WireHeader(5, 0, mid, sid, tid), body...))
+}
+
+func smb2WireCreateResp(mid, sid uint64, tid uint32) []byte {
+	body := make([]byte, 88)
+	binary.LittleEndian.PutUint16(body[0:], 89)
+	return smb2WireFrame(append(smb2WireHeader(5, 1, mid, sid, tid), body...))
+}
+
+func smb2WireCompound(related bool, frames ...[]byte) []byte {
+	const smb2FlagRelated = 0x00000004
+	var payload []byte
+	for i, f := range frames {
+		cmd := bytes.Clone(f[4:])
+		if related && i > 0 {
+			binary.LittleEndian.PutUint32(cmd[16:20], binary.LittleEndian.Uint32(cmd[16:20])|smb2FlagRelated)
+		}
+		if i < len(frames)-1 {
+			for len(cmd)%8 != 0 {
+				cmd = append(cmd, 0)
+			}
+			binary.LittleEndian.PutUint32(cmd[20:24], uint32(len(cmd)))
+		}
+		payload = append(payload, cmd...)
+	}
+	return smb2WireFrame(payload)
+}
+
+func TestSMBCompoundCreate(t *testing.T) {
+	const (
+		sid         = uint64(0x11)
+		tid         = uint32(1)
+		accessRead  = uint32(0x00000001)
+		accessWrite = uint32(0x00000002)
+	)
+	for _, c := range []struct {
+		name   string
+		frame  []byte
+		dir    int
+		sid    uint64
+		detail string
+	}{
+		{
+			name:   "single exe write",
+			frame:  smb2WireCreate(1, sid, tid, accessWrite, `dir\tool.exe`),
+			sid:    9100004,
+			detail: "file=tool.exe",
+		},
+		{
+			name:   "single service pipe",
+			frame:  smb2WireCreate(1, sid, tid, accessWrite, "PSEXESVC"),
+			sid:    9100005,
+			detail: "pipe=PSEXESVC",
+		},
+		{
+			name: "related tree connect and exe write",
+			frame: smb2WireCompound(true,
+				smb2WireTreeConnect(1, sid, `\\srv\ADMIN$`),
+				smb2WireCreate(2, sid, 0xffffffff, accessWrite, `dir\tool.exe`),
+			),
+			sid:    9100004,
+			detail: "file=tool.exe",
+		},
+		{
+			name: "related tree connect and service pipe",
+			frame: smb2WireCompound(true,
+				smb2WireTreeConnect(1, sid, `\\srv\IPC$`),
+				smb2WireCreate(2, sid, 0xffffffff, accessWrite, "PSEXESVC"),
+			),
+			sid:    9100005,
+			detail: "pipe=PSEXESVC",
+		},
+		{
+			name: "unrelated create notes then exe write",
+			frame: smb2WireCompound(false,
+				smb2WireCreate(1, sid, tid, accessWrite, "notes.txt"),
+				smb2WireCreate(2, sid, tid, accessWrite, "tool.exe"),
+			),
+			sid:    9100004,
+			detail: "file=tool.exe",
+		},
+		{
+			name: "unrelated create notes then service pipe",
+			frame: smb2WireCompound(false,
+				smb2WireCreate(1, sid, tid, accessWrite, "notes.txt"),
+				smb2WireCreate(2, sid, tid, accessWrite, "PSEXESVC"),
+			),
+			sid:    9100005,
+			detail: "pipe=PSEXESVC",
+		},
+		{
+			name: "unrelated read exe then write exe",
+			frame: smb2WireCompound(false,
+				smb2WireCreate(1, sid, tid, accessRead, "first.exe"),
+				smb2WireCreate(2, sid, tid, accessWrite, "second.exe"),
+			),
+			sid:    9100004,
+			detail: "file=second.exe",
+		},
+		{
+			name: "compound non-matching creates",
+			frame: smb2WireCompound(false,
+				smb2WireCreate(1, sid, tid, accessWrite, "notes.txt"),
+				smb2WireCreate(2, sid, tid, accessRead, "tool.exe"),
+			),
+		},
+		{
+			name: "compound responses",
+			frame: smb2WireCompound(false,
+				smb2WireCreateResp(1, sid, tid),
+				smb2WireCreateResp(2, sid, tid),
+			),
+			dir: 1,
+		},
+	} {
+		events := sessionEvents(t, 445, msg{c.dir, string(c.frame)})
+		decoded := 0
+		for _, e := range events {
+			if e.Protocol == "smb2" && e.Status == "decoded" {
+				decoded++
+			}
+		}
+		if decoded != 1 {
+			for i, e := range events {
+				t.Logf("%s event[%d]: proto=%q status=%q summary=%q err=%q", c.name, i, e.Protocol, e.Status, e.Summary, e.Error)
+			}
+			t.Fatalf("%s: got %d decoded smb2 events, want 1", c.name, decoded)
+		}
+		expect(t, c.name, run(events...), c.sid, c.detail)
+	}
+
+	// One compound PDU containing both a write-intent executable and a service
+	// pipe should trigger both rules.
+	bothFrame := smb2WireCompound(false,
+		smb2WireCreate(1, sid, tid, accessWrite, "tool.exe"),
+		smb2WireCreate(2, sid, tid, accessWrite, "PSEXESVC"),
+	)
+	bothEvents := sessionEvents(t, 445, msg{0, string(bothFrame)})
+	decoded := 0
+	for _, e := range bothEvents {
+		if e.Protocol == "smb2" && e.Status == "decoded" {
+			decoded++
+		}
+	}
+	if decoded != 1 {
+		t.Fatalf("both: got %d decoded smb2 events, want 1", decoded)
+	}
+	got := run(bothEvents...)
+	if len(got) != 2 || got[0].SignatureID != 9100004 || got[0].Detail != "file=tool.exe" || got[1].SignatureID != 9100005 || got[1].Detail != "pipe=PSEXESVC" {
+		t.Fatalf("both: got %d alerts: %+v", len(got), got)
+	}
 }
 
 func TestEngineAlertFields(t *testing.T) {

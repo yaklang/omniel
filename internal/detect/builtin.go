@@ -203,25 +203,47 @@ func smbRemoteExecPipe(e *Event) (string, bool) {
 	})
 }
 
-// smbCreate runs match on SMB2 CREATE requests with the base file name.
-// It checks the SMB2 header in Raw (NetBIOS length, then the SMB2 header)
-// before decoding, since SMB2 field trees are costly to build.
+// smbCreate runs match on SMB2 CREATE requests with the base file name,
+// including CREATE commands inside compound PDUs. It checks the SMB2 header in
+// Raw (NetBIOS length, then the SMB2 header) before decoding, since SMB2 field
+// trees are costly to build.
 func smbCreate(e *Event, match func(name string, f map[string]any) (string, bool)) (string, bool) {
 	raw := e.Raw
-	if len(raw) < 21 || string(raw[4:8]) != "\xfeSMB" || raw[16] != 5 || raw[17] != 0 || raw[20]&1 != 0 {
+	if len(raw) < 21 || string(raw[4:8]) != "\xfeSMB" || raw[20]&1 != 0 {
 		return "", false
 	}
-	return e.Visit(func(f map[string]any) (string, bool) {
-		if f["Packet Name"] != "CREATE" || f["Response"] != false {
+	isCreate := raw[16] == 5 && raw[17] == 0
+	isCompound := len(raw) >= 28 && (raw[24]|raw[25]|raw[26]|raw[27]) != 0
+	if !isCreate && !isCompound {
+		return "", false
+	}
+	check := func(f map[string]any) (string, bool) {
+		if cmds := list(f["Commands"]); len(cmds) > 0 {
+			for _, cmd := range cmds {
+				if detail, ok := smbCreateCommand(cmd, match); ok {
+					return detail, true
+				}
+			}
 			return "", false
 		}
-		name, _ := f["File Name"].(string)
-		name = name[strings.LastIndexByte(name, '\\')+1:]
-		if name == "" {
-			return "", false
-		}
-		return match(name, f)
-	})
+		return smbCreateCommand(f, match)
+	}
+	if len(e.Session) > 0 {
+		return check(e.Session)
+	}
+	return e.Visit(check)
+}
+
+func smbCreateCommand(f map[string]any, match func(name string, f map[string]any) (string, bool)) (string, bool) {
+	if f["Packet Name"] != "CREATE" || f["Response"] != false {
+		return "", false
+	}
+	name, _ := f["File Name"].(string)
+	name = name[strings.LastIndexByte(name, '\\')+1:]
+	if name == "" {
+		return "", false
+	}
+	return match(name, f)
 }
 
 // cleartextCredentials inspects client commands only. The evidence names
