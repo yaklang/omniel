@@ -61,7 +61,8 @@ it into the editor). The last 50 revisions per scope are kept.
 The heartbeat response carries the effective version; a probe that runs
 another one fetches it and lays it over its local file and flags:
 
-- `capture.bpf`, `detect.rules` and `log.level` apply immediately;
+- `capture.bpf` (when `capture.interface` has not changed), `detect.rules` and
+  `log.level` apply immediately;
 - any other changed key is reported as pending a restart and applies on
   the next start;
 - a document that fails to decode or validate, or that changes

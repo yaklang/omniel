@@ -940,7 +940,10 @@ func TestBPFReplaceOnIdleRing(t *testing.T) {
 func TestBPFInboundOutboundUserSpace(t *testing.T) {
 	tx, rx := newTestVeth(t)
 	send := rawSender(t, tx)
-	// Long merged VLAN program forces user-space judge evaluation (exact=false).
+	// Offline program stays within BPF_MAXINSNS while the merged VLAN program
+	// exceeds BPF_MAXINSNS, forcing user-space judge evaluation (exact=false)
+	// regardless of net.core.optmem_max.
+	longVLAN := vlanPairs(10, 280)
 	matchFrame := withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), 10)
 
 	for _, tc := range []struct {
@@ -950,16 +953,27 @@ func TestBPFInboundOutboundUserSpace(t *testing.T) {
 		want     int
 		fanoutID uint16
 	}{
-		{"rx_inbound", rx, "inbound and " + vlanPairs(10, 100), 1, 28640},
-		{"rx_outbound", rx, "outbound and " + vlanPairs(10, 100), 0, 28641},
-		{"tx_outbound", tx, "outbound and " + vlanPairs(10, 100), 1, 28642},
-		{"tx_inbound", tx, "inbound and " + vlanPairs(10, 100), 0, 28643},
+		{"rx_inbound", rx, "inbound and " + longVLAN, 1, 28640},
+		{"rx_outbound", rx, "outbound and " + longVLAN, 0, 28641},
+		{"tx_outbound", tx, "outbound and " + longVLAN, 1, 28642},
+		{"tx_inbound", tx, "inbound and " + longVLAN, 0, 28643},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			offline, err := pcap.CompileBPFFilter(layers.LinkTypeEthernet, bpfSnapLen, tc.expr)
+			if err != nil {
+				t.Fatalf("offline compile: %v", err)
+			}
+			if len(offline) > unix.BPF_MAXINSNS {
+				t.Fatalf("offline prog len = %d, want <= %d", len(offline), unix.BPF_MAXINSNS)
+			}
 			col := &frameCollector{}
 			e, err := Open(Config{Interface: tc.iface, Cores: 1, FanoutID: tc.fanoutID, BPF: tc.expr, Options: Options{Packets: col}})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got := len(e.rings[0].filter.prog); got <= unix.BPF_MAXINSNS {
+				e.close()
+				t.Fatalf("merged prog len = %d, want > %d so kernel rejects regardless of optmem_max", got, unix.BPF_MAXINSNS)
 			}
 			if e.rings[0].exact {
 				e.close()
@@ -1016,19 +1030,85 @@ func TestCompileBPFRawLink(t *testing.T) {
 	}
 }
 
-func TestBPFRawInterface(t *testing.T) {
+var testWireGuardSeq atomic.Uint32
+
+// newTestWireGuard creates a fresh wireguard interface with a unique name
+// without deleting any pre-existing interface, and removes it only if creation
+// succeeded.
+func newTestWireGuard(t *testing.T) string {
+	t.Helper()
+	return newTestWireGuardWithSeq(t, &testWireGuardSeq)
+}
+
+func newTestWireGuardWithSeq(t *testing.T, counter *atomic.Uint32) string {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root for wireguard interface and AF_PACKET")
 	}
-	iface := fmt.Sprintf("omwg%04x", os.Getpid()&0xffff)
-	exec.Command("ip", "link", "del", iface).Run()
-	if out, err := exec.Command("ip", "link", "add", iface, "type", "wireguard").CombinedOutput(); err != nil {
-		t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+	pid := os.Getpid() & 0xffff
+	for attempt := 0; attempt < 32; attempt++ {
+		seq := counter.Add(1) & 0xff
+		iface := fmt.Sprintf("omwg%04x%02x", pid, seq)
+		if _, err := net.InterfaceByName(iface); err == nil {
+			continue
+		}
+		if out, err := exec.Command("ip", "link", "add", iface, "type", "wireguard").CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+		}
+		t.Cleanup(func() { exec.Command("ip", "link", "del", iface).Run() })
+		if out, err := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); err != nil {
+			t.Fatalf("ip link set %s up: %v %s", iface, err, out)
+		}
+		return iface
 	}
-	t.Cleanup(func() { exec.Command("ip", "link", "del", iface).Run() })
-	if out, err := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); err != nil {
-		t.Fatalf("ip link set %s up: %v %s", iface, err, out)
+	t.Fatal("could not allocate unique wireguard interface name")
+	return ""
+}
+
+func TestNewTestWireGuardPreservesExisting(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for dummy/wireguard interfaces")
 	}
+	var seq atomic.Uint32
+	pid := os.Getpid() & 0xffff
+	var existing string
+	for start := uint32(0x80); start < 0xf0; start++ {
+		cand := fmt.Sprintf("omwg%04x%02x", pid, (start+1)&0xff)
+		if _, err := net.InterfaceByName(cand); err == nil {
+			continue
+		}
+		out, err := exec.Command("ip", "link", "add", cand, "type", "dummy").CombinedOutput()
+		if err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Skipf("dummy interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+		}
+		seq.Store(start)
+		existing = cand
+		break
+	}
+	if existing == "" {
+		t.Fatal("could not create pre-existing dummy interface")
+	}
+	t.Cleanup(func() { exec.Command("ip", "link", "del", existing).Run() })
+	t.Cleanup(func() {
+		if _, err := net.InterfaceByName(existing); err != nil {
+			t.Errorf("pre-existing interface %s was deleted: %v", existing, err)
+		}
+	})
+
+	got := newTestWireGuardWithSeq(t, &seq)
+	if got == existing {
+		t.Fatalf("reused pre-existing interface %s", existing)
+	}
+}
+
+func TestBPFRawInterface(t *testing.T) {
+	iface := newTestWireGuard(t)
 
 	link, err := interfaceLink(iface)
 	if err != nil {

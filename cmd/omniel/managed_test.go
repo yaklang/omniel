@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -429,32 +430,156 @@ func TestApplyDefersBPFWhenInterfaceChanges(t *testing.T) {
 	}
 }
 
-// Switching from a raw (ARPHRD_NONE) interface to an Ethernet interface with a
-// VLAN filter must succeed and defer capture.bpf until restart; returning to
-// the running interface resumes hot-reloading capture.bpf.
-func TestApplyDefersBPFOnLiveInterfaceSwitch(t *testing.T) {
+var testLinkSeq atomic.Uint32
+
+// newTestWireGuard creates a fresh wireguard interface with a unique name
+// without deleting any pre-existing interface, and removes it only if creation
+// succeeded.
+func newTestWireGuard(t *testing.T, counter *atomic.Uint32) string {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root for wireguard/veth interfaces and AF_PACKET")
 	}
 	pid := os.Getpid() & 0xffff
-	wg := fmt.Sprintf("omwg%04x", pid)
-	tx := fmt.Sprintf("omtx%04x", pid)
-	rx := fmt.Sprintf("omrx%04x", pid)
-	exec.Command("ip", "link", "del", wg).Run()
-	exec.Command("ip", "link", "del", tx).Run()
-	if out, err := exec.Command("ip", "link", "add", wg, "type", "wireguard").CombinedOutput(); err != nil {
-		t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+	for attempt := 0; attempt < 32; attempt++ {
+		seq := counter.Add(1) & 0xff
+		wg := fmt.Sprintf("omwg%04x%02x", pid, seq)
+		if _, err := net.InterfaceByName(wg); err == nil {
+			continue
+		}
+		if out, err := exec.Command("ip", "link", "add", wg, "type", "wireguard").CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+		}
+		t.Cleanup(func() { exec.Command("ip", "link", "del", wg).Run() })
+		if out, err := exec.Command("ip", "link", "set", wg, "up").CombinedOutput(); err != nil {
+			t.Fatalf("ip link set %s up: %v %s", wg, err, out)
+		}
+		return wg
 	}
-	t.Cleanup(func() { exec.Command("ip", "link", "del", wg).Run() })
-	if out, err := exec.Command("ip", "link", "add", tx, "type", "veth", "peer", "name", rx).CombinedOutput(); err != nil {
-		t.Fatalf("ip link add veth: %v %s", err, out)
+	t.Fatal("could not allocate unique wireguard interface name")
+	return ""
+}
+
+// newTestVeth creates a fresh veth pair with unique names without deleting any
+// pre-existing interface, and removes it only if creation succeeded.
+func newTestVeth(t *testing.T, counter *atomic.Uint32) (tx, rx string) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for wireguard/veth interfaces and AF_PACKET")
 	}
-	t.Cleanup(func() { exec.Command("ip", "link", "del", tx).Run() })
-	for _, name := range []string{wg, tx, rx} {
-		if out, err := exec.Command("ip", "link", "set", name, "up").CombinedOutput(); err != nil {
-			t.Fatalf("ip link set %s up: %v %s", name, err, out)
+	pid := os.Getpid() & 0xffff
+	for attempt := 0; attempt < 32; attempt++ {
+		seq := counter.Add(1) & 0xff
+		a := fmt.Sprintf("om%04x%02xa", pid, seq)
+		b := fmt.Sprintf("om%04x%02xb", pid, seq)
+		if _, err := net.InterfaceByName(a); err == nil {
+			continue
+		}
+		if _, err := net.InterfaceByName(b); err == nil {
+			continue
+		}
+		if out, err := exec.Command("ip", "link", "add", a, "type", "veth", "peer", "name", b).CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Fatalf("ip link add %s/%s: %v %s", a, b, err, out)
+		}
+		t.Cleanup(func() { exec.Command("ip", "link", "del", a).Run() })
+		for _, name := range []string{a, b} {
+			os.WriteFile("/proc/sys/net/ipv6/conf/"+name+"/disable_ipv6", []byte("1"), 0)
+			if out, err := exec.Command("ip", "link", "set", name, "up").CombinedOutput(); err != nil {
+				t.Fatalf("ip link set %s up: %v %s", name, err, out)
+			}
+		}
+		return a, b
+	}
+	t.Fatal("could not allocate unique veth names")
+	return "", ""
+}
+
+func TestManagedTestLinksPreserveExisting(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for dummy/wireguard/veth interfaces")
+	}
+	pid := os.Getpid() & 0xffff
+	addDummy := func(name string) bool {
+		if _, err := net.InterfaceByName(name); err == nil {
+			return false
+		}
+		out, err := exec.Command("ip", "link", "add", name, "type", "dummy").CombinedOutput()
+		if err != nil {
+			if strings.Contains(string(out), "File exists") {
+				return false
+			}
+			t.Skipf("dummy interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+		}
+		t.Cleanup(func() { exec.Command("ip", "link", "del", name).Run() })
+		t.Cleanup(func() {
+			if _, err := net.InterfaceByName(name); err != nil {
+				t.Errorf("pre-existing interface %s was deleted: %v", name, err)
+			}
+		})
+		return true
+	}
+
+	var wgSeq atomic.Uint32
+	var existingWG string
+	for start := uint32(0x80); start < 0xb0; start++ {
+		cand := fmt.Sprintf("omwg%04x%02x", pid, (start+1)&0xff)
+		if addDummy(cand) {
+			wgSeq.Store(start)
+			existingWG = cand
+			break
 		}
 	}
+	if existingWG == "" {
+		t.Fatal("could not create pre-existing dummy interface for wireguard")
+	}
+
+	var vethSeq atomic.Uint32
+	var existingTX, existingRX string
+	for start := uint32(0xb0); start < 0xf0; start++ {
+		candTX := fmt.Sprintf("om%04x%02xa", pid, (start+1)&0xff)
+		candRX := fmt.Sprintf("om%04x%02xb", pid, (start+2)&0xff)
+		if _, err := net.InterfaceByName(candTX); err == nil {
+			continue
+		}
+		if _, err := net.InterfaceByName(candRX); err == nil {
+			continue
+		}
+		if !addDummy(candTX) {
+			continue
+		}
+		if !addDummy(candRX) {
+			continue
+		}
+		vethSeq.Store(start)
+		existingTX, existingRX = candTX, candRX
+		break
+	}
+	if existingTX == "" || existingRX == "" {
+		t.Fatal("could not create pre-existing dummy interfaces for veth")
+	}
+
+	tx, rx := newTestVeth(t, &vethSeq)
+	if tx == existingTX || rx == existingRX {
+		t.Fatalf("reused pre-existing veth interface (%s, %s)", tx, rx)
+	}
+	wg := newTestWireGuard(t, &wgSeq)
+	if wg == existingWG {
+		t.Fatalf("reused pre-existing wireguard interface %s", wg)
+	}
+}
+
+// Switching from a raw (ARPHRD_NONE) interface to an Ethernet interface with a
+// VLAN filter must succeed and defer capture.bpf until restart; returning to
+// the running interface resumes hot-reloading capture.bpf.
+func TestApplyDefersBPFOnLiveInterfaceSwitch(t *testing.T) {
+	wg := newTestWireGuard(t, &testLinkSeq)
+	_, rx := newTestVeth(t, &testLinkSeq)
 
 	eng, err := capture.Open(capture.Config{Interface: wg, Cores: 1, FanoutID: 28645, BPF: "not udp port 53"})
 	if err != nil {
