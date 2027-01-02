@@ -3,6 +3,7 @@ package schema
 import (
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -374,9 +375,18 @@ func mapLDAP(c *msg) {
 	}
 }
 
+// mysqlPreparedKeyBit separates prepared-statement TransactionIDs from classic
+// MySQL's per-connection Transaction ID counter in Mapper.open.
+const mysqlPreparedKeyBit = uint64(1) << 63
+
 // MySQL pairs by shark's per-connection transaction counter: transaction 0
-// is the login, then one per command.
+// is the login, then one per command. Binary prepared statements carry their
+// decoded fields in Session with Profile "prepared" and pair by TransactionID.
 func mapMySQL(c *msg) {
+	if str(c.e.Session["Profile"]) == "prepared" {
+		mapMySQLPrepared(c)
+		return
+	}
 	meta, _ := c.e.Metadata.(map[string]any)
 	layout := str(meta["Layout Context"])
 	if layout == "" {
@@ -420,6 +430,56 @@ func mapMySQL(c *msg) {
 		r.Rows, r.AffectedRows = num(meta["Row Count"]), num(meta["Affected Rows"])
 		c.emit(r)
 	}
+}
+
+func mapMySQLPrepared(c *msg) {
+	s := c.e.Session
+	id := c.e.TransactionID
+	if id == 0 {
+		id = c.e.ResponseTo
+	}
+	id |= mysqlPreparedKeyBit
+	if cmd := str(s["Command"]); cmd != "" {
+		arg := str(s["SQL"])
+		if arg == "" {
+			if v, ok := s["Statement ID"]; ok {
+				arg = strconv.FormatUint(num(v), 10)
+			}
+		}
+		r := &MySQL{Meta: c.meta, Command: cmd, Arg: arg}
+		if v, ok := s["Response Expected"]; ok && !boolean(v) || str(s["Next Phase"]) == "command" {
+			c.emit(r)
+			return
+		}
+		c.keep(id, r)
+		return
+	}
+	r, _ := c.take("mysql", id).(*MySQL)
+	// When CLIENT_DEPRECATE_EOF is negotiated and a prepared statement has
+	// parameters but no result columns, shark ends the response with
+	// Next Phase == "command" without setting Response Complete.
+	complete := boolean(s["Response Complete"]) || str(s["Next Phase"]) == "command"
+	if !complete {
+		if r != nil {
+			c.keep(id, r)
+		}
+		return
+	}
+	if r == nil {
+		r = &MySQL{Meta: c.reply()}
+		if v, ok := s["Statement ID"]; ok {
+			r.Arg = strconv.FormatUint(num(v), 10)
+		}
+	}
+	_, failed := s["Error Code"]
+	r.ErrorCode = uint16(num(s["Error Code"]))
+	r.Success = !failed && r.ErrorCode == 0
+	if !r.Success {
+		r.ErrorMsg = str(s["Error Message"])
+	}
+	r.Rows = num(s["Rows Observed"])
+	r.AffectedRows = num(s["Affected Rows"])
+	c.emit(r)
 }
 
 // A PostgreSQL row is one cycle of shark's (TransactionID): the startup
