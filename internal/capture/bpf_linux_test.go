@@ -936,3 +936,53 @@ func TestBPFReplaceOnIdleRing(t *testing.T) {
 		}
 	}
 }
+
+func TestBPFInboundOutboundUserSpace(t *testing.T) {
+	tx, rx := newTestVeth(t)
+	send := rawSender(t, tx)
+	// Long merged VLAN program forces user-space judge evaluation (exact=false).
+	matchFrame := withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), 10)
+
+	for _, tc := range []struct {
+		name     string
+		iface    string
+		expr     string
+		want     int
+		fanoutID uint16
+	}{
+		{"rx_inbound", rx, "inbound and " + vlanPairs(10, 100), 1, 28640},
+		{"rx_outbound", rx, "outbound and " + vlanPairs(10, 100), 0, 28641},
+		{"tx_outbound", tx, "outbound and " + vlanPairs(10, 100), 1, 28642},
+		{"tx_inbound", tx, "inbound and " + vlanPairs(10, 100), 0, 28643},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: tc.iface, Cores: 1, FanoutID: tc.fanoutID, BPF: tc.expr, Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.rings[0].exact {
+				e.close()
+				t.Fatalf("expected user-space judge (exact=false), got exact=true (prog len %d)", len(e.rings[0].filter.prog))
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+
+			send(matchFrame)
+			for deadline := time.Now().Add(2 * time.Second); col.count() < tc.want && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if got := col.count(); got != tc.want {
+				t.Fatalf("captured %d frames, want %d", got, tc.want)
+			}
+		})
+	}
+}

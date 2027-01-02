@@ -154,11 +154,11 @@ func TestMergeVLANFilterEquivalent(t *testing.T) {
 				if tagged {
 					ref = offloaded
 				}
-				want := runBPF(ref, pkt, uint32(len(pkt)), tagged, tci)
-				if got := runBPF(merged, pkt, uint32(len(pkt)), tagged, tci); got != want {
+				want := runBPF(ref, pkt, uint32(len(pkt)), tagged, tci, 0)
+				if got := runBPF(merged, pkt, uint32(len(pkt)), tagged, tci, 0); got != want {
 					t.Fatalf("tagged %v tci %#x frame %x: merged %v, want %v", tagged, tci, pkt, got, want)
 				}
-				if got := runBPF(loose, pkt, uint32(len(pkt)), tagged, tci); got != (want || tagged) {
+				if got := runBPF(loose, pkt, uint32(len(pkt)), tagged, tci, 0); got != (want || tagged) {
 					t.Fatalf("tagged %v tci %#x frame %x: loose %v, merged %v", tagged, tci, pkt, got, want)
 				}
 				if want {
@@ -194,7 +194,7 @@ func TestMergeVLANFilterNoScratch(t *testing.T) {
 	}
 	for _, tagged := range []bool{false, true} {
 		for _, pkt := range [][]byte{{1, 0, 0, 0, 0}, {0, 0, 0, 0, 1}} {
-			if got := runBPF(merged, pkt, uint32(len(pkt)), tagged, 0); got != (tagged == (pkt[0] == 1)) {
+			if got := runBPF(merged, pkt, uint32(len(pkt)), tagged, 0, 0); got != (tagged == (pkt[0] == 1)) {
 				t.Errorf("tagged %v frame %v: %v", tagged, pkt, got)
 			}
 		}
@@ -213,7 +213,7 @@ func TestAssembleBPFLongBranches(t *testing.T) {
 		}
 		p = append(p, bpfNode{ins: unix.SockFilter{Code: unix.BPF_RET, K: 1}}, bpfNode{ins: unix.SockFilter{Code: unix.BPF_RET}})
 		prog := assembleBPF(p)
-		if !runBPF(prog, []byte{1}, uint32(len([]byte{1})), false, 0) || runBPF(prog, []byte{0}, uint32(len([]byte{0})), false, 0) {
+		if !runBPF(prog, []byte{1}, uint32(len([]byte{1})), false, 0, 0) || runBPF(prog, []byte{0}, uint32(len([]byte{0})), false, 0, 0) {
 			t.Errorf("pad %d: wrong branch taken", pad)
 		}
 	}
@@ -384,7 +384,7 @@ func TestJudge(t *testing.T) {
 	}
 	is := func(j *judge, ts int64, k byte, want bool) {
 		t.Helper()
-		if got := j.accepts(ts, []byte{k}, 1, false, 0); got != want {
+		if got := j.accepts(ts, []byte{k}, 1, false, 0, 0); got != want {
 			t.Errorf("frame %d at %d: %v, want %v", k, ts, got, want)
 		}
 	}
@@ -462,5 +462,94 @@ func TestJudge(t *testing.T) {
 	s, ok = settle(old(after).start(ret(3)).finish(true), 9)
 	if !ok || s == nil || len(s.epochs) != 2 {
 		t.Fatalf("two replacements: settled to %v, %v", s, ok)
+	}
+}
+
+func TestRunBPFPktType(t *testing.T) {
+	udp53 := udpFrame(t, "10.0.0.1", "10.0.0.2", 40001, 53, []byte("a"))
+	udp80 := udpFrame(t, "10.0.0.1", "10.0.0.2", 40001, 80, []byte("a"))
+
+	for _, tc := range []struct {
+		expr    string
+		frame   []byte
+		pktType uint8
+		want    bool
+	}{
+		{"inbound", udp53, unix.PACKET_HOST, true},
+		{"inbound", udp53, unix.PACKET_BROADCAST, true},
+		{"inbound", udp53, unix.PACKET_OUTGOING, false},
+		{"outbound", udp53, unix.PACKET_HOST, false},
+		{"outbound", udp53, unix.PACKET_OUTGOING, true},
+		{"not outbound", udp53, unix.PACKET_HOST, true},
+		{"not outbound", udp53, unix.PACKET_OUTGOING, false},
+		{"not inbound", udp53, unix.PACKET_HOST, false},
+		{"not inbound", udp53, unix.PACKET_OUTGOING, true},
+		{"inbound or udp port 53", udp53, unix.PACKET_OUTGOING, true},
+		{"inbound or udp port 53", udp80, unix.PACKET_OUTGOING, false},
+		{"inbound or udp port 53", udp80, unix.PACKET_HOST, true},
+	} {
+		prog, err := compileBPF(layers.LinkTypeEthernet, tc.expr)
+		if err != nil {
+			t.Fatalf("compileBPF(%q): %v", tc.expr, err)
+		}
+		if err := checkJudgeBPF(prog); err != nil {
+			t.Fatalf("checkJudgeBPF(%q): %v", tc.expr, err)
+		}
+		if got := runBPF(prog, tc.frame, uint32(len(tc.frame)), false, 0, tc.pktType); got != tc.want {
+			t.Errorf("runBPF(%q, pktType=%d) = %v, want %v", tc.expr, tc.pktType, got, tc.want)
+		}
+	}
+}
+
+func TestSetFilterRejectsUnsupportedAncillary(t *testing.T) {
+	fd, err := scratchSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+
+	// An unimplemented ancillary load (SKF_AD_OFF + SKF_AD_IFINDEX = 0xfffff008).
+	const skfADIfindex = skfADOff + 8
+	unsupported := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: skfADIfindex},
+		{Code: unix.BPF_RET | unix.BPF_K, K: bpfSnapLen},
+	}
+	if err := checkJudgeBPF(unsupported); err == nil {
+		t.Fatal("checkJudgeBPF accepted unsupported ancillary load")
+	}
+
+	// Entering user-space evaluation on ENOMEM must fail without installing a judge.
+	r := &ring{fd: fd, link: layers.LinkTypeEthernet}
+	if err := r.setFilter(dropAll); err != nil {
+		t.Fatal(err)
+	}
+	overLimit := append(slices.Clone(unsupported), make([]unix.SockFilter, unix.BPF_MAXINSNS)...)
+	if err := r.setFilter(bpfFilter{prog: overLimit}); err == nil {
+		t.Fatal("setFilter accepted unsupported ancillary load on ENOMEM")
+	}
+	if r.judge.Load() != nil {
+		t.Fatal("judge was installed despite rejected ancillary load")
+	}
+
+	// Entering user-space evaluation on ENOMEM must fail if the existing filter
+	// itself uses an unsupported ancillary load.
+	r.filter = bpfFilter{prog: unsupported}
+	validOverLimit := make([]unix.SockFilter, unix.BPF_MAXINSNS+1)
+	if err := r.setFilter(bpfFilter{prog: validOverLimit}); err == nil {
+		t.Fatal("setFilter accepted ENOMEM fallback when existing filter uses unsupported ancillary load")
+	}
+	if r.judge.Load() != nil {
+		t.Fatal("judge was installed despite unsupported existing filter")
+	}
+	r.filter = dropAll
+
+	// Replacing a filter while a judge is already active must reject it before modifying the judge.
+	active := newJudge(dropAll.prog, time.Now())
+	r.judge.Store(active)
+	if err := r.setFilter(bpfFilter{prog: unsupported}); err == nil {
+		t.Fatal("setFilter accepted unsupported ancillary load with active judge")
+	}
+	if r.judge.Load() != active {
+		t.Fatal("active judge was modified despite rejected ancillary load")
 	}
 }

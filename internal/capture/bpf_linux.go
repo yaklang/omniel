@@ -75,6 +75,11 @@ func compileBPFForInterface(iface string, link layers.LinkType, expr string, req
 	if err != nil {
 		return bpfFilter{}, fmt.Errorf("BPF %q: %w", expr, err)
 	}
+	if len(merged) > unix.BPF_MAXINSNS {
+		if err := checkJudgeBPF(merged); err != nil {
+			return bpfFilter{}, fmt.Errorf("BPF %q: %w", expr, err)
+		}
+	}
 	return bpfFilter{prog: merged, loose: acceptOffloaded(inline)}, nil
 }
 
@@ -220,12 +225,21 @@ func (r *ring) attach(f []unix.SockFilter) error {
 func (r *ring) setFilter(f bpfFilter) error {
 	before := r.judge.Load()
 	if before != nil {
+		if err := checkJudgeBPF(f.prog); err != nil {
+			return err
+		}
 		r.judge.Store(before.start(f.prog))
 	}
 	kernel, err := f.prog, r.attach(f.prog)
 	exact, detached := true, false
 	if errors.Is(err, unix.ENOMEM) {
 		if before == nil {
+			if err := checkJudgeBPF(r.filter.prog); err != nil {
+				return err
+			}
+			if err := checkJudgeBPF(f.prog); err != nil {
+				return err
+			}
 			// Frames from before the current filter are trusted. Let those still
 			// in the kernel pass its filter before that is detached.
 			time.Sleep(time.Until(r.attached.Add(filterSettle)))

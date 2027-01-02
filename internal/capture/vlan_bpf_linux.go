@@ -7,9 +7,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Linux classic BPF ancillary data offsets (SKF_AD_OFF + SKF_AD_VLAN_*).
+// Linux classic BPF ancillary data offsets (SKF_AD_OFF + SKF_AD_*).
 const (
 	skfADOff            = uint32(0xfffff000)
+	skfADPktType        = uint32(0xfffff004)
 	skfADVlanTag        = uint32(0xfffff02c)
 	skfADVlanTagPresent = uint32(0xfffff030)
 	vlanVIDMask         = uint32(0x0fff)
