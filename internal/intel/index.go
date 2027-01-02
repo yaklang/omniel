@@ -174,3 +174,31 @@ func absoluteURL(v string) (urlKey, bool) {
 	}
 	return urlKey{u.Scheme, authority(u.Host, u.Scheme), u.RequestURI()}, true
 }
+
+// targetHost extracts the observed authority and normalized domain name from
+// an absolute-form request target or a CONNECT authority-form target.
+func targetHost(method, target string) (observed, name string) {
+	if target == "" || target[0] == '/' || target == "*" {
+		return "", ""
+	}
+	if strings.Contains(target, "://") {
+		u, err := url.Parse(target)
+		if err != nil || u.Host == "" {
+			return "", ""
+		}
+		if h := domain(u.Hostname()); h != "" {
+			return u.Host, h
+		}
+		return "", ""
+	}
+	if method == "CONNECT" {
+		u, err := url.Parse("http://" + target)
+		if err != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return "", ""
+		}
+		if h := domain(u.Hostname()); h != "" {
+			return target, h
+		}
+	}
+	return "", ""
+}

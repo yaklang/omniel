@@ -2,7 +2,10 @@ package intel
 
 import (
 	"bytes"
+	"encoding/base64"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -233,3 +236,270 @@ type eventFunc func(core int, e *shark.Event) error
 func (f eventFunc) WriteEvent(core int, e *shark.Event) error { return f(core, e) }
 func (eventFunc) WriteFlow(int, *pipeline.FlowRecord) error   { return nil }
 func (eventFunc) Close() error                                { return nil }
+
+func TestDoHAndIPPReplay(t *testing.T) {
+	const (
+		dnsQuestion = "\x01a\x05query\x04test\x00\x00\x01\x00\x01"
+		dnsQuery    = "\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + dnsQuestion
+		dnsAnswer   = "\x00\x00\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + dnsQuestion +
+			"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x10"
+		ippPayload = "\x02\x00\x00\x0b\x00\x00\x00\x01\x03"
+	)
+	dnsB64 := base64.RawURLEncoding.EncodeToString([]byte(dnsQuery))
+
+	var h2Post bytes.Buffer
+	h2Post.WriteString(http2.ClientPreface)
+	fr := http2.NewFramer(&h2Post, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	enc.WriteField(hpack.HeaderField{Name: ":method", Value: "POST"})
+	enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+	enc.WriteField(hpack.HeaderField{Name: ":authority", Value: "sub.omniel.test"})
+	enc.WriteField(hpack.HeaderField{Name: ":path", Value: "/dns-query"})
+	enc.WriteField(hpack.HeaderField{Name: "content-type", Value: "application/dns-message"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fr.WriteData(1, true, []byte(dnsQuery)); err != nil {
+		t.Fatal(err)
+	}
+
+	type segment struct {
+		fromServer bool
+		payload    []byte
+	}
+	for _, c := range []struct {
+		name      string
+		wantProto string
+		segments  []segment
+		want      []string
+	}{
+		{
+			name:      "http1 doh get",
+			wantProto: "doh",
+			segments: []segment{
+				{payload: []byte(fmt.Sprintf("GET /lookup?dns=%s HTTP/1.1\r\nHost: sub.omniel.test\r\n\r\n", dnsB64))},
+			},
+			want: []string{"host", "url", "query"},
+		},
+		{
+			name:      "http1 doh post and response",
+			wantProto: "doh",
+			segments: []segment{
+				{payload: []byte(fmt.Sprintf("POST /dns-query HTTP/1.1\r\nHost: sub.omniel.test\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n%s", len(dnsQuery), dnsQuery))},
+				{fromServer: true, payload: []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n%s", len(dnsAnswer), dnsAnswer))},
+			},
+			want: []string{"host", "url", "query", "answer"},
+		},
+		{
+			name:      "http2 doh post",
+			wantProto: "doh",
+			segments: []segment{
+				{payload: h2Post.Bytes()},
+			},
+			want: []string{"host", "url", "query"},
+		},
+		{
+			name:      "http1 ipp post",
+			wantProto: "ipp",
+			segments: []segment{
+				{payload: []byte(fmt.Sprintf("POST /ipp/print HTTP/1.1\r\nHost: sub.omniel.test\r\nContent-Type: application/ipp\r\nContent-Length: %d\r\n\r\n%s", len(ippPayload), ippPayload))},
+			},
+			want: []string{"host", "url"},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t,
+				"domain", "omniel.test",
+				"domain", "query.test",
+				"ip", "192.0.2.16",
+				"url", "http://sub.omniel.test/lookup?dns="+dnsB64,
+				"url", "http://sub.omniel.test/dns-query",
+				"url", "http://sub.omniel.test/ipp/print",
+			)
+			matchedProto := 0
+			sink := eventFunc(func(core int, e *shark.Event) error {
+				if e.Protocol == c.wantProto && e.Status == "decoded" {
+					matchedProto++
+				}
+				return g.WriteEvent(core, e)
+			})
+			w, err := capture.NewWorker(0, capture.Options{Events: sink, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := time.Unix(1800000000, 0)
+			var seq [2]uint32
+			seq[0], seq[1] = 1, 1
+			for _, seg := range c.segments {
+				srcIP, dstIP := net.IPv4(198, 51, 100, 1), net.IPv4(192, 0, 2, 9)
+				srcPort, dstPort := layers.TCPPort(44000), layers.TCPPort(80)
+				dir := 0
+				if seg.fromServer {
+					srcIP, dstIP = dstIP, srcIP
+					srcPort, dstPort = dstPort, srcPort
+					dir = 1
+				}
+				ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+				tcp := &layers.TCP{SrcPort: srcPort, DstPort: dstPort, Seq: seq[dir], Ack: seq[1-dir], ACK: true, PSH: true, Window: 65535}
+				tcp.SetNetworkLayerForChecksum(ip)
+				buf := gopacket.NewSerializeBuffer()
+				if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(seg.payload)); err != nil {
+					t.Fatal(err)
+				}
+				wire := buf.Bytes()
+				w.Feed(wire, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+				seq[dir] += uint32(len(seg.payload))
+				ts = ts.Add(time.Millisecond)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if matchedProto == 0 {
+				t.Fatalf("expected at least one decoded %q event", c.wantProto)
+			}
+			r.check(t, c.want...)
+		})
+	}
+}
+
+func TestRequestTargetDomainReplay(t *testing.T) {
+	var h2Abs bytes.Buffer
+	h2Abs.WriteString(http2.ClientPreface)
+	fr := http2.NewFramer(&h2Abs, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	enc.WriteField(hpack.HeaderField{Name: ":method", Value: "GET"})
+	enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+	enc.WriteField(hpack.HeaderField{Name: ":authority", Value: "other.example"})
+	enc.WriteField(hpack.HeaderField{Name: ":path", Value: "http://sub.target.test/p"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"http11 absolute", []byte("GET http://sub.target.test/p HTTP/1.1\r\nHost: other.example\r\n\r\n")},
+		{"http10 absolute", []byte("GET http://sub.target.test/p HTTP/1.0\r\n\r\n")},
+		{"http11 connect", []byte("CONNECT sub.target.test:443 HTTP/1.1\r\nHost: other.example\r\n\r\n")},
+		{"http10 connect", []byte("CONNECT sub.target.test:443 HTTP/1.0\r\n\r\n")},
+		{"http2 absolute", h2Abs.Bytes()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t, "domain", "target.test")
+			w, err := capture.NewWorker(0, capture.Options{Events: g, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 9)}
+			tcp := &layers.TCP{SrcPort: 44000, DstPort: 80, Seq: 1, ACK: true, PSH: true, Window: 65535}
+			tcp.SetNetworkLayerForChecksum(ip)
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(c.payload)); err != nil {
+				t.Fatal(err)
+			}
+			wire := buf.Bytes()
+			w.Feed(wire, gopacket.CaptureInfo{Timestamp: time.Unix(1800000000, 0), CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, "host")
+		})
+	}
+}
+
+func TestLongDomainSuffixReplay(t *testing.T) {
+	longHost := strings.Repeat("a", 250) + ".omniel.test"
+
+	// Build a minimal RFC 1035 DNS query whose escaped presentation name exceeds 254 bytes.
+	var dnsWire bytes.Buffer
+	dnsWire.Write([]byte{0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	dnsWire.WriteByte(32)
+	dnsWire.Write(bytes.Repeat([]byte{0x01}, 32))
+	dnsWire.WriteByte(32)
+	dnsWire.Write(bytes.Repeat([]byte{0x01}, 32))
+	dnsWire.Write([]byte{6, 'o', 'm', 'n', 'i', 'e', 'l', 4, 't', 'e', 's', 't', 0, 0x00, 0x01, 0x00, 0x01})
+
+	// Build a minimal HTTP/2 request with a >254-byte :authority.
+	var h2Long bytes.Buffer
+	h2Long.WriteString(http2.ClientPreface)
+	fr := http2.NewFramer(&h2Long, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	enc.WriteField(hpack.HeaderField{Name: ":method", Value: "GET"})
+	enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+	enc.WriteField(hpack.HeaderField{Name: ":authority", Value: longHost})
+	enc.WriteField(hpack.HeaderField{Name: ":path", Value: "/"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a minimal TLS ClientHello with a >254-byte SNI.
+	sniLen := len(longHost)
+	ext := []byte{
+		0x00, 0x00, byte((sniLen + 5) >> 8), byte(sniLen + 5),
+		byte((sniLen + 3) >> 8), byte(sniLen + 3),
+		0x00, byte(sniLen >> 8), byte(sniLen),
+	}
+	ext = append(ext, longHost...)
+	hello := append([]byte{0x03, 0x03}, make([]byte, 32)...) // TLS 1.2 legacy version + random
+	hello = append(hello, 0x00, 0x00, 0x02, 0xc0, 0x2b, 0x01, 0x00, byte(len(ext)>>8), byte(len(ext)))
+	hello = append(hello, ext...)
+	hs := append([]byte{0x01, byte(len(hello) >> 16), byte(len(hello) >> 8), byte(len(hello))}, hello...)
+	tlsRec := append([]byte{22, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+
+	for _, c := range []struct {
+		name    string
+		udp     bool
+		dstPort uint16
+		payload []byte
+		want    string
+	}{
+		{"dns escaped label", true, 53, dnsWire.Bytes(), "query"},
+		{"http11 long host", false, 80, []byte("GET / HTTP/1.1\r\nHost: " + longHost + "\r\n\r\n"), "host"},
+		{"http2 long authority", false, 80, h2Long.Bytes(), "host"},
+		{"tls long sni", false, 443, tlsRec, "sni"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t, "domain", "omniel.test")
+			w, err := capture.NewWorker(0, capture.Options{Events: g, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ip := &layers.IPv4{Version: 4, TTL: 64, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 9)}
+			var transport gopacket.SerializableLayer
+			if c.udp {
+				ip.Protocol = layers.IPProtocolUDP
+				u := &layers.UDP{SrcPort: 40000, DstPort: layers.UDPPort(c.dstPort)}
+				u.SetNetworkLayerForChecksum(ip)
+				transport = u
+			} else {
+				ip.Protocol = layers.IPProtocolTCP
+				tc := &layers.TCP{SrcPort: 44000, DstPort: layers.TCPPort(c.dstPort), Seq: 1, ACK: true, PSH: true, Window: 65535}
+				tc.SetNetworkLayerForChecksum(ip)
+				transport = tc
+			}
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, transport, gopacket.Payload(c.payload)); err != nil {
+				t.Fatal(err)
+			}
+			wire := buf.Bytes()
+			w.Feed(wire, gopacket.CaptureInfo{Timestamp: time.Unix(1800000000, 0), CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, c.want)
+		})
+	}
+}

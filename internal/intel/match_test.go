@@ -310,3 +310,301 @@ func TestHTTP2RequestHosts(t *testing.T) {
 	}})
 	r.check(t, "host", "host", "url")
 }
+
+func TestDoHAndIPP(t *testing.T) {
+	g, r := engine(t,
+		"domain", "omniel.test",
+		"domain", "query.test",
+		"ip", "192.0.2.16",
+		"url", "http://sub.omniel.test/dns-query",
+		"url", "http://sub.omniel.test/ipp/print",
+	)
+
+	// Decoded HTTP/1.1 IPP request matches HTTP indicators.
+	ippReq := map[string]any{
+		"FirstLine": map[string]any{"Method": "POST", "Path": "/ipp/print"},
+		"Headers":   []any{"Host: sub.omniel.test"},
+	}
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "ipp",
+		Status:   "decoded",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Request": ippReq}},
+	})
+	r.check(t, "host", "url")
+
+	// Non-decoded IPP events are ignored.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "ipp",
+		Status:   "malformed",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Request": ippReq}},
+	})
+	r.check(t)
+
+	// Decoded HTTP/1.1 DoH request matches HTTP and embedded DNS indicators.
+	dohReq := map[string]any{
+		"FirstLine": map[string]any{"Method": "POST", "Path": "/dns-query"},
+		"Headers":   []any{"Host: sub.omniel.test"},
+	}
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Request": dohReq}},
+		Session: map[string]any{
+			"HTTP Version": "1.1",
+			"DNS": map[string]any{
+				"Response":  false,
+				"Questions": []map[string]any{{"Name": "a.query.test"}},
+			},
+		},
+	})
+	r.check(t, "host", "url", "query")
+
+	// Decoded HTTP/1.1 DoH response matches embedded DNS answer IPs.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Response": map[string]any{}}},
+		Session: map[string]any{
+			"HTTP Version": "1.1",
+			"DNS": map[string]any{
+				"Response": true,
+				"Answers":  []map[string]any{{"Address": "192.0.2.16"}},
+			},
+		},
+	})
+	r.check(t, "answer")
+
+	// Decoded HTTP/2 DoH request matches HTTP/2 headers and embedded DNS.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Session: map[string]any{
+			"HTTP Version": "2",
+			"Header Kind":  "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "POST"},
+				{"Name": ":scheme", "Value": "http"},
+				{"Name": ":authority", "Value": "sub.omniel.test"},
+				{"Name": ":path", "Value": "/dns-query"},
+			},
+			"DNS": map[string]any{
+				"Response":  false,
+				"Questions": []map[string]any{{"Name": "a.query.test"}},
+			},
+		},
+	})
+	r.check(t, "host", "url", "query")
+
+	// Decoded HTTP/2 DoH DATA frame with DNS payload only matches DNS.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Session: map[string]any{
+			"HTTP Version": "2",
+			"DNS": map[string]any{
+				"Response": true,
+				"Answers":  []map[string]any{{"Address": "192.0.2.16"}},
+			},
+		},
+	})
+	r.check(t, "answer")
+}
+
+func TestRequestTargetDomain(t *testing.T) {
+	g, r := engine(t, "domain", "target.test")
+
+	httpEvent := func(method, path string, headers ...any) *shark.Event {
+		return &shark.Event{
+			Protocol: "http",
+			Status:   "decoded",
+			Fields: map[string]any{
+				"Message": map[string]any{
+					"HTTP Request": map[string]any{
+						"FirstLine": map[string]any{"Method": method, "Path": path},
+						"Headers":   headers,
+					},
+				},
+			},
+		}
+	}
+
+	// Absolute-form HTTP/1.1 with unrelated Host matches target domain.
+	g.WriteEvent(0, httpEvent("GET", "http://sub.target.test/p", "Host: other.example"))
+	r.check(t, "host")
+
+	// Absolute-form HTTP/1.0 without Host matches target domain.
+	g.WriteEvent(0, httpEvent("GET", "https://sub.target.test:8443/p"))
+	r.check(t, "host")
+
+	// Absolute-form with matching Host deduplicates the domain match.
+	g.WriteEvent(0, httpEvent("GET", "http://sub.target.test:80/p", "Host: SUB.TARGET.TEST."))
+	r.check(t, "host")
+
+	// CONNECT authority-form with unrelated or absent Host matches target domain.
+	g.WriteEvent(0, httpEvent("CONNECT", "sub.target.test:443", "Host: other.example"))
+	r.check(t, "host")
+	g.WriteEvent(0, httpEvent("CONNECT", "sub.target.test:443"))
+	r.check(t, "host")
+
+	// CONNECT with matching Host deduplicates the domain match.
+	g.WriteEvent(0, httpEvent("CONNECT", "sub.target.test:443", "Host: sub.target.test:443"))
+	r.check(t, "host")
+
+	// Asterisk-form OPTIONS does not match.
+	g.WriteEvent(0, httpEvent("OPTIONS", "*", "Host: other.example"))
+	r.check(t)
+
+	// HTTP/2 absolute-form :path with unrelated :authority matches target domain.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "GET"},
+				{"Name": ":scheme", "Value": "http"},
+				{"Name": ":authority", "Value": "other.example"},
+				{"Name": ":path", "Value": "http://sub.target.test/p"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/2 matching :authority and absolute :path deduplicates the domain match.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "GET"},
+				{"Name": ":scheme", "Value": "http"},
+				{"Name": ":authority", "Value": "sub.target.test"},
+				{"Name": ":path", "Value": "http://sub.target.test/p"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/2 CONNECT with authority-form :path matches target domain.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "CONNECT"},
+				{"Name": ":authority", "Value": "other.example"},
+				{"Name": ":path", "Value": "sub.target.test:443"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/3 absolute-form :path matches target domain and deduplicates with :authority.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http3",
+		Status:   "decoded",
+		Session: map[string]any{
+			"HTTP3 Frames": []map[string]any{
+				{
+					"Header Kind": "request",
+					"Headers": []map[string]any{
+						{"Name": ":method", "Value": "GET"},
+						{"Name": ":scheme", "Value": "https"},
+						{"Name": ":authority", "Value": "other.example"},
+						{"Name": ":path", "Value": "https://sub.target.test/p"},
+					},
+				},
+				{
+					"Header Kind": "request",
+					"Headers": []map[string]any{
+						{"Name": ":method", "Value": "GET"},
+						{"Name": ":scheme", "Value": "https"},
+						{"Name": ":authority", "Value": "sub.target.test"},
+						{"Name": ":path", "Value": "https://sub.target.test/p"},
+					},
+				},
+			},
+		},
+	})
+	r.check(t, "host", "host")
+}
+
+func TestLongDomainSuffix(t *testing.T) {
+	maxDomain := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 56) + ".test"
+	if len(maxDomain) != 253 {
+		t.Fatalf("maxDomain len = %d, want 253", len(maxDomain))
+	}
+	g, r := engine(t, "domain", "omniel.test", "domain", maxDomain)
+
+	longHost := strings.Repeat("a", 250) + ".omniel.test"
+	manyLabels := strings.Repeat("a.", 500) + "omniel.test"
+
+	// DNS query whose escaped presentation name exceeds 254 bytes.
+	escapedDNS := strings.Repeat(`\001`, 64) + ".omniel.test"
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "dns",
+		Status:   "decoded",
+		Fields: map[string]any{
+			"Response":  false,
+			"Questions": []map[string]any{{"Name": escapedDNS}},
+		},
+	})
+	r.check(t, "query")
+
+	// HTTP/1.1 Host exceeding 254 bytes.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http",
+		Status:   "decoded",
+		Fields: map[string]any{
+			"Message": map[string]any{
+				"HTTP Request": map[string]any{
+					"FirstLine": map[string]any{"Method": "GET", "Path": "/"},
+					"Headers":   []any{"Host: " + longHost},
+				},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// HTTP/2 :authority exceeding 254 bytes.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http2",
+		Status:   "decoded",
+		Session: map[string]any{
+			"Header Kind": "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "GET"},
+				{"Name": ":scheme", "Value": "https"},
+				{"Name": ":authority", "Value": manyLabels},
+				{"Name": ":path", "Value": "/"},
+			},
+		},
+	})
+	r.check(t, "host")
+
+	// TLS SNI exceeding 254 bytes and boundary 255-byte name wrapping a 253-byte indicator.
+	for _, sni := range []string{longHost, "x." + maxDomain} {
+		g.WriteEvent(0, &shark.Event{
+			Protocol: "tls",
+			Status:   "decoded",
+			Session: map[string]any{
+				"SNI":                sni,
+				"Handshake Messages": []map[string]any{{"Type": byte(1)}},
+			},
+		})
+		r.check(t, "sni")
+	}
+
+	// Long name without dots does not match or panic.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "tls",
+		Status:   "decoded",
+		Session: map[string]any{
+			"SNI":                strings.Repeat("z", 254),
+			"Handshake Messages": []map[string]any{{"Type": byte(1)}},
+		},
+	})
+	r.check(t)
+}
