@@ -37,6 +37,17 @@ func compileBPF(link layers.LinkType, expr string) ([]unix.SockFilter, error) {
 	return f.prog, err
 }
 
+// linuxDLTRaw is Linux libpcap's DLT_RAW; layers.LinkTypeRaw (101) is the
+// PCAP file format LINKTYPE_RAW value, which pcap_open_dead rejects on Linux.
+const linuxDLTRaw = layers.LinkType(12)
+
+func pcapLinkType(link layers.LinkType) layers.LinkType {
+	if link == layers.LinkTypeRaw {
+		return linuxDLTRaw
+	}
+	return link
+}
+
 // compileBPFForInterface compiles a tcpdump expression for link. Expressions
 // are always compiled offline first so syntax and unknown-netmask validation
 // stay consistent and non-VLAN filters never open a live pcap handle. On
@@ -50,7 +61,7 @@ func compileBPFForInterface(iface string, link layers.LinkType, expr string, req
 	if strings.TrimSpace(expr) == "" {
 		return bpfFilter{}, nil
 	}
-	ins, err := pcap.CompileBPFFilter(link, bpfSnapLen, expr)
+	ins, err := pcap.CompileBPFFilter(pcapLinkType(link), bpfSnapLen, expr)
 	if err != nil {
 		return bpfFilter{}, fmt.Errorf("BPF %q: %w", expr, err)
 	}

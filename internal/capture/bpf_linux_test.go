@@ -986,3 +986,73 @@ func TestBPFInboundOutboundUserSpace(t *testing.T) {
 		})
 	}
 }
+
+func TestCompileBPFRawLink(t *testing.T) {
+	for _, expr := range []string{"not port 22", "tcp port 80", "host 10.0.0.1", "not udp port 22"} {
+		prog, err := compileBPF(layers.LinkTypeRaw, expr)
+		if err != nil {
+			t.Fatalf("compileBPF(LinkTypeRaw, %q): %v", expr, err)
+		}
+		if len(prog) == 0 {
+			t.Fatalf("compileBPF(LinkTypeRaw, %q) returned empty program", expr)
+		}
+	}
+	if _, err := compileBPF(layers.LinkTypeRaw, "vlan 10"); err == nil {
+		t.Fatal("compileBPF(LinkTypeRaw, \"vlan 10\") succeeded, want error")
+	}
+
+	prog, err := compileBPF(layers.LinkTypeRaw, "not udp port 22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Strip the 14-byte Ethernet header to obtain raw IP packets.
+	rawUDP22 := udpFrame(t, "10.0.0.1", "10.0.0.2", 40001, 22, []byte("a"))[14:]
+	rawUDP53 := udpFrame(t, "10.0.0.1", "10.0.0.2", 40001, 53, []byte("b"))[14:]
+	if runBPF(prog, rawUDP22, uint32(len(rawUDP22)), false, 0, 0) {
+		t.Error("not udp port 22 accepted raw UDP/22 packet")
+	}
+	if !runBPF(prog, rawUDP53, uint32(len(rawUDP53)), false, 0, 0) {
+		t.Error("not udp port 22 dropped raw UDP/53 packet")
+	}
+}
+
+func TestBPFRawInterface(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for wireguard interface and AF_PACKET")
+	}
+	iface := fmt.Sprintf("omwg%04x", os.Getpid()&0xffff)
+	exec.Command("ip", "link", "del", iface).Run()
+	if out, err := exec.Command("ip", "link", "add", iface, "type", "wireguard").CombinedOutput(); err != nil {
+		t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() { exec.Command("ip", "link", "del", iface).Run() })
+	if out, err := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); err != nil {
+		t.Fatalf("ip link set %s up: %v %s", iface, err, out)
+	}
+
+	link, err := interfaceLink(iface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link != layers.LinkTypeRaw {
+		t.Fatalf("interfaceLink(%s) = %v, want %v", iface, link, layers.LinkTypeRaw)
+	}
+	if err := CheckBPF(iface, "not port 22"); err != nil {
+		t.Fatalf("CheckBPF(%s, \"not port 22\"): %v", iface, err)
+	}
+	if err := CheckBPF(iface, "vlan 10"); err == nil {
+		t.Fatalf("CheckBPF(%s, \"vlan 10\") = nil, want error", iface)
+	}
+
+	e, err := Open(Config{Interface: iface, Cores: 1, FanoutID: 28644, BPF: "not udp port 22"})
+	if err != nil {
+		t.Fatalf("Open(%s): %v", iface, err)
+	}
+	defer e.close()
+	if got := e.rings[0].link; got != layers.LinkTypeRaw {
+		t.Fatalf("ring link = %v, want %v", got, layers.LinkTypeRaw)
+	}
+	if err := e.SetBPF("udp port 53"); err != nil {
+		t.Fatalf("SetBPF(%s, \"udp port 53\"): %v", iface, err)
+	}
+}
