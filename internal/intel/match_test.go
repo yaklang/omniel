@@ -199,6 +199,35 @@ func TestHTTP(t *testing.T) {
 	r.check(t)
 }
 
+func TestHTTPOmittedPayload(t *testing.T) {
+	g, r := engine(t, "domain", "omniel.test", "url", "http://sub.omniel.test/a?b=2")
+
+	// Validated headers with omitted body match both domain and URL.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http", Status: "limited", Completeness: "headers", ExpertCode: "HTTPPayloadOmitted",
+		Fields: map[string]any{"Host": "Sub.Omniel.test:80", "Request URI": "/a?b=2"},
+	})
+	r.check(t, "host", "url")
+
+	// Omitted response carries no request Host or Request URI fields.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http", Status: "limited", Completeness: "headers", ExpertCode: "HTTPPayloadOmitted",
+		Fields: map[string]any{"Protocol": "HTTP/1.1", "Status Code": 200, "Headers": map[string]any{"Host": []string{"sub.omniel.test"}}},
+	})
+	r.check(t)
+
+	// Other limited events without validated omitted-body headers are ignored.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "http", Status: "limited",
+		Fields: map[string]any{"Host": "sub.omniel.test", "Request URI": "/a?b=2"},
+	})
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "dns", Status: "limited", Completeness: "headers", ExpertCode: "HTTPPayloadOmitted",
+		Fields: map[string]any{"Response": false, "Questions": []map[string]any{{"Name": "sub.omniel.test"}}},
+	})
+	r.check(t)
+}
+
 func TestCertAndFileHashes(t *testing.T) {
 	g, r := fixture(t)
 	msgs := []map[string]any{{"Type": byte(11), "Certificates": []map[string]any{{"SHA256": strings.Repeat("a", 64)}, {"SHA256": strings.Repeat("b", 64)}}}}
