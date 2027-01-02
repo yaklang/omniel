@@ -582,15 +582,15 @@ func TestMySQLPreparedRawExtractionBounds(t *testing.T) {
 	}
 	for _, bad := range [][]byte{
 		nil,
-		{0x01, 0x00, 0x00, 0x01},                                  // declared length > slice
-		{0x01, 0x00, 0x00, 0x01, 0x00, 0x00},                      // trailing bytes past header length
-		frame([]byte{0x00, 0xfb, 0x00, 0x02, 0x00, 0x00, 0x00}),   // invalid 0xfb marker
-		frame([]byte{0x00, 0xfc, 0x01}),                           // truncated 2-byte lenenc
-		frame([]byte{0x00, 0xfd, 0x01, 0x02}),                     // truncated 3-byte lenenc
-		frame([]byte{0x00, 0xfe, 0x01, 0x02, 0x03}),               // truncated 8-byte lenenc
-		frame([]byte{0x00, 0x05, 0x00, 0x02, 0x00}),               // truncated status/warnings
-		frame([]byte{0x00, 0x05, 0x00, 0x99, 0x00, 0x00, 0x00}),   // mismatched status flags
-		frame(mysqlPrepareOK(5, 0, 0)),                            // PREPARE_OK with 0x00 header
+		{0x01, 0x00, 0x00, 0x01},             // declared length > slice
+		{0x01, 0x00, 0x00, 0x01, 0x00, 0x00}, // trailing bytes past header length
+		frame([]byte{0x00, 0xfb, 0x00, 0x02, 0x00, 0x00, 0x00}), // invalid 0xfb marker
+		frame([]byte{0x00, 0xfc, 0x01}),                         // truncated 2-byte lenenc
+		frame([]byte{0x00, 0xfd, 0x01, 0x02}),                   // truncated 3-byte lenenc
+		frame([]byte{0x00, 0xfe, 0x01, 0x02, 0x03}),             // truncated 8-byte lenenc
+		frame([]byte{0x00, 0x05, 0x00, 0x02, 0x00}),             // truncated status/warnings
+		frame([]byte{0x00, 0x05, 0x00, 0x99, 0x00, 0x00, 0x00}), // mismatched status flags
+		frame(mysqlPrepareOK(5, 0, 0)),                          // PREPARE_OK with 0x00 header
 	} {
 		if got, ok := mysqlPreparedAffectedRows(map[string]any{
 			"Status Flags":   uint16(0x0002),
