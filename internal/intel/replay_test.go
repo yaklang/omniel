@@ -2,6 +2,8 @@ package intel
 
 import (
 	"bytes"
+	"encoding/base64"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -233,3 +235,132 @@ type eventFunc func(core int, e *shark.Event) error
 func (f eventFunc) WriteEvent(core int, e *shark.Event) error { return f(core, e) }
 func (eventFunc) WriteFlow(int, *pipeline.FlowRecord) error   { return nil }
 func (eventFunc) Close() error                                { return nil }
+
+func TestDoHAndIPPReplay(t *testing.T) {
+	const (
+		dnsQuestion = "\x01a\x05query\x04test\x00\x00\x01\x00\x01"
+		dnsQuery    = "\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + dnsQuestion
+		dnsAnswer   = "\x00\x00\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + dnsQuestion +
+			"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x10"
+		ippPayload = "\x02\x00\x00\x0b\x00\x00\x00\x01\x03"
+	)
+	dnsB64 := base64.RawURLEncoding.EncodeToString([]byte(dnsQuery))
+
+	var h2Post bytes.Buffer
+	h2Post.WriteString(http2.ClientPreface)
+	fr := http2.NewFramer(&h2Post, nil)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var block bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	enc.WriteField(hpack.HeaderField{Name: ":method", Value: "POST"})
+	enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "http"})
+	enc.WriteField(hpack.HeaderField{Name: ":authority", Value: "sub.omniel.test"})
+	enc.WriteField(hpack.HeaderField{Name: ":path", Value: "/dns-query"})
+	enc.WriteField(hpack.HeaderField{Name: "content-type", Value: "application/dns-message"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fr.WriteData(1, true, []byte(dnsQuery)); err != nil {
+		t.Fatal(err)
+	}
+
+	type segment struct {
+		fromServer bool
+		payload    []byte
+	}
+	for _, c := range []struct {
+		name      string
+		wantProto string
+		segments  []segment
+		want      []string
+	}{
+		{
+			name:      "http1 doh get",
+			wantProto: "doh",
+			segments: []segment{
+				{payload: []byte(fmt.Sprintf("GET /lookup?dns=%s HTTP/1.1\r\nHost: sub.omniel.test\r\n\r\n", dnsB64))},
+			},
+			want: []string{"host", "url", "query"},
+		},
+		{
+			name:      "http1 doh post and response",
+			wantProto: "doh",
+			segments: []segment{
+				{payload: []byte(fmt.Sprintf("POST /dns-query HTTP/1.1\r\nHost: sub.omniel.test\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n%s", len(dnsQuery), dnsQuery))},
+				{fromServer: true, payload: []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n%s", len(dnsAnswer), dnsAnswer))},
+			},
+			want: []string{"host", "url", "query", "answer"},
+		},
+		{
+			name:      "http2 doh post",
+			wantProto: "doh",
+			segments: []segment{
+				{payload: h2Post.Bytes()},
+			},
+			want: []string{"host", "url", "query"},
+		},
+		{
+			name:      "http1 ipp post",
+			wantProto: "ipp",
+			segments: []segment{
+				{payload: []byte(fmt.Sprintf("POST /ipp/print HTTP/1.1\r\nHost: sub.omniel.test\r\nContent-Type: application/ipp\r\nContent-Length: %d\r\n\r\n%s", len(ippPayload), ippPayload))},
+			},
+			want: []string{"host", "url"},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t,
+				"domain", "omniel.test",
+				"domain", "query.test",
+				"ip", "192.0.2.16",
+				"url", "http://sub.omniel.test/lookup?dns="+dnsB64,
+				"url", "http://sub.omniel.test/dns-query",
+				"url", "http://sub.omniel.test/ipp/print",
+			)
+			matchedProto := 0
+			sink := eventFunc(func(core int, e *shark.Event) error {
+				if e.Protocol == c.wantProto && e.Status == "decoded" {
+					matchedProto++
+				}
+				return g.WriteEvent(core, e)
+			})
+			w, err := capture.NewWorker(0, capture.Options{Events: sink, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := time.Unix(1800000000, 0)
+			var seq [2]uint32
+			seq[0], seq[1] = 1, 1
+			for _, seg := range c.segments {
+				srcIP, dstIP := net.IPv4(198, 51, 100, 1), net.IPv4(192, 0, 2, 9)
+				srcPort, dstPort := layers.TCPPort(44000), layers.TCPPort(80)
+				dir := 0
+				if seg.fromServer {
+					srcIP, dstIP = dstIP, srcIP
+					srcPort, dstPort = dstPort, srcPort
+					dir = 1
+				}
+				ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+				tcp := &layers.TCP{SrcPort: srcPort, DstPort: dstPort, Seq: seq[dir], Ack: seq[1-dir], ACK: true, PSH: true, Window: 65535}
+				tcp.SetNetworkLayerForChecksum(ip)
+				buf := gopacket.NewSerializeBuffer()
+				if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(seg.payload)); err != nil {
+					t.Fatal(err)
+				}
+				wire := buf.Bytes()
+				w.Feed(wire, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+				seq[dir] += uint32(len(seg.payload))
+				ts = ts.Add(time.Millisecond)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if matchedProto == 0 {
+				t.Fatalf("expected at least one decoded %q event", c.wantProto)
+			}
+			r.check(t, c.want...)
+		})
+	}
+}

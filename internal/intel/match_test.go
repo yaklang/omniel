@@ -310,3 +310,102 @@ func TestHTTP2RequestHosts(t *testing.T) {
 	}})
 	r.check(t, "host", "host", "url")
 }
+
+func TestDoHAndIPP(t *testing.T) {
+	g, r := engine(t,
+		"domain", "omniel.test",
+		"domain", "query.test",
+		"ip", "192.0.2.16",
+		"url", "http://sub.omniel.test/dns-query",
+		"url", "http://sub.omniel.test/ipp/print",
+	)
+
+	// Decoded HTTP/1.1 IPP request matches HTTP indicators.
+	ippReq := map[string]any{
+		"FirstLine": map[string]any{"Method": "POST", "Path": "/ipp/print"},
+		"Headers":   []any{"Host: sub.omniel.test"},
+	}
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "ipp",
+		Status:   "decoded",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Request": ippReq}},
+	})
+	r.check(t, "host", "url")
+
+	// Non-decoded IPP events are ignored.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "ipp",
+		Status:   "malformed",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Request": ippReq}},
+	})
+	r.check(t)
+
+	// Decoded HTTP/1.1 DoH request matches HTTP and embedded DNS indicators.
+	dohReq := map[string]any{
+		"FirstLine": map[string]any{"Method": "POST", "Path": "/dns-query"},
+		"Headers":   []any{"Host: sub.omniel.test"},
+	}
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Request": dohReq}},
+		Session: map[string]any{
+			"HTTP Version": "1.1",
+			"DNS": map[string]any{
+				"Response":  false,
+				"Questions": []map[string]any{{"Name": "a.query.test"}},
+			},
+		},
+	})
+	r.check(t, "host", "url", "query")
+
+	// Decoded HTTP/1.1 DoH response matches embedded DNS answer IPs.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Fields:   map[string]any{"Message": map[string]any{"HTTP Response": map[string]any{}}},
+		Session: map[string]any{
+			"HTTP Version": "1.1",
+			"DNS": map[string]any{
+				"Response": true,
+				"Answers":  []map[string]any{{"Address": "192.0.2.16"}},
+			},
+		},
+	})
+	r.check(t, "answer")
+
+	// Decoded HTTP/2 DoH request matches HTTP/2 headers and embedded DNS.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Session: map[string]any{
+			"HTTP Version": "2",
+			"Header Kind":  "request",
+			"Headers": []map[string]any{
+				{"Name": ":method", "Value": "POST"},
+				{"Name": ":scheme", "Value": "http"},
+				{"Name": ":authority", "Value": "sub.omniel.test"},
+				{"Name": ":path", "Value": "/dns-query"},
+			},
+			"DNS": map[string]any{
+				"Response":  false,
+				"Questions": []map[string]any{{"Name": "a.query.test"}},
+			},
+		},
+	})
+	r.check(t, "host", "url", "query")
+
+	// Decoded HTTP/2 DoH DATA frame with DNS payload only matches DNS.
+	g.WriteEvent(0, &shark.Event{
+		Protocol: "doh",
+		Status:   "decoded",
+		Session: map[string]any{
+			"HTTP Version": "2",
+			"DNS": map[string]any{
+				"Response": true,
+				"Answers":  []map[string]any{{"Address": "192.0.2.16"}},
+			},
+		},
+	})
+	r.check(t, "answer")
+}

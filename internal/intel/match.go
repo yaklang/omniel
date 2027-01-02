@@ -66,18 +66,35 @@ func (g *Engine) WriteEvent(_ int, e *shark.Event) error {
 		for _, frame := range list(e.Session["HTTP3 Frames"]) {
 			g.requestHeaders(&m, frame)
 		}
-	case "http":
-		// Visit synchronously. Only the JSON evidence outlives the visit.
-		e.VisitFields(func(fields map[string]any) error {
+	case "http", "ipp":
+		g.visitHTTP(&m, e)
+	case "doh":
+		if e.Session["HTTP Version"] == "2" || e.Session["Header Kind"] == "request" {
+			g.requestHeaders(&m, e.Session)
+		} else {
+			g.visitHTTP(&m, e)
+		}
+		if dns, ok := e.Session["DNS"].(map[string]any); ok {
 			for _, f := range g.feeds {
 				if x := f.current.Load(); x != nil {
-					m.http(x, fields)
+					m.dns(x, dns)
 				}
 			}
-			return nil
-		})
+		}
 	}
 	return m.err
+}
+
+func (g *Engine) visitHTTP(m *match, e *shark.Event) {
+	// Visit synchronously. Only the JSON evidence outlives the visit.
+	e.VisitFields(func(fields map[string]any) error {
+		for _, f := range g.feeds {
+			if x := f.current.Load(); x != nil {
+				m.http(x, fields)
+			}
+		}
+		return nil
+	})
 }
 
 func (x *index) hasIP() bool { return x.hosts != nil || x.v4 != nil || x.v6 != nil }
