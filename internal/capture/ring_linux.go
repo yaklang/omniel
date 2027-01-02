@@ -127,6 +127,10 @@ func (r *ring) setup(c ringConfig) error {
 // Block descriptor: version, offset_to_priv, then tpacket_hdr_v1.
 const blockHdr = unsafe.Offsetof(unix.TpacketBlockDesc{}.Hdr)
 
+// tpacket3SockaddrOffset is TPACKET_ALIGN(sizeof(struct tpacket3_hdr)), where
+// the kernel places struct sockaddr_ll in each TPACKET_V3 frame.
+const tpacket3SockaddrOffset = (unsafe.Sizeof(unix.Tpacket3Hdr{}) + 15) &^ 15
+
 func (r *ring) header() *unix.TpacketHdrV1 {
 	return r.headerAt(r.next)
 }
@@ -185,13 +189,15 @@ func (r *ring) walk(visit func([]byte, gopacket.CaptureInfo, layers.LinkType)) {
 	off := int(h.Offset_to_first_pkt)
 	r.settle()
 	for i := uint32(0); i < h.Num_pkts; i++ {
-		p := (*unix.Tpacket3Hdr)(unsafe.Pointer(&block[off]))
-		start := off + int(p.Mac)
+		frameOff := off
+		p := (*unix.Tpacket3Hdr)(unsafe.Pointer(&block[frameOff]))
+		start := frameOff + int(p.Mac)
 		data := block[start : start+int(p.Snaplen)]
 		off += int(p.Next_offset)
 		if j := r.judge.Load(); j != nil {
+			sll := (*unix.RawSockaddrLinklayer)(unsafe.Pointer(&block[frameOff+int(tpacket3SockaddrOffset)]))
 			tagged := p.Status&unix.TP_STATUS_VLAN_VALID != 0
-			if !j.accepts(int64(p.Sec)*1e9+int64(p.Nsec), data, p.Len, tagged, uint16(p.Hv1.Vlan_tci)) {
+			if !j.accepts(int64(p.Sec)*1e9+int64(p.Nsec), data, p.Len, tagged, uint16(p.Hv1.Vlan_tci), sll.Pkttype) {
 				continue
 			}
 		}

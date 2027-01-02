@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
@@ -105,7 +106,7 @@ func (j *judge) settle(walked uint64, filled func() uint64) (settled *judge, ok 
 
 // accepts reports whether a filter in effect at ts accepts the frame. If the
 // wall clock was set back so far that none was, the last one decides.
-func (j *judge) accepts(ts int64, pkt []byte, wireLen uint32, tagged bool, tci uint16) bool {
+func (j *judge) accepts(ts int64, pkt []byte, wireLen uint32, tagged bool, tci uint16, pktType uint8) bool {
 	covered := false
 	for i := len(j.epochs) - 1; i >= 0; i-- {
 		e := &j.epochs[i]
@@ -116,20 +117,37 @@ func (j *judge) accepts(ts int64, pkt []byte, wireLen uint32, tagged bool, tci u
 			continue
 		}
 		covered = true
-		if e.accepts(pkt, wireLen, tagged, tci) {
+		if e.accepts(pkt, wireLen, tagged, tci, pktType) {
 			return true
 		}
 	}
-	return !covered && j.epochs[len(j.epochs)-1].accepts(pkt, wireLen, tagged, tci)
+	return !covered && j.epochs[len(j.epochs)-1].accepts(pkt, wireLen, tagged, tci, pktType)
 }
 
-func (e *epoch) accepts(pkt []byte, wireLen uint32, tagged bool, tci uint16) bool {
-	return e.prog == nil || runBPF(e.prog, pkt, wireLen, tagged, tci)
+func (e *epoch) accepts(pkt []byte, wireLen uint32, tagged bool, tci uint16, pktType uint8) bool {
+	return e.prog == nil || runBPF(e.prog, pkt, wireLen, tagged, tci, pktType)
+}
+
+// checkJudgeBPF reports an error if prog loads Linux ancillary data that
+// runBPF does not implement.
+func checkJudgeBPF(prog []unix.SockFilter) error {
+	for _, in := range prog {
+		class := in.Code & 0x07
+		if (class == unix.BPF_LD || class == unix.BPF_LDX) && in.Code&0xe0 == unix.BPF_ABS && in.K >= skfADOff {
+			switch in.K {
+			case skfADPktType, skfADVlanTag, skfADVlanTagPresent:
+			default:
+				return fmt.Errorf("BPF filter uses unsupported ancillary load %#x for user-space evaluation", in.K)
+			}
+		}
+	}
+	return nil
 }
 
 // runBPF interprets a classic BPF program the way the kernel does and reports
-// whether it accepts the frame, whose offloaded VLAN tag, if any, is tci.
-func runBPF(prog []unix.SockFilter, pkt []byte, wireLen uint32, tagged bool, tci uint16) bool {
+// whether it accepts the frame, whose offloaded VLAN tag, if any, is tci and
+// whose link-layer packet type (sll_pkttype) is pktType.
+func runBPF(prog []unix.SockFilter, pkt []byte, wireLen uint32, tagged bool, tci uint16, pktType uint8) bool {
 	var a, x uint32
 	var m [unix.BPF_MEMWORDS]uint32
 	load := func(code uint16, off uint32) (v uint32, ok bool) {
@@ -163,6 +181,8 @@ func runBPF(prog []unix.SockFilter, pkt []byte, wireLen uint32, tagged bool, tci
 				v = in.K
 			case unix.BPF_ABS:
 				switch in.K {
+				case skfADPktType:
+					v = uint32(pktType)
 				case skfADVlanTagPresent:
 					if tagged {
 						v = 1

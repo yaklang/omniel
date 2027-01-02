@@ -936,3 +936,203 @@ func TestBPFReplaceOnIdleRing(t *testing.T) {
 		}
 	}
 }
+
+func TestBPFInboundOutboundUserSpace(t *testing.T) {
+	tx, rx := newTestVeth(t)
+	send := rawSender(t, tx)
+	// Offline program stays within BPF_MAXINSNS while the merged VLAN program
+	// exceeds BPF_MAXINSNS, forcing user-space judge evaluation (exact=false)
+	// regardless of net.core.optmem_max.
+	longVLAN := vlanPairs(10, 280)
+	matchFrame := withVLANTCI(udpFrame(t, "10.0.0.1", "10.250.0.1", 40001, 1000, []byte("a")), 10)
+
+	for _, tc := range []struct {
+		name     string
+		iface    string
+		expr     string
+		want     int
+		fanoutID uint16
+	}{
+		{"rx_inbound", rx, "inbound and " + longVLAN, 1, 28640},
+		{"rx_outbound", rx, "outbound and " + longVLAN, 0, 28641},
+		{"tx_outbound", tx, "outbound and " + longVLAN, 1, 28642},
+		{"tx_inbound", tx, "inbound and " + longVLAN, 0, 28643},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			offline, err := pcap.CompileBPFFilter(layers.LinkTypeEthernet, bpfSnapLen, tc.expr)
+			if err != nil {
+				t.Fatalf("offline compile: %v", err)
+			}
+			if len(offline) > unix.BPF_MAXINSNS {
+				t.Fatalf("offline prog len = %d, want <= %d", len(offline), unix.BPF_MAXINSNS)
+			}
+			col := &frameCollector{}
+			e, err := Open(Config{Interface: tc.iface, Cores: 1, FanoutID: tc.fanoutID, BPF: tc.expr, Options: Options{Packets: col}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(e.rings[0].filter.prog); got <= unix.BPF_MAXINSNS {
+				e.close()
+				t.Fatalf("merged prog len = %d, want > %d so kernel rejects regardless of optmem_max", got, unix.BPF_MAXINSNS)
+			}
+			if e.rings[0].exact {
+				e.close()
+				t.Fatalf("expected user-space judge (exact=false), got exact=true (prog len %d)", len(e.rings[0].filter.prog))
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- e.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+
+			send(matchFrame)
+			for deadline := time.Now().Add(2 * time.Second); col.count() < tc.want && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if got := col.count(); got != tc.want {
+				t.Fatalf("captured %d frames, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompileBPFRawLink(t *testing.T) {
+	for _, expr := range []string{"not port 22", "tcp port 80", "host 10.0.0.1", "not udp port 22"} {
+		prog, err := compileBPF(layers.LinkTypeRaw, expr)
+		if err != nil {
+			t.Fatalf("compileBPF(LinkTypeRaw, %q): %v", expr, err)
+		}
+		if len(prog) == 0 {
+			t.Fatalf("compileBPF(LinkTypeRaw, %q) returned empty program", expr)
+		}
+	}
+	if _, err := compileBPF(layers.LinkTypeRaw, "vlan 10"); err == nil {
+		t.Fatal("compileBPF(LinkTypeRaw, \"vlan 10\") succeeded, want error")
+	}
+
+	prog, err := compileBPF(layers.LinkTypeRaw, "not udp port 22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Strip the 14-byte Ethernet header to obtain raw IP packets.
+	rawUDP22 := udpFrame(t, "10.0.0.1", "10.0.0.2", 40001, 22, []byte("a"))[14:]
+	rawUDP53 := udpFrame(t, "10.0.0.1", "10.0.0.2", 40001, 53, []byte("b"))[14:]
+	if runBPF(prog, rawUDP22, uint32(len(rawUDP22)), false, 0, 0) {
+		t.Error("not udp port 22 accepted raw UDP/22 packet")
+	}
+	if !runBPF(prog, rawUDP53, uint32(len(rawUDP53)), false, 0, 0) {
+		t.Error("not udp port 22 dropped raw UDP/53 packet")
+	}
+}
+
+var testWireGuardSeq atomic.Uint32
+
+// newTestWireGuard creates a fresh wireguard interface with a unique name
+// without deleting any pre-existing interface, and removes it only if creation
+// succeeded.
+func newTestWireGuard(t *testing.T) string {
+	t.Helper()
+	return newTestWireGuardWithSeq(t, &testWireGuardSeq)
+}
+
+func newTestWireGuardWithSeq(t *testing.T, counter *atomic.Uint32) string {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for wireguard interface and AF_PACKET")
+	}
+	pid := os.Getpid() & 0xffff
+	for attempt := 0; attempt < 32; attempt++ {
+		seq := counter.Add(1) & 0xff
+		iface := fmt.Sprintf("omwg%04x%02x", pid, seq)
+		if _, err := net.InterfaceByName(iface); err == nil {
+			continue
+		}
+		if out, err := exec.Command("ip", "link", "add", iface, "type", "wireguard").CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+		}
+		t.Cleanup(func() { exec.Command("ip", "link", "del", iface).Run() })
+		if out, err := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); err != nil {
+			t.Fatalf("ip link set %s up: %v %s", iface, err, out)
+		}
+		return iface
+	}
+	t.Fatal("could not allocate unique wireguard interface name")
+	return ""
+}
+
+func TestNewTestWireGuardPreservesExisting(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for dummy/wireguard interfaces")
+	}
+	var seq atomic.Uint32
+	pid := os.Getpid() & 0xffff
+	var existing string
+	for start := uint32(0x80); start < 0xf0; start++ {
+		cand := fmt.Sprintf("omwg%04x%02x", pid, (start+1)&0xff)
+		if _, err := net.InterfaceByName(cand); err == nil {
+			continue
+		}
+		out, err := exec.Command("ip", "link", "add", cand, "type", "dummy").CombinedOutput()
+		if err != nil {
+			if strings.Contains(string(out), "File exists") {
+				continue
+			}
+			t.Skipf("dummy interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+		}
+		seq.Store(start)
+		existing = cand
+		break
+	}
+	if existing == "" {
+		t.Fatal("could not create pre-existing dummy interface")
+	}
+	t.Cleanup(func() { exec.Command("ip", "link", "del", existing).Run() })
+	t.Cleanup(func() {
+		if _, err := net.InterfaceByName(existing); err != nil {
+			t.Errorf("pre-existing interface %s was deleted: %v", existing, err)
+		}
+	})
+
+	got := newTestWireGuardWithSeq(t, &seq)
+	if got == existing {
+		t.Fatalf("reused pre-existing interface %s", existing)
+	}
+}
+
+func TestBPFRawInterface(t *testing.T) {
+	iface := newTestWireGuard(t)
+
+	link, err := interfaceLink(iface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link != layers.LinkTypeRaw {
+		t.Fatalf("interfaceLink(%s) = %v, want %v", iface, link, layers.LinkTypeRaw)
+	}
+	if err := CheckBPF(iface, "not port 22"); err != nil {
+		t.Fatalf("CheckBPF(%s, \"not port 22\"): %v", iface, err)
+	}
+	if err := CheckBPF(iface, "vlan 10"); err == nil {
+		t.Fatalf("CheckBPF(%s, \"vlan 10\") = nil, want error", iface)
+	}
+
+	e, err := Open(Config{Interface: iface, Cores: 1, FanoutID: 28644, BPF: "not udp port 22"})
+	if err != nil {
+		t.Fatalf("Open(%s): %v", iface, err)
+	}
+	defer e.close()
+	if got := e.rings[0].link; got != layers.LinkTypeRaw {
+		t.Fatalf("ring link = %v, want %v", got, layers.LinkTypeRaw)
+	}
+	if err := e.SetBPF("udp port 53"); err != nil {
+		t.Fatalf("SetBPF(%s, \"udp port 53\"): %v", iface, err)
+	}
+}

@@ -246,6 +246,10 @@ func (m *managed) Apply(mc agent.ManagedConfig) ([]string, error) {
 		}
 	}
 	for _, k := range diff(m.run, next) {
+		// Keep the running interface's filter until a restart switches interfaces.
+		if k == "capture.bpf" && next.Capture.Interface != m.run.Capture.Interface {
+			continue
+		}
 		if apply := hotKeys[k]; apply != nil {
 			if err := apply(m.n, &m.run, next); err != nil {
 				return nil, fmt.Errorf("%s: %w", k, err)
