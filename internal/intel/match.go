@@ -36,8 +36,12 @@ func (g *Engine) WriteFlow(_ int, f *pipeline.FlowRecord) error {
 	return m.err
 }
 
+func httpPayloadOmitted(e *shark.Event) bool {
+	return e.Protocol == "http" && e.Status == "limited" && e.Completeness == "headers" && e.ExpertCode == "HTTPPayloadOmitted"
+}
+
 func (g *Engine) WriteEvent(_ int, e *shark.Event) error {
-	if e.Status != "decoded" || len(g.feeds) == 1 && g.feeds[0].current.Load() == nil {
+	if e.Status != "decoded" && !httpPayloadOmitted(e) || len(g.feeds) == 1 && g.feeds[0].current.Load() == nil {
 		return nil
 	}
 	m := match{sink: g.sink, event: e}

@@ -14,6 +14,7 @@ import (
 	"golang.org/x/net/http2/hpack"
 
 	"github.com/yaklang/omniel/internal/capture"
+	"github.com/yaklang/omniel/internal/pipeline"
 )
 
 // Exercise the same worker and shark field projections as live capture.
@@ -146,3 +147,89 @@ func TestHTTP2RequestReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPOmittedPayloadReplay(t *testing.T) {
+	type segment struct {
+		fromServer bool
+		payload    string
+	}
+	for _, c := range []struct {
+		name     string
+		segments []segment
+		want     []string
+	}{
+		{
+			name: "fixed content-length over limit",
+			segments: []segment{
+				{payload: "POST /a?b=2 HTTP/1.1\r\nHost: sub.omniel.test\r\nContent-Length: 20000000\r\n\r\n"},
+			},
+			want: []string{"host", "url"},
+		},
+		{
+			name: "chunked size over limit",
+			segments: []segment{
+				{payload: "POST /a?b=2 HTTP/1.1\r\nHost: sub.omniel.test\r\nTransfer-Encoding: chunked\r\n\r\n1000001\r\n"},
+			},
+			want: []string{"host", "url"},
+		},
+		{
+			name: "response over limit",
+			segments: []segment{
+				{payload: "GET /ok HTTP/1.1\r\nHost: benign.example\r\n\r\n"},
+				{fromServer: true, payload: "HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n"},
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, r := engine(t, "domain", "omniel.test", "url", "http://sub.omniel.test/a?b=2")
+			omitted := 0
+			sink := eventFunc(func(core int, e *shark.Event) error {
+				if e.Protocol == "http" && e.Status == "limited" && e.Completeness == "headers" && e.ExpertCode == "HTTPPayloadOmitted" {
+					omitted++
+				}
+				return g.WriteEvent(core, e)
+			})
+			w, err := capture.NewWorker(0, capture.Options{Events: sink, Shark: []shark.CaptureOption{pcaputil.WithCaptureReplayClock()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := time.Unix(1800000000, 0)
+			var seq [2]uint32
+			seq[0], seq[1] = 1, 1
+			for _, seg := range c.segments {
+				srcIP, dstIP := net.IPv4(198, 51, 100, 1), net.IPv4(192, 0, 2, 9)
+				srcPort, dstPort := layers.TCPPort(44000), layers.TCPPort(80)
+				dir := 0
+				if seg.fromServer {
+					srcIP, dstIP = dstIP, srcIP
+					srcPort, dstPort = dstPort, srcPort
+					dir = 1
+				}
+				ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+				tcp := &layers.TCP{SrcPort: srcPort, DstPort: dstPort, Seq: seq[dir], Ack: seq[1-dir], ACK: true, PSH: true, Window: 65535}
+				tcp.SetNetworkLayerForChecksum(ip)
+				buf := gopacket.NewSerializeBuffer()
+				if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, ip, tcp, gopacket.Payload(seg.payload)); err != nil {
+					t.Fatal(err)
+				}
+				wire := buf.Bytes()
+				w.Feed(wire, gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(wire), Length: len(wire)}, layers.LinkTypeRaw)
+				seq[dir] += uint32(len(seg.payload))
+				ts = ts.Add(time.Millisecond)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if omitted != 1 {
+				t.Fatalf("got %d HTTPPayloadOmitted events, want 1", omitted)
+			}
+			r.check(t, c.want...)
+		})
+	}
+}
+
+type eventFunc func(core int, e *shark.Event) error
+
+func (f eventFunc) WriteEvent(core int, e *shark.Event) error { return f(core, e) }
+func (eventFunc) WriteFlow(int, *pipeline.FlowRecord) error   { return nil }
+func (eventFunc) Close() error                                { return nil }
