@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -372,6 +373,135 @@ func TestApplyChecksChangedInterface(t *testing.T) {
 	up["eth1"] = true
 	if _, err := m.Apply(agent.ManagedConfig{Version: 6}); err != nil {
 		t.Errorf("back to a usable interface: %v", err)
+	}
+}
+
+// Changing capture.interface and capture.bpf together defers the new filter
+// until the restart that switches interfaces, while other hot keys still apply.
+func TestApplyDefersBPFWhenInterfaceChanges(t *testing.T) {
+	setInterfaces(t, map[string]bool{"eth1": true, "eth2": true})
+	base := defaultConfig()
+	base.Capture.Interface = "eth1"
+	base.Capture.BPF = "not udp port 53"
+	rules := &ruleSwitch{}
+	rules.on.Store(true)
+	// A nil engine ensures Apply cannot hot-swap BPF on the running interface.
+	m := &managed{base: base, run: base, n: &node{rules: rules}}
+
+	pending, err := m.Apply(agent.ManagedConfig{
+		Version: 2,
+		YAML:    "capture:\n  interface: eth2\n  bpf: \"\"\ndetect:\n  rules: false\n",
+	})
+	if err != nil {
+		t.Fatalf("Apply clearing BPF on new interface: %v", err)
+	}
+	if got, want := strings.Join(pending, ","), "capture.bpf,capture.interface"; got != want {
+		t.Errorf("pending = %q, want %q", got, want)
+	}
+	if m.run.Capture.Interface != "eth1" || m.run.Capture.BPF != "not udp port 53" {
+		t.Errorf("running capture = (%q, %q), want (eth1, not udp port 53)", m.run.Capture.Interface, m.run.Capture.BPF)
+	}
+	if rules.on.Load() || m.run.Detect.Rules {
+		t.Error("detect.rules did not hot-apply")
+	}
+
+	pending, err = m.Apply(agent.ManagedConfig{
+		Version: 3,
+		YAML:    "capture:\n  interface: eth2\n  bpf: udp port 9999\ndetect:\n  rules: false\n",
+	})
+	if err != nil {
+		t.Fatalf("Apply changing BPF on new interface: %v", err)
+	}
+	if got, want := strings.Join(pending, ","), "capture.bpf,capture.interface"; got != want {
+		t.Errorf("pending = %q, want %q", got, want)
+	}
+	if m.run.Capture.BPF != "not udp port 53" {
+		t.Errorf("running BPF = %q, want not udp port 53", m.run.Capture.BPF)
+	}
+
+	// Reverting capture.interface while keeping the original BPF clears pending.
+	pending, err = m.Apply(agent.ManagedConfig{
+		Version: 4,
+		YAML:    "detect:\n  rules: false\n",
+	})
+	if err != nil || len(pending) != 0 {
+		t.Errorf("revert: pending = %v, err = %v", pending, err)
+	}
+}
+
+// Switching from a raw (ARPHRD_NONE) interface to an Ethernet interface with a
+// VLAN filter must succeed and defer capture.bpf until restart; returning to
+// the running interface resumes hot-reloading capture.bpf.
+func TestApplyDefersBPFOnLiveInterfaceSwitch(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for wireguard/veth interfaces and AF_PACKET")
+	}
+	pid := os.Getpid() & 0xffff
+	wg := fmt.Sprintf("omwg%04x", pid)
+	tx := fmt.Sprintf("omtx%04x", pid)
+	rx := fmt.Sprintf("omrx%04x", pid)
+	exec.Command("ip", "link", "del", wg).Run()
+	exec.Command("ip", "link", "del", tx).Run()
+	if out, err := exec.Command("ip", "link", "add", wg, "type", "wireguard").CombinedOutput(); err != nil {
+		t.Skipf("wireguard interface unavailable: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() { exec.Command("ip", "link", "del", wg).Run() })
+	if out, err := exec.Command("ip", "link", "add", tx, "type", "veth", "peer", "name", rx).CombinedOutput(); err != nil {
+		t.Fatalf("ip link add veth: %v %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("ip", "link", "del", tx).Run() })
+	for _, name := range []string{wg, tx, rx} {
+		if out, err := exec.Command("ip", "link", "set", name, "up").CombinedOutput(); err != nil {
+			t.Fatalf("ip link set %s up: %v %s", name, err, out)
+		}
+	}
+
+	eng, err := capture.Open(capture.Config{Interface: wg, Cores: 1, FanoutID: 28645, BPF: "not udp port 53"})
+	if err != nil {
+		t.Fatalf("capture.Open(%s): %v", wg, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- eng.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+
+	base := defaultConfig()
+	base.Capture.Interface = wg
+	base.Capture.BPF = "not udp port 53"
+	m := &managed{base: base, run: base, n: &node{engine: eng, rules: &ruleSwitch{}}}
+
+	pending, err := m.Apply(agent.ManagedConfig{
+		Version: 2,
+		YAML:    fmt.Sprintf("capture:\n  interface: %s\n  bpf: vlan 10\n", rx),
+	})
+	if err != nil {
+		t.Fatalf("Apply switching raw->ethernet with VLAN BPF: %v", err)
+	}
+	if got, want := strings.Join(pending, ","), "capture.bpf,capture.interface"; got != want {
+		t.Errorf("pending = %q, want %q", got, want)
+	}
+	if m.run.Capture.BPF != "not udp port 53" {
+		t.Errorf("running BPF = %q, want not udp port 53", m.run.Capture.BPF)
+	}
+
+	// Keeping the running interface applies capture.bpf live.
+	pending, err = m.Apply(agent.ManagedConfig{
+		Version: 3,
+		YAML:    fmt.Sprintf("capture:\n  interface: %s\n  bpf: udp port 53\n", wg),
+	})
+	if err != nil {
+		t.Fatalf("Apply updating BPF on running interface: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Errorf("pending = %v, want empty", pending)
+	}
+	if m.run.Capture.BPF != "udp port 53" {
+		t.Errorf("running BPF = %q, want udp port 53", m.run.Capture.BPF)
 	}
 }
 
