@@ -1,8 +1,10 @@
 package schema
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -374,9 +376,18 @@ func mapLDAP(c *msg) {
 	}
 }
 
+// mysqlPreparedKeyBit separates prepared-statement TransactionIDs from classic
+// MySQL's per-connection Transaction ID counter in Mapper.open.
+const mysqlPreparedKeyBit = uint64(1) << 63
+
 // MySQL pairs by shark's per-connection transaction counter: transaction 0
-// is the login, then one per command.
+// is the login, then one per command. Binary prepared statements carry their
+// decoded fields in Session with Profile "prepared" and pair by TransactionID.
 func mapMySQL(c *msg) {
+	if str(c.e.Session["Profile"]) == "prepared" {
+		mapMySQLPrepared(c)
+		return
+	}
 	meta, _ := c.e.Metadata.(map[string]any)
 	layout := str(meta["Layout Context"])
 	if layout == "" {
@@ -420,6 +431,158 @@ func mapMySQL(c *msg) {
 		r.Rows, r.AffectedRows = num(meta["Row Count"]), num(meta["Affected Rows"])
 		c.emit(r)
 	}
+}
+
+func mapMySQLPrepared(c *msg) {
+	s := c.e.Session
+	id := c.e.TransactionID
+	if id == 0 {
+		id = c.e.ResponseTo
+	}
+	id |= mysqlPreparedKeyBit
+	if cmd := str(s["Command"]); cmd != "" {
+		arg := str(s["SQL"])
+		if arg == "" {
+			if v, ok := s["Statement ID"]; ok {
+				arg = strconv.FormatUint(num(v), 10)
+			}
+		}
+		r := &MySQL{Meta: c.meta, Command: cmd, Arg: arg}
+		if v, ok := s["Response Expected"]; ok && !boolean(v) || str(s["Next Phase"]) == "command" {
+			c.emit(r)
+			return
+		}
+		c.keep(id, r)
+		return
+	}
+	r, _ := c.take("mysql", id).(*MySQL)
+	// When CLIENT_DEPRECATE_EOF is negotiated and a prepared statement has
+	// parameters but no result columns, shark ends the response with
+	// Next Phase == "command" without setting Response Complete.
+	complete := boolean(s["Response Complete"]) || str(s["Next Phase"]) == "command"
+	if !complete {
+		if r != nil {
+			updateMySQLPreparedCounts(r, s, c.e.Raw)
+			c.keep(id, r)
+		}
+		return
+	}
+	if r == nil {
+		r = &MySQL{Meta: c.reply()}
+		if v, ok := s["Statement ID"]; ok {
+			r.Arg = strconv.FormatUint(num(v), 10)
+		}
+	}
+	_, failed := s["Error Code"]
+	r.ErrorCode = uint16(num(s["Error Code"]))
+	r.Success = !failed && r.ErrorCode == 0
+	if !r.Success {
+		r.ErrorMsg = mysqlPreparedErrorMsg(s, c.e.Raw, r.ErrorCode)
+	}
+	updateMySQLPreparedCounts(r, s, c.e.Raw)
+	c.emit(r)
+}
+
+func updateMySQLPreparedCounts(r *MySQL, s map[string]any, raw []byte) {
+	if v, ok := s["Rows Observed"]; ok {
+		r.Rows = num(v)
+	} else if _, ok := s["Values"]; ok {
+		r.Rows++
+	}
+	if n, ok := mysqlPreparedAffectedRows(s, raw); ok {
+		r.AffectedRows += n
+	}
+}
+
+func mysqlPacketBody(raw []byte) ([]byte, bool) {
+	if len(raw) < 5 {
+		return nil, false
+	}
+	n := int(raw[0]) | int(raw[1])<<8 | int(raw[2])<<16
+	if n <= 0 || 4+n != len(raw) {
+		return nil, false
+	}
+	return raw[4:], true
+}
+
+func mysqlLenEncInt(b []byte) (uint64, int, bool) {
+	if len(b) == 0 {
+		return 0, 0, false
+	}
+	var n int
+	switch b[0] {
+	case 0xfc:
+		n = 2
+	case 0xfd:
+		n = 3
+	case 0xfe:
+		n = 8
+	case 0xfb, 0xff:
+		return 0, 0, false
+	default:
+		return uint64(b[0]), 1, true
+	}
+	if len(b) < 1+n {
+		return 0, 0, false
+	}
+	var v uint64
+	for i := 0; i < n; i++ {
+		v |= uint64(b[1+i]) << (8 * i)
+	}
+	return v, 1 + n, true
+}
+
+func mysqlPreparedAffectedRows(s map[string]any, raw []byte) (uint64, bool) {
+	if v, ok := s["Affected Rows"]; ok {
+		return num(v), true
+	}
+	// Only OK packets from result/reset stages carry affected_rows; checking
+	// Status Flags and Prepared Stage avoids misreading PREPARE_OK or binary
+	// rows, which also start with 0x00.
+	statusVal, hasStatus := s["Status Flags"]
+	if !hasStatus {
+		return 0, false
+	}
+	stage := str(s["Prepared Stage"])
+	if stage != "" && stage != "result" && stage != "reset" {
+		return 0, false
+	}
+	b, ok := mysqlPacketBody(raw)
+	if !ok || b[0] != 0x00 {
+		return 0, false
+	}
+	affected, u, ok := mysqlLenEncInt(b[1:])
+	if !ok {
+		return 0, false
+	}
+	_, v, ok := mysqlLenEncInt(b[1+u:])
+	if !ok || len(b) < 1+u+v+4 {
+		return 0, false
+	}
+	if binary.LittleEndian.Uint16(b[1+u+v:]) != uint16(num(statusVal)) {
+		return 0, false
+	}
+	return affected, true
+}
+
+func mysqlPreparedErrorMsg(s map[string]any, raw []byte, code uint16) string {
+	if msg := str(s["Error Message"]); msg != "" {
+		return msg
+	}
+	b, ok := mysqlPacketBody(raw)
+	if !ok || b[0] != 0xff || len(b) < 3 {
+		return ""
+	}
+	if binary.LittleEndian.Uint16(b[1:3]) != code {
+		return ""
+	}
+	if len(b) >= 4 && b[3] == '#' {
+		if len(b) < 9 {
+			return ""
+		}
+		return string(b[9:])
+	}
+	return string(b[3:])
 }
 
 // A PostgreSQL row is one cycle of shark's (TransactionID): the startup
